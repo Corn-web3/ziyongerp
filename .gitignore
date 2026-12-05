@@ -1,0 +1,17 @@
+.env
+.env.*
+!.env.example
+data/
+__pycache__/
+*.py[cod]
+frontend/node_modules/
+frontend/dist/
+.DS_Store
+
+# Local Coze runs containing product data, signed image URLs and image samples.
+/Coze*试跑*.json
+/Coze*实测*.json
+/Coze*复测*.json
+/磨牙玩具-*.png
+/磨牙玩具-*.jpg
+/胸背带去字实测-*/

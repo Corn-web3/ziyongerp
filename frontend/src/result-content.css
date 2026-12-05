@@ -1,0 +1,47 @@
+.typed-result { min-width: 0; }
+.result-type-tabs { display: flex; align-items: stretch; gap: 5px; padding: 0 0 1px; overflow-x: auto; border-bottom: 1px solid var(--line); scrollbar-width: thin; }
+.result-type-tabs button { flex: none; display: inline-flex; align-items: baseline; justify-content: center; gap: 5px; min-height: 42px; border: 0; border-bottom: 2px solid transparent; padding: 10px 11px 8px; color: var(--muted); background: transparent; font-size: 13px; font-weight: 600; }
+.result-type-tabs button:hover { color: var(--green); background: #f5f8f3; }
+.result-type-tabs button[aria-selected=true] { color: var(--green); border-bottom-color: var(--green); }
+.result-type-tabs small { font-size: 10px; font-weight: 500; font-variant-numeric: tabular-nums; }
+.result-type-tabs button:focus-visible { outline-offset: -3px; border-radius: 3px; }
+.result-type-panel { padding-top: 18px; min-width: 0; }
+.result-type-panel:focus-visible { outline: 2px solid #447dce; outline-offset: 2px; }
+.result-type-panel .detail-section:first-child { margin-top: 0; }
+.result-type-panel .preview-title p { font-size: 15px; line-height: 1.6; white-space: pre-line; }
+.result-type-panel .preview-title strong { font-size: 12px; }
+.result-type-empty { color: var(--muted); background: #f5f7f2; border-radius: 8px; padding: 15px; font-size: 13px; line-height: 1.6; }
+.result-type-panel .writeback-label { font-weight: 600; }
+.writeback-panel { display: grid; justify-items: start; gap: 14px; font-size: 13px; line-height: 1.6; }
+.writeback-panel > p { margin: 0; color: var(--muted); }
+.writeback-panel > .notice { width: 100%; margin: 0; overflow-wrap: anywhere; }
+.writeback-panel .notice p { margin: 4px 0 0; white-space: pre-wrap; }
+.writeback-panel .notice small { font-variant-numeric: tabular-nums; }
+.inventory-consent { display: flex; align-items: baseline; gap: 8px; padding: 10px 12px; border: 1px solid #e9d9b8; border-radius: 8px; background: #fcf7ea; color: #735622; }
+.inventory-consent input { flex: none; margin: 0; accent-color: var(--green); }
+.writeback-actions { display: flex; flex-wrap: wrap; gap: 10px 16px; align-items: center; }
+.writeback-actions .sync-btn:disabled[aria-busy="false"] { cursor: not-allowed; }
+.sku-submission { width: 100%; min-width: 0; }
+.sku-submission h3 { margin: 0 0 6px; font-size: 14px; }
+.sku-submission h3 small { margin-left: 5px; color: var(--muted); font-weight: 400; }
+.sku-submission ul { list-style: none; margin: 0; padding: 0; border-block-start: 1px solid var(--line); }
+.sku-submission li { padding: 8px 0; border-block-end: 1px solid var(--line); overflow-wrap: anywhere; }
+.sku-submission li div { display: flex; flex-wrap: wrap; gap: 2px 18px; color: var(--muted); font-variant-numeric: tabular-nums; }
+.attribute-summary, .attribute-note { color: var(--muted); font-size: 12px; line-height: 1.6; }
+.attribute-summary { margin-bottom: 10px; }
+.attribute-review .value-pair p { font-size: 13px; }
+.attribute-note { margin-top: 7px; overflow-wrap: anywhere; }
+.attribute-note strong { font-weight: 600; }
+.attribute-note a { display: inline-block; margin-inline-start: 8px; color: var(--green); }
+.attribute-estimates { width: 100%; min-width: 0; border: 1px solid var(--line); border-radius: 8px; padding: 9px 12px; }
+.attribute-estimates ul { margin: 4px 0 0; padding-inline-start: 20px; overflow-wrap: anywhere; }
+.attribute-corrections { width: 100%; min-width: 0; margin: 0; padding: 8px 12px; border: 1px solid var(--line); border-radius: 8px; }
+.attribute-corrections legend { padding: 0 4px; font-weight: 600; }
+.attribute-corrections label { display: flex; align-items: baseline; gap: 8px; padding: 4px 0; overflow-wrap: anywhere; }
+.attribute-corrections input { flex: none; margin: 0; accent-color: var(--green); }
+.result-return-json { margin: 0; max-height: 56dvh; overflow: auto; padding: 12px 14px; border: 1px solid var(--line); border-radius: 8px; background: #f6f8f4; font: 12px/1.65 ui-monospace, monospace; tab-size: 2; }
+@media (max-width: 640px) {
+  .result-type-tabs { gap: 0; }
+  .result-type-tabs button { padding-inline: 8px; gap: 3px; }
+  .result-type-panel { padding-top: 13px; }
+}

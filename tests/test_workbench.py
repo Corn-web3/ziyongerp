@@ -1,0 +1,431 @@
+import tempfile
+import threading
+import time
+import unittest
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from unittest.mock import patch
+
+from backend.coze import CozeError, CozeUncertain
+from backend.demo import DemoCatalog, DemoWorkflow, SHOP
+from backend.draft_return import build_return_draft
+from backend.miaoshou import MiaoshouError, MiaoshouWriteUncertain
+from backend.storage import Store, encode
+from backend.workbench import RequestError, Workbench
+
+
+class JobsTest(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        db = Path(directory.name) / "work.sqlite"
+        self.catalog = DemoCatalog(db)
+        self.flow = DemoWorkflow(self.catalog)
+        self.store = Store(db)
+        self.app = Workbench(self.store, self.catalog, self.flow, "demo")
+        self.addCleanup(self.app.pool.shutdown)
+        self.store.synchronize(self.app.scope, self.catalog.list_products())
+        self.ids = {p["draft_id"]: p["id"] for p in self.store.listing(self.app.scope)[0]}
+
+    def wait(self, draft):
+        end = time.monotonic() + 5
+        while time.monotonic() < end:
+            product = self.app.detail(self.ids[draft])
+            if product["job_status"] != "running":
+                return product
+            time.sleep(.01)
+        self.fail("Worker did not finish")
+
+    def test_original_reads_current_shop_draft_without_dispatch_or_state_changes(self):
+        uid = self.ids["10001"]
+        initial = self.store.get(uid, self.app.scope)
+        original = self.catalog.detail(SHOP, "10001")
+        self.store.synchronize("different-account", self.catalog.list_products())
+        foreign = self.store.listing("different-account")[0][0]["id"]
+        with patch.object(self.catalog, "detail", return_value=original) as detail, \
+             patch.object(self.catalog, "workflow_input") as prepare, patch.object(self.flow, "generate") as run:
+            self.assertEqual(self.app.original(uid), {"draft": original})
+            with self.assertRaises(KeyError):
+                self.app.original(foreign)
+            detail.assert_called_once_with(SHOP, "10001")
+            prepare.assert_not_called()
+            run.assert_not_called()
+        self.assertEqual(self.store.get(uid, self.app.scope), initial)
+
+    def test_original_reports_miaoshou_read_failure(self):
+        with patch.object(self.catalog, "detail", side_effect=MiaoshouError("无法连接妙手开放平台")):
+            with self.assertRaisesRegex(RequestError, "无法连接妙手开放平台") as raised:
+                self.app.original(self.ids["10001"])
+        self.assertEqual(raised.exception.status, 502)
+
+    def test_sku_submission_detail_matches_save_and_reports_invalid_generation(self):
+        shop, draft = "23", "45"
+        self.store.synchronize(self.app.scope, [{"shop_id": shop, "draft_id": draft, "shop_name": "店",
+                                                "title": "SKU 预览测试"}])
+        uid = next(p["id"] for p in self.store.listing(self.app.scope)[0] if p["draft_id"] == draft)
+        images = [f"https://supplier.example/{i}.jpg" for i in range(5)]
+        before = {"detailId": draft, "shopId": shop, "imgUrls": images,
+                  "skuMap": {";a;": {"price": 17, "imgUrl": images[0]}}}
+        price = {"sku_key": ";a;", "status": "priced", "original_price": 17,
+                 "adjusted_price": 51, "multiplier": 3}
+        count = {"sku_key": ";a;", "status": "identified", "image_url": images[0], "quantity": 1}
+        raw = {"sku_pricing": {"currency": "CNY", "rows": [price]}, "sku_quantities": {"rows": [count]}}
+        for generation in ("valid", "invalid"):
+            if generation == "invalid":
+                count.update(status="needs_review", quantity=None, reason="SKU 预览图不清晰")
+            self.store.claim(uid, self.app.scope, generation)
+            self.store.received(uid, generation, raw, before, shop, draft)
+            self.store.update(uid, generation, status="pending", job=None, action="run")
+            product = self.app.detail(uid)
+            self.assertEqual(product["generation_id"], generation)
+            preview = product["result"]["sku_submission"]
+            if generation == "valid":
+                sent = build_return_draft(shop, draft, before, before, raw)["skuMap"][";a;"]
+                row, = preview["rows"]
+                self.assertEqual((row["key"], row["original_price"]), (";a;", 17))
+                self.assertEqual((row["price"], row["classification"], row["quantity"], row["total"]),
+                                 (sent["price"], sent["skuClassification"],
+                                  sent["numberOfPieces"], sent["numberOfPiecesNew"]))
+            else:
+                self.assertIn("SKU 预览图不清晰", preview["error"])
+                self.assertNotIn("rows", preview)
+                self.assertEqual(product["raw_result"], raw)
+
+    def test_historical_attributes_use_generation_snapshot_and_do_not_propose_or_write(self):
+        draft_id = "10001"
+        uid = self.ids[draft_id]
+        with self.assertRaises(RequestError):
+            self.app.attributes(uid)
+        old = self.catalog.detail(SHOP, draft_id)
+        parent = dict(pid=5, templatePid=15, refPid=25, name="是否纺织品")
+        table = dict(pid=2, templatePid=16, refPid=26, name="封面成分")
+        old.update(cid="1495", attributes=[
+            {**parent, "values": [{"vid": 1, "name": "是"}]},
+            {**table, "values": [{"vid": 8, "name": "涤纶", "numberValue": 100, "valueUnit": "%"}]},
+        ])
+        rules = [
+            {**parent, "required": True}, {**table, "required": True, "valueType": "TABLE"},
+            {**table, "templatePid": 17, "name": "填充成分", "required": True, "valueType": "TABLE"},
+            {"pid": 3, "name": "隐藏项", "required": True, "parentTemplatePid": 15,
+             "showCondition": [{"parentRefPid": 25, "parentVids": [2]}]},
+            {"pid": 4, "name": "选填", "required": False},
+        ]
+        with patch.object(self.catalog, "detail", return_value=old):
+            self.app.run(uid)
+            self.wait(draft_id)
+        initial = self.store.get(uid, self.app.scope)
+        with patch.object(self.catalog, "category_rules", return_value={"productAttributeRules": rules}) as fetch, \
+             patch.object(self.catalog, "detail") as current, patch.object(self.flow, "generate") as run:
+            response = self.app.attributes(uid)
+            self.assertEqual(response["source"], "draft")
+            self.assertEqual(response["generation_id"], initial["generation_id"])
+            rows = response["rows"]
+            self.assertEqual([(r["name"], r["status"]) for r in rows],
+                             [("是否纺织品", "keep"), ("封面成分", "keep"), ("填充成分", "review")])
+            self.assertEqual(rows[1]["current"], old["attributes"][1]["values"])
+            self.assertEqual(rows[2]["current"], [])
+            self.assertTrue(all(r["selected"] == [] for r in rows))
+            fetch.assert_called_once_with(SHOP, "1495")
+            current.assert_not_called()
+            run.assert_not_called()
+            self.assertEqual(self.store.get(uid, self.app.scope), initial)
+            fetch.return_value = {}
+            with self.assertRaisesRegex(RequestError, "未返回"):
+                self.app.attributes(uid)
+
+    def test_simultaneous_clicks_refresh_and_completion(self):
+        release = threading.Event()
+        original = self.flow.generate
+
+        def hold(*args, **kwargs):
+            release.wait(3)
+            return original(*args, **kwargs)
+
+        with patch.object(self.flow, "generate", side_effect=hold) as generate:
+            with ThreadPoolExecutor(6) as clients:
+                responses = list(clients.map(self.app.run, [self.ids["10001"]] * 6))
+            self.assertTrue(all(x["status"] == "running" for x in responses))
+            self.store.synchronize(self.app.scope, self.catalog.list_products())
+            release.set()
+            product = self.wait("10001")
+            self.assertEqual(product["action"], "details")
+            self.assertTrue(product["result"]["changes"][0]["verified"])
+            self.app.run(self.ids["10001"])
+            self.assertEqual(generate.call_count, 1)
+
+    def test_partial_retries_only_write(self):
+        with patch.object(self.flow, "generate", wraps=self.flow.generate) as generate:
+            self.app.run(self.ids["10003"])
+            failed = self.wait("10003")
+            self.assertTrue(failed["has_result"])
+            self.assertEqual(failed["action"], "retry")
+            self.assertEqual(failed["status"], "completed")
+            self.app.run(self.ids["10003"])
+            verified = self.wait("10003")
+            self.assertEqual(verified["job_status"], "completed")
+            self.assertEqual(verified["raw_result"], failed["raw_result"])
+            self.assertEqual(verified["generated_at"], failed["generated_at"])
+            self.assertEqual(verified["result"]["outcome"], "complete")
+            self.assertEqual(generate.call_count, 1)
+
+    def test_submit_saved_generation_to_demo_without_rerunning_coze(self):
+        uid = self.ids["10003"]
+        self.app.run(uid)
+        product = self.wait("10003")
+        body = {"generation_id": product["generation_id"]}
+        with patch.object(self.flow, "generate") as generate, \
+             patch.object(self.catalog, "return_generated", wraps=self.catalog.return_generated) as submit:
+            receipt = self.app.writeback(uid, body)["writeback"]
+            self.assertEqual(receipt["status"], "success")
+            self.assertEqual(self.app.writeback(uid, body)["writeback"], receipt)
+            self.assertEqual(self.app.detail(uid)["writeback"], receipt)
+            self.assertEqual(self.catalog.detail(SHOP, "10003")["multiLanguageTitleMap"]["en"],
+                             product["raw_result"]["titles"]["en_title"])
+            self.assertEqual(self.catalog.detail(SHOP, "10003")["imgUrls"],
+                             [item["url"] for item in product["result"]["main_images"]])
+            self.assertIsNone(self.app.detail(self.ids["10002"])["writeback"])
+            submit.assert_called_once()
+            generate.assert_not_called()
+
+    def generate_attribute_result(self, **output_fields):
+        before = self.catalog.detail(SHOP, "10002")
+        before["attributes"] = [{"pid": "5", "values": [{"vid": 10, "name": "马"}]}]
+        payload = {"detail": before, "rules": {"productAttributeRules": [
+            {"pid": 5, "refPid": 105, "templatePid": 205, "name": "目标物种", "required": True,
+             "valueType": "SELECT", "chooseMaxNum": 1, "values": [{"vid": 11, "name": "猫"}]},
+            {"pid": 6, "refPid": 106, "templatePid": 206, "name": "材质", "required": True,
+             "valueType": "SELECT", "chooseMaxNum": 1, "values": [{"vid": 21, "name": "铁"}]},
+        ]}, "source": {"sourceAttrs": [{"name": "适用对象", "value": "猫"}]}}
+        raw = {"attribute_suggestions": [{"pid": 5, "selected_vids": [11], "evidence": "适用对象：猫"}],
+               "attribute_review": [{"pid": "6", "status": "fill", "selected": [{"vid": 21, "name": "铁"}]}]}
+        raw.update(output_fields)
+        with patch.object(self.catalog, "detail", return_value=before), \
+             patch.object(self.catalog, "workflow_input", return_value=payload), \
+             patch.object(self.flow, "generate", return_value=raw):
+            self.app.run(self.ids["10002"])
+            return self.wait("10002")
+
+    def test_new_workflow_policy_persists_inferred_choice_in_result(self):
+        product = self.generate_attribute_result(attribute_selection_policy="required_choices_v1",
+            attribute_suggestions=[{"pid": 6, "selected_vids": [21], "basis": "inferred", "reason": "按商品用途推断"}])
+        row = product["result"]["attribute_review"][1]
+        self.assertEqual((row["status"], row["selection_basis"], row["evidence"], row["selected"]),
+                         ("fill", "inferred", "", [{"vid": 21, "name": "铁"}]))
+        self.assertEqual(row, self.app.detail(product["id"])["result"]["attribute_review"][1])
+        with patch.object(self.catalog, "category_rules") as fetch:
+            attributes = self.app.attributes(product["id"])
+            self.assertEqual(attributes["rows"], product["result"]["attribute_review"])
+            self.assertEqual(attributes["source"], "generation")
+            fetch.assert_not_called()
+
+    def test_persist_validated_attributes_and_approve_only_this_generations_conflicts(self):
+        product = self.generate_attribute_result()
+        uid = product["id"]
+        rows = product["result"]["attribute_review"]
+        self.assertEqual([(r["pid"], r["status"]) for r in rows], [("5", "conflict"), ("6", "review")])
+        self.assertEqual(product["raw_result"]["attribute_review"][0]["status"], "fill")
+        self.assertEqual(self.app.detail(uid)["result"]["attribute_review"], rows)
+        body = {"generation_id": product["generation_id"]}
+        with patch.object(self.catalog, "return_generated", return_value="已保存") as save:
+            for malformed in [None, 5, "5", [5], ["5", "5"], ["6"], ["99"], [{}]]:
+                with self.assertRaises(RequestError):
+                    self.app.writeback(uid, {**body, "approved_attribute_pids": malformed})
+            save.assert_not_called()
+            approved = {**body, "approved_attribute_pids": ["5"]}
+            self.app.writeback(uid, approved)
+            self.app.writeback(uid, approved)
+            save.assert_called_once()
+            self.assertEqual(save.call_args.args[3]["attribute_review"], rows)
+            self.assertEqual(save.call_args.kwargs["approved_attribute_pids"], ["5"])
+            # A second browser cannot mistake the first browser's submission
+            # for a receipt covering a different selection.
+            with self.assertRaises(RequestError):
+                self.app.writeback(uid, body)
+
+    def test_conflicts_can_be_left_unapproved(self):
+        product = self.generate_attribute_result()
+        with patch.object(self.catalog, "return_generated", return_value="已保存") as save:
+            self.app.writeback(product["id"], {"generation_id": product["generation_id"]})
+            self.assertEqual(save.call_args.kwargs["approved_attribute_pids"], [])
+
+    def test_historical_outputs_cannot_supply_their_own_attribute_review(self):
+        uid = self.ids["10002"]
+        self.store.claim(uid, self.app.scope, "legacy")
+        before = self.catalog.detail(SHOP, "10002")
+        raw = {"attribute_review": [{"pid": "6", "status": "fill"}], "titles": {"en_title": "Test"}}
+        self.store.received(uid, "legacy", raw, before, SHOP, "10002")
+        self.store.update(uid, "legacy", status="pending", job=None, action="review")
+        product = self.app.detail(uid)
+        self.assertNotIn("attribute_review", product["result"])
+        self.assertEqual(product["raw_result"], raw)
+        with patch.object(self.catalog, "return_generated", return_value="已保存") as save:
+            self.app.writeback(uid, {"generation_id": product["generation_id"]})
+            self.assertNotIn("attribute_review", save.call_args.args[3])
+
+    def test_manual_write_error_and_uncertainty_are_visible_in_detail(self):
+        uid = self.ids["10002"]
+        self.app.run(uid)
+        body = {"generation_id": self.wait("10002")["generation_id"]}
+        for problem, status in [(MiaoshouError("类目与草稿不符"), "failed"),
+                                (MiaoshouWriteUncertain("连接中断，结果待核对"), "unknown")]:
+            with patch.object(self.catalog, "return_generated", side_effect=problem) as submit:
+                with self.assertRaises(RequestError) as error:
+                    self.app.writeback(uid, body)
+                self.assertEqual(error.exception.writeback, self.app.detail(uid)["writeback"])
+                self.assertEqual(error.exception.writeback["status"], status)
+                self.assertIn(str(problem), error.exception.writeback["message"])
+                submit.assert_called_once()
+
+    def test_inventory_risk_is_bound_to_the_previewed_generation(self):
+        uid = self.ids["10002"]
+        detail = self.catalog.detail(SHOP, "10002")
+        detail["skuMap"] = {"one": {"stock": 0}, "two": {"stock": 11}}
+        with patch.object(self.catalog, "detail", return_value=detail):
+            self.app.run(uid)
+            product = self.wait("10002")
+        warning = product["inventory_warning"]
+        self.assertEqual(warning["sku_count"], 2)
+        body = {"generation_id": product["generation_id"]}
+        with patch.object(self.catalog, "return_generated", return_value="保存成功") as submit:
+            for invalid in [body, {**body, "inventory_signature": "wrong"},
+                            {**body, "shop_id": "another"}, {"generation_id": "old"}]:
+                with self.assertRaises(RequestError):
+                    self.app.writeback(uid, invalid)
+            submit.assert_not_called()
+            receipt = self.app.writeback(uid, {**body, "inventory_signature": warning["signature"]})
+            self.assertEqual(receipt["writeback"]["status"], "success")
+            self.assertEqual(submit.call_args.kwargs["inventory_consent"]["stock"], {"one": 0, "two": 11})
+
+    def test_generation_succeeds_without_writeback_and_survives_failed_rerun_or_archiving(self):
+        self.app.run(self.ids["10002"])
+        product = self.wait("10002")
+        self.assertEqual((product["status"], product["action"]), ("completed", "review"))
+        self.assertTrue(product["result"]["reviews"])
+        uid = self.ids["10002"]
+        with patch.object(self.flow, "generate", side_effect=CozeError("额度不足")):
+            self.app.resolve(uid, {"resolution": "regenerate"})
+            retried = self.wait("10002")
+        self.assertEqual(retried["status"], "completed")
+        self.assertEqual(retried["raw_result"], product["raw_result"])
+        self.assertEqual(retried["result"], product["result"])
+        self.assertIn("额度", retried["error"])
+        self.store.synchronize(self.app.scope, [])
+        rows, _ = self.store.listing(self.app.scope)
+        self.assertEqual([(x["id"], x["listed"], x["status"]) for x in rows], [(uid, False, "completed")])
+        self.assertNotIn("raw_result", rows[0])
+        self.assertEqual(self.app.detail(uid)["raw_result"], product["raw_result"])
+        self.assertFalse(self.store.listing("other-account")[0])
+
+    def test_backfill_imports_only_actual_matched_coze_responses(self):
+        raw = {"source_meta": {"shop_id": SHOP, "detail_id": "10001"},
+               "titles": {"en_title": "Old output"},
+               "image_tasks": [{"source_url": "https://example.com/old.jpg", "role": "主图"}]}
+        with self.store.transaction() as db:
+            for draft, uid in self.ids.items():
+                before = self.catalog.detail(SHOP, draft)
+                db.execute("""UPDATE products SET raw_json=?,before_json=?,view_json=?,manual_receipt=?
+                              WHERE id=?""", (encode(raw), encode(before), encode({"images": []}),
+                                              int(draft == "10003"), uid))
+        restarted = Workbench(Store(self.store.path), self.catalog, self.flow, "demo")
+        self.addCleanup(restarted.pool.shutdown)
+        historical = restarted.detail(self.ids["10001"])
+        self.assertEqual(historical["raw_result"], raw)
+        self.assertEqual(historical["status"], "completed")
+        self.assertIsNone(historical["generated_at"])
+        self.assertEqual(historical["result"]["titles"][0]["after"], "Old output")
+        self.assertEqual(historical["result"]["images"][0]["original"], "https://example.com/old.jpg")
+        for draft in ("10002", "10003"):
+            self.assertEqual(restarted.detail(self.ids[draft])["status"], "pending")
+            self.assertIsNone(restarted.detail(self.ids[draft])["raw_result"])
+
+    def test_result_can_be_opened_while_waiting_for_miaoshou(self):
+        started, release = threading.Event(), threading.Event()
+        initial = self.catalog.detail(SHOP, "10002")
+        reads = iter((False, True))
+
+        def detail(*args):
+            if next(reads):
+                started.set()
+                release.wait(3)
+            return initial
+
+        raw = {"review_questions": ["需核实图片"]}
+        with patch.object(self.catalog, "detail", side_effect=detail), \
+             patch.object(self.flow, "generate", return_value=raw):
+            self.app.run(self.ids["10002"])
+            try:
+                self.assertTrue(started.wait(2))
+                product = self.app.detail(self.ids["10002"])
+                self.assertEqual((product["status"], product["job_status"]), ("completed", "running"))
+                self.assertEqual(product["raw_result"], raw)
+                self.assertFalse(product["result"]["changes"])
+            finally:
+                release.set()
+            self.wait("10002")
+
+    def test_foreign_response_cannot_be_opened_or_counted(self):
+        raw = {"source_meta": {"shop_id": "other", "detail_id": "10001"},
+               "titles": {"en_title": "Not this product"}}
+        with patch.object(self.flow, "generate", return_value=raw):
+            self.app.run(self.ids["10001"])
+            product = self.wait("10001")
+        self.assertEqual(product["status"], "pending")
+        self.assertIsNone(product["raw_result"])
+        self.assertFalse(product["result"]["titles"])
+
+    def test_recheck_after_failed_readback_does_not_regenerate(self):
+        real_detail = self.catalog.detail
+        count = [0]
+
+        def fail_second(*args):
+            count[0] += 1
+            if count[0] == 2:
+                raise MiaoshouError("回读暂时不可用")
+            return real_detail(*args)
+
+        with patch.object(self.catalog, "detail", side_effect=fail_second), \
+             patch.object(self.flow, "generate", wraps=self.flow.generate) as generate:
+            self.app.run(self.ids["10001"])
+            product = self.wait("10001")
+            self.assertEqual((product["status"], product["action"]), ("completed", "check"))
+            self.app.run(self.ids["10001"])
+            self.assertEqual(self.wait("10001")["status"], "completed")
+            self.assertEqual(generate.call_count, 1)
+
+    def test_indeterminate_call_cannot_be_replayed(self):
+        with patch.object(self.flow, "generate", side_effect=CozeUncertain("超时")) as generate:
+            self.app.run(self.ids["10001"])
+            product = self.wait("10001")
+            self.assertFalse(product["has_generation"])
+            self.assertEqual(product["action"], "check")
+            self.app.run(self.ids["10001"])
+            self.assertEqual(self.wait("10001")["action"], "check")
+            self.assertEqual(generate.call_count, 1)
+
+    def test_restart_can_resume_async_without_resubmitting(self):
+        uid = self.ids["10002"]
+        before = self.catalog.detail(self.catalog.list_products()[1]["shop_id"], "10002")
+        self.store.claim(uid, self.app.scope, "old")
+        self.store.update(uid, "old", phase="dispatch", execute_id="1234",
+                          before_json=encode(before), input_json=encode({"detail": before}))
+        self.store.recover(self.app.scope)
+        with patch.object(self.flow, "resume", create=True, return_value={"review_questions": ["需复核"]}) as resume, \
+             patch.object(self.flow, "generate") as generate:
+            self.app.run(uid)
+            self.assertEqual(self.wait("10002")["action"], "review")
+            resume.assert_called_once_with("1234")
+            generate.assert_not_called()
+
+    def test_preflight_failure_can_retry(self):
+        with patch.object(self.flow, "generate", side_effect=CozeError("工作流未发布")):
+            self.app.run(self.ids["10001"])
+            self.assertEqual(self.wait("10001")["action"], "retry")
+
+    def test_sync_error_preserves_cache_and_account_isolation(self):
+        with patch.object(self.catalog, "list_products", side_effect=MiaoshouError("同步失败")):
+            self.app._sync()
+        self.assertEqual(len(self.store.listing(self.app.scope)[0]), 3)
+        self.assertTrue(self.app.sync_error)
+        self.assertFalse(self.store.listing("other-account")[0])
+        with self.assertRaises(KeyError):
+            self.store.get(self.ids["10001"], "other-account")

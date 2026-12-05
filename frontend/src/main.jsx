@@ -1,0 +1,253 @@
+import React, { useCallback, useEffect, useRef, useState } from 'react'
+import { createRoot } from 'react-dom/client'
+import ProductDrawer, { OriginalDrawer } from './ProductDrawer'
+import ResultsPage from './ResultsPage'
+import { api, formatTime, Icon, ProductImage, statuses, Status } from './ui'
+import './styles.css'
+
+const filters = [
+  { value: 'all', label: '全部商品', icon: 'layers' },
+  ...Object.entries(statuses).map(([value, options]) => ({ value, ...options })),
+]
+const actionLabels = { run: '执行', retry: '重试', check: '核对结果', review: '查看建议', details: '查看结果' }
+const resource = id => '/api/products/' + encodeURIComponent(id) + '/run'
+
+function initialSelection() {
+  const params = new URL(window.location.href).searchParams
+  const status = params.get('status')
+  if (params.get('tab') === 'results' || status === 'completed') {
+    return { filter: 'completed', productId: params.get('product') }
+  }
+  return { filter: ['pending', 'running'].includes(status) ? status : 'all', productId: null }
+}
+
+function StatusTabs({ selected, counts, onChange }) {
+  function handleKey(event, index) {
+    const last = filters.length - 1
+    const next = { ArrowLeft: (index + last) % filters.length, ArrowRight: (index + 1) % filters.length, Home: 0, End: last }[event.key]
+    if (next === undefined) return
+    event.preventDefault()
+    event.currentTarget.parentElement.children[next].focus()
+    onChange(filters[next].value)
+  }
+
+  return <div className="filters" role="tablist" aria-label="商品生成状态">
+    {filters.map(({ value, label, icon }, i) => <button type="button" key={value} role="tab" id={'tab-' + value}
+      className={'filter ' + value} aria-selected={selected === value} aria-controls="status-panel"
+      tabIndex={selected === value ? 0 : -1} aria-label={counts ? label + '，' + counts[value] + ' 件' : label}
+      onClick={() => onChange(value)} onKeyDown={e => handleKey(e, i)}>
+      <span className="filter-label">{label}</span><span className="filter-icon"><Icon name={icon} size={18} /></span>
+      <b>{counts ? counts[value].toLocaleString('zh-CN') : '—'}</b>
+    </button>)}
+  </div>
+}
+
+function CozeSetup({ onSaved, configured = false, envManaged = false }) {
+  const [open, setOpen] = useState(false)
+  const [saving, setSaving] = useState(false)
+  const [error, setError] = useState('')
+  const input = useRef(null)
+
+  async function save(event) {
+    event.preventDefault()
+    const token = input.current.value.trim()
+    if (saving) return
+    if (!token) { setError('请输入扣子访问令牌。'); input.current.focus(); return }
+    setSaving(true)
+    setError('')
+    try {
+      await api('/api/config/coze', 'POST', undefined, { token })
+      if (input.current) input.current.value = ''
+      setOpen(false)
+      await onSaved()
+    } catch (e) {
+      setError(e.message.replaceAll(token, '＊＊＊'))
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  return <section className={configured ? 'header-setup' : 'coze-setup'} aria-label="扣子服务配置">
+    <div className="setup-heading">{!configured && <><Icon name="info" size={17} /><p>配置扣子访问令牌后，即可执行商品。</p></>}
+      <button type="button" className="text-btn" disabled={saving} aria-expanded={open} aria-controls="coze-setup-form"
+        onClick={() => { setOpen(!open); setError('') }}>{configured ? '扣子设置' : open ? '收起' : '配置令牌'}</button>
+    </div>
+    {open && (envManaged ? <div id="coze-setup-form" className="token-form environment-message">扣子令牌由服务端环境配置管理。</div> :
+    <form id="coze-setup-form" className="token-form" onSubmit={save} autoComplete="off">
+      <label>{configured ? '新的扣子访问令牌' : '扣子访问令牌'}<input ref={input} type="password" autoFocus autoComplete="off" autoCapitalize="none"
+        spellCheck={false} required placeholder="输入 API Token" /></label>
+      <button className="sync-btn" disabled={saving}>{saving ? '保存中' : configured ? '替换令牌' : '保存'}</button>
+      {error && <span role="alert" className="token-error">{error}</span>}
+    </form>)}
+  </section>
+}
+
+function ProductRow({ p, busy, error, onOpen, onOriginal, onPreview, onRun }) {
+  const titleButton = useRef(null)
+  const running = p.job_status === 'running'
+  const preview = p.has_generation
+  const original = p.status === 'pending' && !running && !preview
+  const opens = preview || running || ['review', 'details'].includes(p.action)
+  const label = preview ? '预览结果' : running ? '查看进度' : actionLabels[p.action] || '执行'
+  const extraAction = preview && p.listed && !running && ['retry', 'check', 'run'].includes(p.action)
+  const openDetails = preview ? onPreview : onOpen
+  const actionText = p.action === 'retry' && preview && p.stage?.includes('写') ? '重试写回' : actionLabels[p.action]
+  const productName = p.title || '无标题商品'
+  const displayError = error || (p.action !== 'review' || !preview ? p.error : '')
+  function openProduct() {
+    if (preview) onPreview(p.id)
+    else onOriginal(p, titleButton.current)
+  }
+  return <tr className={preview || original ? 'preview-row' : undefined} onClick={preview || original ? event => {
+    if (!event.target.closest('button, a') && !window.getSelection()?.toString()) openProduct()
+  } : undefined}>
+    <td className="col-product"><div className="product-cell">
+      <ProductImage url={p.image_url} /><div className="product-identity">
+        {preview || original ? <button type="button" ref={titleButton} className="product-title-btn" onClick={openProduct}
+          aria-haspopup={original ? 'dialog' : undefined} aria-label={(preview ? '预览商品 ' : '查看妙手原始详情，') + productName}><strong>{productName}</strong></button> : <strong>{productName}</strong>}
+        <small>草稿 ID <span>{p.draft_id}</span>{p.listed === false && ' · 已移出采集箱'}</small></div>
+    </div></td>
+    <td className="col-shop"><span>{p.shop_name || p.shop_id || '—'}</span></td>
+    <td className="col-status"><Status status={p.status} />
+      {displayError && <small className="row-error" role="status">{displayError}</small>}
+      {!displayError && p.stage && running && <small className="row-stage">{p.stage}</small>}
+    </td>
+    <td className="col-time" data-label="最近执行"><time dateTime={p.last_run_at || undefined}>{formatTime(p.last_run_at)}</time></td>
+    <td className="col-action"><div className="actions">
+      <button className={opens ? 'link-btn' : 'run-btn'} disabled={!opens && busy} aria-label={(!opens && busy ? '正在提交' : label) + '，' + p.title}
+        onClick={() => opens ? openDetails(p.id) : onRun(p.id)}>
+        {!opens && <Icon name={p.action === 'retry' || p.action === 'check' ? 'sync' : 'play'} size={13} />}
+        {!opens && busy ? '提交中' : label}{opens && <Icon name="next" size={13} />}
+      </button>
+      {extraAction && <button className="text-btn secondary-action" disabled={busy} onClick={() => onRun(p.id)}>{busy ? '提交中' : actionText}</button>}
+      {!opens && (p.has_result || p.action === 'check') && <button className="text-btn" onClick={() => onOpen(p.id)}>{p.has_result ? '查看结果' : '处理异常'}</button>}
+    </div></td>
+  </tr>
+}
+
+function App() {
+  const [data, setData] = useState(null)
+  const [loadError, setLoadError] = useState('')
+  const [syncError, setSyncError] = useState('')
+  const [busySync, setBusySync] = useState(false)
+  const [{ filter, productId }, setSelection] = useState(initialSelection)
+  const [query, setQuery] = useState('')
+  const [opened, setOpened] = useState(null)
+  const [busyIds, setBusyIds] = useState({})
+  const [rowErrors, setRowErrors] = useState({})
+  const timer = useRef()
+  const alive = useRef(true)
+  const request = useRef(0)
+  const locks = useRef(new Set())
+  const refresh = useCallback(async () => {
+    clearTimeout(timer.current)
+    const key = ++request.current
+    let delay = 12000
+    try {
+      const d = await api('/api/products')
+      if (!alive.current || key !== request.current) return
+      setData(d)
+      setLoadError('')
+      if (d.syncing || d.items.some(x => x.job_status === 'running')) delay = 1500
+    } catch (e) {
+      if (alive.current && key === request.current) setLoadError(e.message)
+    } finally {
+      if (alive.current && key === request.current) timer.current = setTimeout(refresh, delay)
+    }
+  }, [])
+  useEffect(() => {
+    alive.current = true
+    refresh()
+    return () => { alive.current = false; clearTimeout(timer.current) }
+  }, [refresh])
+  function selectFilter(value) {
+    setSelection(current => ({ ...current, filter: value }))
+  }
+  function previewProduct(id) {
+    if (filter !== 'completed') document.getElementById('tab-completed')?.focus()
+    setSelection({ filter: 'completed', productId: String(id) })
+  }
+  function openExecution(id) { setOpened({ type: 'execution', id }) }
+  function openOriginal(row, opener) { setOpened({ type: 'original', id: row.id, row, opener }) }
+  async function sync() {
+    if (busySync || data?.syncing) return
+    setBusySync(true)
+    setSyncError('')
+    try { await api('/api/sync', 'POST'); await refresh() }
+    catch (e) { setSyncError(e.message) }
+    finally { setBusySync(false) }
+  }
+  async function run(id) {
+    if (locks.current.has(id)) return
+    locks.current.add(id)
+    setBusyIds(s => ({ ...s, [id]: true }))
+    setRowErrors(s => ({ ...s, [id]: '' }))
+    try { await api(resource(id), 'POST') }
+    catch (e) { setRowErrors(s => ({ ...s, [id]: e.message })) }
+    finally {
+      await refresh()
+      setBusyIds(s => ({ ...s, [id]: false }))
+      locks.current.delete(id)
+    }
+  }
+
+  const items = data?.items || []
+  const term = query.trim().toLowerCase()
+  const shown = items.filter(p => (filter === 'all' || p.status === filter) &&
+    (!term || [p.title, p.draft_id, p.shop_name, p.shop_id].some(s => String(s ?? '').toLowerCase().includes(term))))
+  const completedItems = items.filter(p => p.has_generation)
+    .sort((a, b) => (b.generated_at || b.last_run_at || '').localeCompare(a.generated_at || a.last_run_at || ''))
+  const counts = { all: items.length, pending: 0, running: 0, completed: 0 }
+  for (const p of items) if (p.status in statuses) counts[p.status]++
+  const isSyncing = busySync || data?.syncing
+  const error = loadError || syncError || data?.sync_error
+  const empty = !shown.length
+  const initialLoading = !data && !error || isSyncing && !items.length
+  const isFiltered = filter !== 'all' || term
+  const selected = items.find(p => p.id === opened?.id)
+  return <>
+    <header className="app-bar"><div className="bar-inner">
+      <div className="brand"><span className="brand-mark"><Icon name="layers" size={23} /></span>妙手商品工作流</div>
+      <div className="header-tools">
+        {data?.mode === 'live' && data.coze_ready && <CozeSetup configured envManaged={data.coze_env_managed} onSaved={refresh} />}
+        <div className="mode">{data && <><span className={'connection-dot ' + (data.mode === 'demo' ? 'demo' : '')} />{data.mode === 'demo' ? '演示数据' : '妙手实盘'}</>}</div>
+      </div>
+    </div></header>
+    <main>
+      <div className="page-heading">
+        <div><div className="collection"><Icon name="box" size={15} />Temu 全托管采集箱</div><h1>商品生成工作台</h1></div>
+        <div className="sync-area"><button className="sync-btn" onClick={sync} disabled={isSyncing}><Icon name="sync" size={16} className={isSyncing ? 'spin' : ''} />{isSyncing ? '正在同步' : '刷新商品'}</button>
+          <small>上次同步　{formatTime(data?.synced_at)}</small></div>
+      </div>
+      {error && (filter !== 'completed' || !loadError) && <div className="notice warn" role="alert"><Icon name="info" size={17} /><span>{error}</span></div>}
+      {data?.mode === 'live' && data.coze_ready === false && <CozeSetup envManaged={data.coze_env_managed} onSaved={refresh} />}
+      <StatusTabs selected={filter} counts={data ? counts : null} onChange={selectFilter} />
+      <div role="tabpanel" id="status-panel" aria-labelledby={'tab-' + filter}>
+        {filter === 'completed'
+          ? <ResultsPage items={completedItems} loading={initialLoading} error={loadError}
+              productId={productId} onSelectProduct={previewProduct} onOpenDetails={openExecution}
+              onGoToProducts={() => selectFilter('all')} onChanged={refresh} />
+          : <section className="ledger" aria-labelledby="list-title">
+            <div className="ledger-head"><div className="list-title"><h2 id="list-title">商品列表</h2><span>{shown.length.toLocaleString('zh-CN')} 件</span></div>
+              <label className="search"><Icon name="search" size={16} /><input value={query} onChange={e => setQuery(e.target.value)} type="search"
+                placeholder="搜索商品名称或 ID" aria-label="搜索商品名称、店铺或草稿 ID" /></label>
+            </div>
+            {!empty && <table><colgroup><col className="width-product" /><col className="width-shop" /><col className="width-status" /><col className="width-time" /><col className="width-action" /></colgroup>
+              <thead><tr><th scope="col">商品信息</th><th scope="col">店铺</th><th scope="col">AI 生成状态</th><th scope="col">最近执行</th><th scope="col" className="right">操作</th></tr></thead>
+              <tbody>{shown.map(p => <ProductRow key={p.id} p={p} busy={busyIds[p.id]} error={rowErrors[p.id]} onPreview={previewProduct} onOpen={openExecution} onOriginal={openOriginal} onRun={run} />)}</tbody>
+            </table>}
+            {empty && <div className="empty" role="status"><div className="empty-symbol"><Icon name={initialLoading ? 'sync' : isFiltered ? 'search' : 'box'} size={26} className={initialLoading ? 'spin' : ''} /></div>
+              <h3>{initialLoading ? '正在读取商品' : error && !items.length ? '暂时无法读取商品' : isFiltered ? '没有符合条件的商品' : '还没有商品'}</h3>
+              {!initialLoading && (isFiltered
+                ? <button className="text-btn" onClick={() => { selectFilter(term ? filter : 'all'); setQuery('') }}>{term ? '清除搜索' : '查看全部商品'}</button>
+                : <p>点击「刷新商品」，读取采集箱中的店铺草稿。</p>)}
+            </div>}
+          </section>}
+      </div>
+    </main>
+    {opened?.type === 'execution' && <ProductDrawer key={opened.id} id={opened.id} row={selected} onChanged={refresh} onClose={() => setOpened(null)} />}
+    {opened?.type === 'original' && <OriginalDrawer key={opened.id} row={selected || opened.row} opener={opened.opener} onClose={() => setOpened(null)} />}
+  </>
+}
+
+createRoot(document.getElementById('root')).render(<App />)

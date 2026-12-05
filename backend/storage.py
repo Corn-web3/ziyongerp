@@ -1,0 +1,284 @@
+"""Durable product state, isolated by connection and by draft identity."""
+import hashlib
+import json
+import sqlite3
+from contextlib import contextmanager
+from datetime import datetime, timezone
+from uuid import uuid4
+
+from .results import matches_product
+
+
+def now():
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def encode(value):
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+
+
+def _verification(view):
+    if view is None:
+        return None
+    return encode({k: view[k] for k in ("outcome", "message", "changes") if k in view})
+
+
+class Store:
+    def __init__(self, path):
+        self.path = path
+        with self.transaction() as db:
+            db.execute("PRAGMA journal_mode=WAL")
+            db.executescript("""
+                CREATE TABLE IF NOT EXISTS products (
+                    id TEXT PRIMARY KEY, scope TEXT NOT NULL, shop_id TEXT NOT NULL,
+                    draft_id TEXT NOT NULL, shop_name TEXT, title TEXT, image_url TEXT,
+                    listed INTEGER NOT NULL DEFAULT 1, list_order INTEGER NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'pending', action TEXT NOT NULL DEFAULT 'run',
+                    stage TEXT NOT NULL DEFAULT '', error TEXT NOT NULL DEFAULT '',
+                    last_run_at TEXT, job TEXT, execute_id TEXT, phase TEXT NOT NULL DEFAULT '',
+                    before_json TEXT, input_json TEXT, raw_json TEXT, view_json TEXT,
+                    manual_receipt INTEGER NOT NULL DEFAULT 0,
+                    UNIQUE(scope, shop_id, draft_id)
+                );
+                CREATE INDEX IF NOT EXISTS products_list ON products(scope, listed, list_order);
+                CREATE TABLE IF NOT EXISTS syncs (scope TEXT PRIMARY KEY, synced_at TEXT NOT NULL);
+            """)
+            db.execute("BEGIN IMMEDIATE")
+            columns = {column["name"] for column in db.execute("PRAGMA table_info(products)")}
+            if "manual_receipt" not in columns:
+                db.execute("ALTER TABLE products ADD COLUMN manual_receipt INTEGER NOT NULL DEFAULT 0")
+            if "applied_prices_json" not in columns:
+                db.execute("ALTER TABLE products ADD COLUMN applied_prices_json TEXT")
+            db.execute("""CREATE TABLE IF NOT EXISTS generated_results (
+                product_id TEXT PRIMARY KEY REFERENCES products(id), returned_at TEXT,
+                raw_json TEXT NOT NULL, before_json TEXT, verification_json TEXT,
+                generation_id TEXT NOT NULL DEFAULT '', attribute_review_json TEXT
+            )""")
+            result_columns = {c["name"] for c in db.execute("PRAGMA table_info(generated_results)")}
+            if "generation_id" not in result_columns:
+                db.execute("ALTER TABLE generated_results ADD COLUMN generation_id TEXT NOT NULL DEFAULT ''")
+            if "attribute_review_json" not in result_columns:
+                db.execute("ALTER TABLE generated_results ADD COLUMN attribute_review_json TEXT")
+            if "price_bases_json" not in result_columns:
+                db.execute("ALTER TABLE generated_results ADD COLUMN price_bases_json TEXT")
+            db.execute("""CREATE TABLE IF NOT EXISTS manual_writebacks (
+                product_id TEXT PRIMARY KEY REFERENCES products(id), generation_id TEXT NOT NULL,
+                attempt_id TEXT NOT NULL, status TEXT NOT NULL, message TEXT NOT NULL, updated_at TEXT NOT NULL,
+                approved_attributes_json TEXT NOT NULL DEFAULT '[]'
+            )""")
+            if "approved_attributes_json" not in {c["name"] for c in db.execute("PRAGMA table_info(manual_writebacks)")}:
+                db.execute("ALTER TABLE manual_writebacks ADD COLUMN approved_attributes_json TEXT NOT NULL DEFAULT '[]'")
+            # Older workbenches only recorded when a job was started.
+            # Keep unknown completion times NULL when importing their Coze responses.
+            for row in db.execute("""
+                SELECT p.id,p.shop_id,p.draft_id,p.raw_json,p.before_json,p.view_json
+                FROM products p LEFT JOIN generated_results g ON g.product_id=p.id
+                WHERE g.product_id IS NULL AND p.raw_json IS NOT NULL AND p.manual_receipt=0
+            """):
+                raw = json.loads(row["raw_json"])
+                before = json.loads(row["before_json"] or "{}")
+                if matches_product(raw, before, row["shop_id"], row["draft_id"]):
+                    db.execute("""
+                        INSERT INTO generated_results(product_id,raw_json,before_json,verification_json)
+                        VALUES(?,?,?,?)
+                    """, (row["id"], row["raw_json"], row["before_json"],
+                          _verification(json.loads(row["view_json"] or "null"))))
+            # A pre-version receipt belongs to the then-current legacy generation only.
+            for row in db.execute("SELECT product_id FROM generated_results WHERE generation_id=''").fetchall():
+                version = (uuid4().hex, row["product_id"])
+                db.execute("UPDATE generated_results SET generation_id=? WHERE product_id=?", version)
+                db.execute("UPDATE manual_writebacks SET generation_id=? WHERE product_id=? AND generation_id=''", version)
+
+    @contextmanager
+    def transaction(self):
+        db = sqlite3.connect(self.path, timeout=15)
+        db.row_factory = sqlite3.Row
+        try:
+            with db:
+                yield db
+        finally:
+            db.close()
+
+    def synchronize(self, scope, rows):
+        with self.transaction() as db:
+            db.execute("UPDATE products SET listed=0 WHERE scope=?", (scope,))
+            for order, row in enumerate(rows):
+                key = encode([scope, row["shop_id"], row["draft_id"]]).encode()
+                uid = hashlib.sha256(key).hexdigest()[:32]
+                db.execute("""
+                    INSERT INTO products(id,scope,shop_id,draft_id,shop_name,title,image_url,list_order)
+                    VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(scope,shop_id,draft_id) DO UPDATE SET
+                    shop_name=excluded.shop_name,title=excluded.title,image_url=excluded.image_url,
+                    list_order=excluded.list_order,listed=1
+                """, (uid, scope, row["shop_id"], row["draft_id"], row["shop_name"],
+                      row["title"], row.get("image_url", ""), order))
+            db.execute("INSERT OR REPLACE INTO syncs VALUES(?,?)", (scope, now()))
+
+    @staticmethod
+    def public(row):
+        fields = ("id", "shop_id", "draft_id", "shop_name", "title", "image_url",
+                  "stage", "error", "last_run_at", "action", "generated_at")
+        generated = bool(row["has_generation"])
+        status = "completed" if generated else "running" if row["status"] == "running" else "pending"
+        return {**{k: row[k] for k in fields}, "listed": bool(row["listed"]),
+                "status": status, "job_status": row["status"], "has_generation": generated,
+                "has_result": generated or bool(row["has_result"])}
+
+    def listing(self, scope):
+        with self.transaction() as db:
+            rows = db.execute("""
+                SELECT id,shop_id,draft_id,shop_name,title,image_url,status,stage,error,last_run_at,
+                       listed,action,view_json IS NOT NULL AS has_result,
+                       g.product_id IS NOT NULL AS has_generation,g.returned_at AS generated_at
+                FROM products p LEFT JOIN generated_results g ON g.product_id=p.id
+                WHERE scope=? AND (listed=1 OR status='running' OR g.product_id IS NOT NULL)
+                ORDER BY listed DESC,list_order,id
+            """, (scope,)).fetchall()
+            sync = db.execute("SELECT synced_at FROM syncs WHERE scope=?", (scope,)).fetchone()
+        return [self.public(row) for row in rows], sync[0] if sync else None
+
+    @staticmethod
+    def _product(db, uid, scope):
+        row = db.execute("""
+            SELECT p.*,view_json IS NOT NULL AS has_result,
+                   g.product_id IS NOT NULL AS has_generation,g.returned_at AS generated_at,
+                   g.raw_json AS generated_raw,g.before_json AS generated_before,
+                   g.verification_json AS generated_verification,g.generation_id,g.attribute_review_json,
+                   g.price_bases_json,w.approved_attributes_json,
+                   w.status AS write_status,w.message AS write_message,w.updated_at AS write_time
+            FROM products p LEFT JOIN generated_results g ON g.product_id=p.id
+            LEFT JOIN manual_writebacks w ON w.product_id=p.id AND w.generation_id=g.generation_id
+            WHERE p.id=? AND p.scope=?
+        """, (uid, scope)).fetchone()
+        if row is None:
+            raise KeyError("找不到此商品")
+        result = dict(row)
+        receipt = dict(status=result.pop("write_status"), message=result.pop("write_message"),
+                       updated_at=result.pop("write_time"))
+        result["writeback"] = receipt if receipt["status"] else None
+        return result
+
+    def get(self, uid, scope):
+        with self.transaction() as db:
+            return self._product(db, uid, scope)
+
+    def claim_writeback(self, uid, scope, *, generation_id=None, approved_attribute_pids=()):
+        """Read the exact generation being sent and reserve its product before contacting Miaoshou."""
+        with self.transaction() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = self._product(db, uid, scope)
+            if not row["has_generation"]:
+                raise ValueError("请先生成这件商品")
+            if generation_id is not None and row["generation_id"] != generation_id:
+                raise ValueError("这件商品已有新的生成结果，请刷新后重新查看")
+            approvals = encode(sorted(approved_attribute_pids))
+            if row["writeback"] and row["writeback"]["status"] in ("running", "success"):
+                if approvals != row["approved_attributes_json"]:
+                    raise ValueError("这次生成已有其他属性选择的回传记录，请刷新核对。")
+                return None, row
+            if not row["listed"]:
+                raise ValueError("草稿已移出当前商品列表，请刷新商品")
+            if row["status"] == "running":
+                raise ValueError("商品正在执行，请稍后回传")
+            attempt = uuid4().hex
+            receipt = dict(status="running", message="正在回传妙手", updated_at=now())
+            db.execute("""
+                INSERT OR REPLACE INTO manual_writebacks
+                (product_id,generation_id,attempt_id,status,message,updated_at,approved_attributes_json)
+                VALUES(?,?,?,?,?,?,?)
+            """, (uid, row["generation_id"], attempt, receipt["status"], receipt["message"], receipt["updated_at"], approvals))
+            row["writeback"] = receipt
+            return attempt, row
+
+    def finish_writeback(self, uid, attempt, status, message, *, applied_prices=None):
+        if status not in ("success", "failed", "unknown"):
+            raise ValueError("无效的回传状态")
+        updated_at = now()
+        with self.transaction() as db:
+            changed = db.execute("""
+                UPDATE manual_writebacks SET status=?,message=?,updated_at=?
+                WHERE product_id=? AND attempt_id=? AND status='running'
+            """, (status, message, updated_at, uid, attempt))
+            if changed.rowcount != 1:
+                raise ValueError("这次回传状态已更新，请刷新详情")
+            if status == "success" and applied_prices is not None:
+                db.execute("UPDATE products SET applied_prices_json=? WHERE id=?", (encode(applied_prices), uid))
+        return dict(status=status, message=message, updated_at=updated_at)
+
+    def received(self, uid, job, raw, before, shop, draft, *, attribute_review=None, price_bases=None):
+        """Commit the worker response and its preview together before any read-back."""
+        response = encode(raw)
+        with self.transaction() as db:
+            updated = db.execute("""
+                UPDATE products SET raw_json=?,phase='verify',view_json=NULL
+                WHERE id=? AND job=? AND manual_receipt=0
+            """, (response, uid, job))
+            if updated.rowcount and matches_product(raw, before, shop, draft):
+                db.execute("""
+                    INSERT OR REPLACE INTO generated_results
+                        (product_id,returned_at,raw_json,before_json,verification_json,generation_id,attribute_review_json,price_bases_json)
+                    VALUES(?,?,?,?,NULL,?,?,?)
+                """, (uid, now(), response, encode(before), job,
+                      encode(attribute_review) if attribute_review is not None else None,
+                      encode(price_bases) if price_bases else None))
+
+    def claim(self, uid, scope, job, expected_action=None):
+        with self.transaction() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute("SELECT * FROM products WHERE id=? AND scope=?", (uid, scope)).fetchone()
+            if row is None or not row["listed"]:
+                raise KeyError("草稿已移出当前商品列表，请刷新")
+            if row["status"] in ("running", "completed") or row["action"] == "review":
+                return None
+            if expected_action is not None and row["action"] != expected_action:
+                return None
+            if db.execute("SELECT 1 FROM manual_writebacks WHERE product_id=? AND status='running'", (uid,)).fetchone():
+                return None
+            db.execute("""
+                UPDATE products SET status='running',stage='等候处理',last_run_at=?,job=?,error='',
+                       phase='queued' WHERE id=?
+            """, (now(), job, uid))
+            return dict(row)
+
+    def update(self, uid, active_job, *, generation_verification=None, **values):
+        # Column names come only from the worker's explicitly named keyword arguments.
+        sql = ", ".join(f"{key}=?" for key in values)
+        with self.transaction() as db:
+            updated = db.execute(f"UPDATE products SET {sql} WHERE id=? AND job=?",
+                                 (*values.values(), uid, active_job))
+            if updated.rowcount and generation_verification is not None:
+                db.execute("UPDATE generated_results SET verification_json=? WHERE product_id=?",
+                           (_verification(generation_verification), uid))
+
+    def resolve(self, previous, **values):
+        """Change only the pending attempt the operator actually reviewed."""
+        sql = ", ".join(f"{key}=?" for key in values)
+        with self.transaction() as db:
+            updated = db.execute(f"""
+                UPDATE products SET {sql} WHERE id=? AND scope=? AND listed=1 AND status='pending'
+                    AND job IS NULL AND action=? AND raw_json IS ? AND execute_id IS ?
+                    AND last_run_at IS ? AND view_json IS ?
+                    AND NOT EXISTS (SELECT 1 FROM manual_writebacks WHERE product_id=products.id AND status='running')
+            """, (*values.values(), previous["id"], previous["scope"], previous["action"],
+                  previous["raw_json"], previous["execute_id"], previous["last_run_at"], previous["view_json"]))
+            if updated.rowcount != 1:
+                return None
+            row = db.execute("SELECT * FROM products WHERE id=?", (previous["id"],)).fetchone()
+            return dict(row)
+
+    def recover(self, scope):
+        with self.transaction() as db:
+            db.execute("""
+                UPDATE manual_writebacks SET status='unknown',message=?,updated_at=?
+                WHERE status='running' AND product_id IN (SELECT id FROM products WHERE scope=?)
+            """, ("服务重启，妙手回传结果待核对，请先检查妙手草稿。", now(), scope))
+            db.execute("""
+                UPDATE products SET status='pending',job=NULL,
+                  action=CASE WHEN raw_json IS NOT NULL OR execute_id IS NOT NULL OR phase='dispatch' OR action='check'
+                              THEN 'check' ELSE 'retry' END,
+                  error=CASE WHEN raw_json IS NOT NULL THEN '服务已重启，点击核对妙手中的结果'
+                             WHEN phase='dispatch' OR action='check' THEN '调用中断，请核对扣子运行记录'
+                             ELSE '上次任务中断，可以重试' END,
+                  stage='上次执行中断'
+                WHERE scope=? AND status='running'
+            """, (scope,))

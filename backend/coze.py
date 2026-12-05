@@ -1,0 +1,186 @@
+"""Single-product calls to the published Coze workflow."""
+
+import json
+import os
+import socket
+import time
+from http.client import HTTPException
+from urllib.error import HTTPError, URLError
+from urllib.request import HTTPRedirectHandler, Request, build_opener
+
+
+class CozeError(RuntimeError):
+    """The request could not start or cannot be configured as requested."""
+
+
+class CozeUncertain(CozeError):
+    """The workflow could have changed the remote draft. Do not replay it."""
+
+
+class _NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def _unpack(payload):
+    # The endpoint serializes data; the end node may also serialize its output.
+    for _ in range(10):
+        if isinstance(payload, str):
+            try:
+                payload = json.loads(payload)
+            except ValueError:
+                break
+        elif isinstance(payload, dict):
+            if "Output" in payload:
+                payload = payload["Output"]
+            elif "content_type" in payload and "type_for_model" in payload and "data" in payload:
+                payload = payload["data"]
+            elif len(payload) == 1 and next(iter(payload)) in ("output", "result", "data"):
+                payload = next(iter(payload.values()))
+            else:
+                return payload
+        else:
+            break
+    raise CozeUncertain("扣子已接收请求，但结束节点没有返回可识别的商品 JSON。请核对本次运行记录。")
+
+
+class Coze:
+    def __init__(self):
+        self.token = (os.getenv("COZE_API_TOKEN") or os.getenv("COZE_API_KEY") or "").strip()
+        self.workflow_id = os.getenv("COZE_WORKFLOW_ID", "7715288855662985225").strip()
+        self.writeback_id = os.getenv("COZE_WRITEBACK_WORKFLOW_ID", "").strip()
+        self.opener = build_opener(_NoRedirect())
+
+    @property
+    def ready(self):
+        return bool(self.token and self.workflow_id)
+
+    def generate(self, product_input, on_started=None):
+        asynchronous = os.getenv("COZE_ASYNC", "").strip() == "1"
+        return self._run(self.workflow_id, product_input, asynchronous, on_started)
+
+    def _run(self, workflow_id, product_input, asynchronous=False, on_started=None):
+        if not self.token:
+            raise CozeError("尚未配置扣子令牌 COZE_API_TOKEN。")
+        if not workflow_id:
+            raise CozeError("尚未配置已发布的扣子工作流 ID。")
+        body = {
+            "workflow_id": workflow_id,
+            "parameters": {"input": json.dumps(product_input, ensure_ascii=False, allow_nan=False)},
+        }
+        if asynchronous:
+            body["is_async"] = True
+        for name in ("bot_id", "app_id"):
+            value = os.getenv("COZE_" + name.upper(), "").strip()
+            if value:
+                body[name] = value
+        request = Request(
+            "https://api.coze.cn/v1/workflow/run",
+            data=json.dumps(body, ensure_ascii=False).encode("utf-8"),
+            headers={"Authorization": "Bearer " + self.token, "Content-Type": "application/json"},
+            method="POST",
+        )
+        api = self._fetch(request, allow_execute_id=asynchronous)
+        if asynchronous:
+            execute_id = str(api.get("execute_id") or "")
+            if not execute_id.isascii() or not execute_id.isdecimal():
+                raise CozeUncertain("扣子已接收异步调用，但缺少有效的执行 ID。")
+            if on_started is not None:
+                on_started(execute_id)
+            return self.resume(execute_id)
+        if api.get("interrupt_data"):
+            raise CozeUncertain("本次扣子运行正在等待交互，请在扣子运行记录中核对。")
+        return _unpack(api.get("data"))
+
+    def _fetch(self, request, allow_execute_id=False):
+        try:
+            with self.opener.open(request, timeout=95) as response:
+                api = json.load(response)
+        except HTTPError as exc:
+            # Auth/validation/rate limiting rejects the call before execution.
+            if exc.code in (400, 401, 403, 404, 405, 413, 415, 422, 429):
+                raise CozeError(f"扣子拒绝调用（HTTP {exc.code}）。请检查令牌、工作流发布状态和调用额度。") from exc
+            raise CozeUncertain(f"扣子返回 HTTP {exc.code}，执行结果待核对。") from exc
+        except URLError as exc:
+            if isinstance(exc.reason, (ConnectionRefusedError, socket.gaierror)):
+                raise CozeError("未能连接扣子 API，请检查网络连接。") from exc
+            raise CozeUncertain("扣子连接中断，无法确认工作流是否已执行。") from exc
+        except (OSError, HTTPException, ValueError) as exc:
+            raise CozeUncertain("扣子响应超时、不完整或无法解析，请核对远端运行结果。") from exc
+
+        if not isinstance(api, dict) or (
+            "code" not in api and not (allow_execute_id and api.get("execute_id"))
+        ):
+            raise CozeUncertain("扣子响应缺少执行状态，请核对远端运行记录。")
+        if str(api.get("code", 0)) != "0":
+            code = str(api["code"])[:15]
+            message = str(api.get("msg") or "请查看扣子运行记录").replace(self.token, "＊＊＊")[:240]
+            # Known preflight failures. Other node errors may follow a write.
+            rejected = {"4000", "4006", "4008", "4009", "4015", "4100", "4101", "4102", "4200", "6003", "700012006"}
+            cls = CozeError if code in rejected else CozeUncertain
+            raise cls(f"扣子返回 {code}，{message}")
+        return api
+
+    def resume(self, execute_id):
+        """Poll the original asynchronous execution, without submitting a POST."""
+        if not self.ready or not str(execute_id).isdecimal() or not self.workflow_id.isdecimal():
+            raise CozeUncertain("请检查已保存的扣子执行 ID、工作流 ID 和查询令牌。")
+        endpoint = f"https://api.coze.cn/v1/workflows/{self.workflow_id}/run_histories/{execute_id}"
+        request = Request(endpoint, headers={"Authorization": "Bearer " + self.token})
+        deadline = time.monotonic() + 600
+        while time.monotonic() < deadline:
+            try:
+                data = self._fetch(request).get("data")
+            except CozeError as exc:
+                raise CozeUncertain(f"暂时无法查询原扣子任务 {execute_id}。{exc}") from exc
+            if not isinstance(data, list) or len(data) != 1 or not isinstance(data[0], dict):
+                raise CozeUncertain(f"扣子任务 {execute_id} 的查询结果不完整。")
+            history = data[0]
+            if str(history.get("execute_id", "")) != str(execute_id):
+                raise CozeUncertain("查询返回的执行 ID 与已保存的任务不一致。")
+            if history.get("is_output_trimmed") or history.get("interrupt_data"):
+                raise CozeUncertain(f"扣子任务 {execute_id} 输出不完整或正在等待交互。")
+            status = history.get("execute_status")
+            if status == "Success":
+                return _unpack(history.get("output"))
+            if status != "Running":
+                code = str(history.get("error_code") or status)[:32]
+                raise CozeUncertain(f"扣子任务 {execute_id} 未成功（{code}），请核对远端运行记录。")
+            time.sleep(3)
+        raise CozeUncertain(f"扣子任务 {execute_id} 仍在执行，可再次查询原任务。")
+
+    def retry_write(self, product_input, result, pending_changes):
+        """Use only the dedicated writeback flow, with optimistic preconditions."""
+        if not self.writeback_id or self.writeback_id == self.workflow_id:
+            raise CozeError("生成结果已保留。请配置独立的 COZE_WRITEBACK_WORKFLOW_ID 以便只补写差异。")
+        receipt = result.get("writeback") or {}
+        if not pending_changes or any(change["verified"] for change in pending_changes):
+            raise CozeError("没有可补写的未匹配字段。")
+        changes = [
+            {"path": change["path"], "expected": change["current"], "value": change["after"]}
+            for change in pending_changes
+        ]
+        write_input = {"shop_id": receipt["shop_id"], "draft_id": receipt["draft_id"], "changes": changes}
+        response = self._run(self.writeback_id, write_input)
+        ack = response.get("writeback")
+        if not isinstance(ack, dict) or any(
+            str(ack.get(key, "")) != str(write_input[key]) for key in ("shop_id", "draft_id")
+        ):
+            raise CozeUncertain("补写已调用，返回的目标与本件草稿不符或缺少回执，请回读核对。")
+        if ack.get("status") not in WRITEBACK_STATUSES:
+            raise CozeUncertain("补写已调用，但回执缺少可识别的写回状态，请回读核对。")
+        if "changes" in ack:
+            expected = [{"path": c["path"], "value": c["value"]} for c in changes]
+            acknowledged = ack["changes"]
+            if not isinstance(acknowledged, list) or any(
+                not isinstance(item, dict)
+                or {"path": item.get("path"), "value": item.get("value")} not in expected
+                for item in acknowledged
+            ):
+                raise CozeUncertain("补写回执含本次请求范围以外的字段或值，请核对工作流记录。")
+        # Keep *all* original fields for final readback, including fields that
+        # already matched before this repair. A repair may return a subset.
+        return {**result, "writeback": {**receipt, "status": ack["status"]}}
+
+
+WRITEBACK_STATUSES = ("applied", "unchanged", "partial", "failed", "unknown")
