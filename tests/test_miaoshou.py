@@ -7,7 +7,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from backend.miaoshou import DETAIL, LIST, RULES, SOURCE, Miaoshou, MiaoshouError, _sku_mapping
+from backend.miaoshou import DETAIL, LIST, RULES, SIZE_TEMPLATES, SIZE_TEMPLATE_DETAIL, SOURCE, Miaoshou, MiaoshouError, _sku_mapping
 
 
 def row(draft_id, *shops):
@@ -76,10 +76,11 @@ class MiaoshouTests(unittest.TestCase):
         draft = {"detailId": "34", "shopId": "7", "cid": "123", "skuMap": {";a;": {"itemNum": "red"}}}
         source = {"commonCollectBoxDetailId": 24, "skuMap": {";红;": {"itemNum": "red"}}, "cateList": ["用品", "碗"]}
         listing = {"items": [row(34, 7)], "total": 1}
-        results = [listing, {"editCommonCollectBoxDetail": source}, {"requiredSizeChart": True}]
+        results = [listing, {"editCommonCollectBoxDetail": source}, {"requiredSizeChart": True}, {"sizeTemplateList": []}]
         with patch.object(self.client, "_call", side_effect=results) as call:
             bundle = self.client.workflow_input(7, 34, draft)
-        self.assertEqual([c.args[0] for c in call.call_args_list], [LIST, SOURCE, RULES])
+        self.assertEqual([c.args[0] for c in call.call_args_list], [LIST, SOURCE, RULES, SIZE_TEMPLATES])
+        self.assertEqual(bundle["rules"]["sizeChartTemplate"]["status"], "unavailable")
         self.assertEqual(bundle["sku_mapping"], {";a;": ";红;"})
         self.assertEqual(bundle["category"], "碗")
         self.assertEqual(bundle["image_mode"], "edit")
@@ -88,6 +89,35 @@ class MiaoshouTests(unittest.TestCase):
         source["commonCollectBoxDetailId"] = 25
         with patch.object(self.client, "_call", side_effect=results), self.assertRaises(MiaoshouError):
             self.client.workflow_input(7, 34, draft)
+
+    def test_workflow_exposes_size_template_columns_but_not_sample_measurements(self):
+        draft = {"detailId": "34", "shopId": "7", "cid": "42", "sizeTemplateId": 9,
+                 "goodsLayerDecorationReqs": [{"type": "text", "content": {"text": "S 背长 20 cm"}}]}
+        source = {"commonCollectBoxDetailId": 24, "sizeChart": "https://example.org/table.jpg",
+                  "notes": '<img src="https://example.org/detail.jpg">', "sizeMap": {"S": {"name": "S"}}}
+        catalog = {"classType": 0, "minSizeChartNum": 1, "sizeTemplateList": [
+            {"sizeTemplateId": str(i), "sizeTemplateSource": "erp", "name": "宠物服饰"} for i in (8, 9)]}
+        definition = {"sizeTemplateId": "9", "sizeSpecMeta": {"groupList": [], "elementList": [
+            {"id": 123, "name": "背长", "unit": "cm", "necessary": True}]}, "sizeCharts": {
+                "elementIdAndIsRangeMap": {"123": False}, "sizeItems": [{"sizeName": "示例尺码"}]}}
+        results = [{"items": [row(34, 7)], "total": 1}, {"editCommonCollectBoxDetail": source},
+                   {"requiredSizeTemplate": True}, catalog, definition]
+        with patch.object(self.client, "_call", side_effect=results) as call:
+            bundle = self.client.workflow_input(7, 34, draft)
+        self.assertEqual(call.call_args_list[-2].args, (SIZE_TEMPLATES, {"cid": 42, "isRsync": 0}))
+        self.assertEqual(call.call_args.args, (SIZE_TEMPLATE_DETAIL, {
+            "cid": 42, "sizeTemplateId": 9, "sizeTemplateSource": "erp"}))
+        self.assertEqual(bundle["rules"]["sizeChartTemplate"], {
+            "status": "selected", "sizeTemplateId": "9", "sizeTemplateSource": "erp", "name": "宠物服饰",
+            "selectedColumnsOnly": True, "columns": [{"id": 123, "name": "背长", "unit": "cm", "necessary": True, "isRange": False}]})
+        self.assertEqual(bundle["source"]["sizeChart"], source["sizeChart"])
+        self.assertEqual(bundle["source"]["notes"], source["notes"])
+        self.assertEqual(bundle["detail"]["goodsLayerDecorationReqs"], draft["goodsLayerDecorationReqs"])
+        del draft["sizeTemplateId"]
+        with patch.object(self.client, "_call", side_effect=[*results[:-1], {**definition, "sizeTemplateId": "8"}, definition]) as call:
+            equivalent = self.client.workflow_input(7, 34, draft)
+        self.assertEqual(equivalent["rules"]["sizeChartTemplate"]["sizeTemplateId"], "8")
+        self.assertEqual(call.call_args.args[0], SIZE_TEMPLATE_DETAIL)
 
     def test_partial_ambiguous_mapping_is_omitted(self):
         draft = {"skuMap": {";a;": {"itemNum": "red"}, ";b;": {"itemNum": "red"}}}

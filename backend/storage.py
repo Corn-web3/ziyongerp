@@ -6,11 +6,11 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 from uuid import uuid4
 
-from .results import matches_product
+from .results import matches_product, required_chart_error
 
 
-def now():
-    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+def now(*, timespec="seconds"):
+    return datetime.now(timezone.utc).isoformat(timespec=timespec)
 
 
 def encode(value):
@@ -42,6 +42,11 @@ class Store:
                 );
                 CREATE INDEX IF NOT EXISTS products_list ON products(scope, listed, list_order);
                 CREATE TABLE IF NOT EXISTS syncs (scope TEXT PRIMARY KEY, synced_at TEXT NOT NULL);
+                CREATE TABLE IF NOT EXISTS size_template_preferences (
+                    scope TEXT NOT NULL, shop_id TEXT NOT NULL, category_id TEXT NOT NULL,
+                    template_id TEXT NOT NULL, template_source TEXT NOT NULL,
+                    PRIMARY KEY(scope, shop_id, category_id)
+                );
             """)
             db.execute("BEGIN IMMEDIATE")
             columns = {column["name"] for column in db.execute("PRAGMA table_info(products)")}
@@ -71,13 +76,14 @@ class Store:
             # Older workbenches only recorded when a job was started.
             # Keep unknown completion times NULL when importing their Coze responses.
             for row in db.execute("""
-                SELECT p.id,p.shop_id,p.draft_id,p.raw_json,p.before_json,p.view_json
+                SELECT p.id,p.shop_id,p.draft_id,p.raw_json,p.before_json,p.view_json,p.input_json
                 FROM products p LEFT JOIN generated_results g ON g.product_id=p.id
                 WHERE g.product_id IS NULL AND p.raw_json IS NOT NULL AND p.manual_receipt=0
             """):
                 raw = json.loads(row["raw_json"])
                 before = json.loads(row["before_json"] or "{}")
-                if matches_product(raw, before, row["shop_id"], row["draft_id"]):
+                rules = (json.loads(row["input_json"] or "null") or {}).get("rules")
+                if matches_product(raw, before, row["shop_id"], row["draft_id"]) and not required_chart_error(raw, before, rules):
                     db.execute("""
                         INSERT INTO generated_results(product_id,raw_json,before_json,verification_json)
                         VALUES(?,?,?,?)
@@ -115,6 +121,11 @@ class Store:
             db.execute("INSERT OR REPLACE INTO syncs VALUES(?,?)", (scope, now()))
 
     @staticmethod
+    def can_rerun(row):
+        return bool(row["listed"] and (row["last_run_at"] or row["has_generation"])
+                    and row["status"] != "running" and not row["write_in_progress"])
+
+    @staticmethod
     def public(row):
         fields = ("id", "shop_id", "draft_id", "shop_name", "title", "image_url",
                   "stage", "error", "last_run_at", "action", "generated_at")
@@ -122,14 +133,15 @@ class Store:
         status = "completed" if generated else "running" if row["status"] == "running" else "pending"
         return {**{k: row[k] for k in fields}, "listed": bool(row["listed"]),
                 "status": status, "job_status": row["status"], "has_generation": generated,
-                "has_result": generated or bool(row["has_result"])}
+                "has_result": generated or bool(row["has_result"]), "can_rerun": Store.can_rerun(row)}
 
     def listing(self, scope):
         with self.transaction() as db:
             rows = db.execute("""
                 SELECT id,shop_id,draft_id,shop_name,title,image_url,status,stage,error,last_run_at,
                        listed,action,view_json IS NOT NULL AS has_result,
-                       g.product_id IS NOT NULL AS has_generation,g.returned_at AS generated_at
+                       g.product_id IS NOT NULL AS has_generation,g.returned_at AS generated_at,
+                       EXISTS(SELECT 1 FROM manual_writebacks WHERE product_id=p.id AND status='running') AS write_in_progress
                 FROM products p LEFT JOIN generated_results g ON g.product_id=p.id
                 WHERE scope=? AND (listed=1 OR status='running' OR g.product_id IS NOT NULL)
                 ORDER BY listed DESC,list_order,id
@@ -145,7 +157,8 @@ class Store:
                    g.raw_json AS generated_raw,g.before_json AS generated_before,
                    g.verification_json AS generated_verification,g.generation_id,g.attribute_review_json,
                    g.price_bases_json,w.approved_attributes_json,
-                   w.status AS write_status,w.message AS write_message,w.updated_at AS write_time
+                   w.status AS write_status,w.message AS write_message,w.updated_at AS write_time,
+                   EXISTS(SELECT 1 FROM manual_writebacks WHERE product_id=p.id AND status='running') AS write_in_progress
             FROM products p LEFT JOIN generated_results g ON g.product_id=p.id
             LEFT JOIN manual_writebacks w ON w.product_id=p.id AND w.generation_id=g.generation_id
             WHERE p.id=? AND p.scope=?
@@ -190,7 +203,35 @@ class Store:
             row["writeback"] = receipt
             return attempt, row
 
-    def finish_writeback(self, uid, attempt, status, message, *, applied_prices=None):
+    def preferred_size_template(self, scope, shop, category):
+        with self.transaction() as db:
+            row = db.execute("""
+                SELECT template_id AS sizeTemplateId, template_source AS sizeTemplateSource
+                FROM size_template_preferences WHERE scope=? AND shop_id=? AND category_id=?
+            """, (scope, shop, category)).fetchone()
+            return dict(row) if row else None
+
+    def record_repaired_chart(self, uid, generation, attempt, chart):
+        """Keep the validated chart and its original alongside the exact active submission."""
+        with self.transaction() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute("""
+                SELECT g.raw_json FROM generated_results g JOIN manual_writebacks w
+                  ON w.product_id=g.product_id AND w.generation_id=g.generation_id
+                WHERE g.product_id=? AND g.generation_id=? AND w.attempt_id=? AND w.status='running'
+            """, (uid, generation, attempt)).fetchone()
+            if row is None:
+                raise ValueError("回传记录已更新，请重新读取商品结果。")
+            result = json.loads(row["raw_json"])
+            result.setdefault("size_chart_before_repair", result.get("size_chart"))
+            result["size_chart"] = chart
+            updated = encode(result)
+            db.execute("UPDATE generated_results SET raw_json=? WHERE product_id=? AND generation_id=?",
+                       (updated, uid, generation))
+            db.execute("UPDATE products SET raw_json=? WHERE id=? AND raw_json=?",
+                       (updated, uid, row["raw_json"]))
+
+    def finish_writeback(self, uid, attempt, status, message, *, applied_prices=None, saved_template=None):
         if status not in ("success", "failed", "unknown"):
             raise ValueError("无效的回传状态")
         updated_at = now()
@@ -203,6 +244,14 @@ class Store:
                 raise ValueError("这次回传状态已更新，请刷新详情")
             if status == "success" and applied_prices is not None:
                 db.execute("UPDATE products SET applied_prices_json=? WHERE id=?", (encode(applied_prices), uid))
+            if status == "success" and saved_template:
+                category, template_id, source = saved_template
+                db.execute("""
+                    INSERT INTO size_template_preferences (scope, shop_id, category_id, template_id, template_source)
+                    SELECT scope, shop_id, ?, ?, ? FROM products WHERE id=?
+                    ON CONFLICT (scope, shop_id, category_id) DO UPDATE SET
+                        template_id=excluded.template_id, template_source=excluded.template_source
+                """, (category, template_id, source, uid))
         return dict(status=status, message=message, updated_at=updated_at)
 
     def received(self, uid, job, raw, before, shop, draft, *, attribute_review=None, price_bases=None):
@@ -237,7 +286,7 @@ class Store:
             db.execute("""
                 UPDATE products SET status='running',stage='等候处理',last_run_at=?,job=?,error='',
                        phase='queued' WHERE id=?
-            """, (now(), job, uid))
+            """, (now(timespec="microseconds"), job, uid))
             return dict(row)
 
     def update(self, uid, active_job, *, generation_verification=None, **values):
@@ -251,15 +300,15 @@ class Store:
                            (_verification(generation_verification), uid))
 
     def resolve(self, previous, **values):
-        """Change only the pending attempt the operator actually reviewed."""
+        """Change only the idle attempt the operator actually reviewed."""
         sql = ", ".join(f"{key}=?" for key in values)
         with self.transaction() as db:
             updated = db.execute(f"""
-                UPDATE products SET {sql} WHERE id=? AND scope=? AND listed=1 AND status='pending'
+                UPDATE products SET {sql} WHERE id=? AND scope=? AND listed=1 AND status=? AND status!='running'
                     AND job IS NULL AND action=? AND raw_json IS ? AND execute_id IS ?
                     AND last_run_at IS ? AND view_json IS ?
                     AND NOT EXISTS (SELECT 1 FROM manual_writebacks WHERE product_id=products.id AND status='running')
-            """, (*values.values(), previous["id"], previous["scope"], previous["action"],
+            """, (*values.values(), previous["id"], previous["scope"], previous["status"], previous["action"],
                   previous["raw_json"], previous["execute_id"], previous["last_run_at"], previous["view_json"]))
             if updated.rowcount != 1:
                 return None

@@ -58,6 +58,72 @@ class JobsTest(unittest.TestCase):
                 self.app.original(self.ids["10001"])
         self.assertEqual(raised.exception.status, 502)
 
+    def test_missing_weight_is_repaired_before_promoting_without_rerunning_product(self):
+        draft = "10001"
+        before = self.catalog.detail(SHOP, draft)
+        before.update(skuMap={";s;": {"weight": 1000}}, saleAttributes=[
+            {"name": "尺码", "values": [{"name": "S", "skuKey": "s"}]}])
+        template = {"status": "selected", "name": "狗窝", "sizeTemplateId": "42", "sizeTemplateSource": "erp",
+                    "columns": [{"id": 8, "name": "净重", "unit": "g", "necessary": True, "isRange": False}]}
+        rules = {"requiredSizeChart": True, "sizeChartTemplate": template, "allowEstimatedNetWeight": True}
+        raw = {"size_chart": {"required": True, "generation_complete": False, "size_rows": []}}
+        with (patch.object(self.catalog, "detail", return_value=before),
+              patch.object(self.catalog, "workflow_input", return_value={"detail": before, "rules": rules}),
+              patch.object(self.flow, "generate", return_value=raw) as product,
+              patch.object(self.flow, "estimate_size_cells", create=True, side_effect=[
+                  {"cells": []}, {"cells": [{"id": "c1", "g": 620, "reason": "按构造估算"}]}]) as repair):
+            self.app.run(self.ids[draft])
+            outcome = self.wait(draft)
+        self.assertTrue(outcome["has_generation"])
+        self.assertTrue(outcome["result"]["size_chart"]["ready_for_writeback"])
+        self.assertEqual(outcome["raw_result"]["size_chart_before_repair"], raw["size_chart"])
+        self.assertEqual(product.call_count, 1)
+        self.assertEqual(repair.call_count, 2)
+        self.assertIn("c1", repair.call_args.args[0]["previous_errors"])
+
+    def test_unresolved_mandatory_template_stops_before_running_paid_nodes(self):
+        draft = "10001"
+        rules = {"requiredSizeChart": True, "requiredSizeTemplate": True,
+                 "sizeChartTemplate": {"status": "unavailable", "reason": "候选模板测量部位不同"}}
+        with (patch.object(self.catalog, "workflow_input", return_value={"rules": rules}),
+              patch.object(self.flow, "generate") as generate):
+            self.app.run(self.ids[draft])
+            outcome = self.wait(draft)
+        generate.assert_not_called()
+        self.assertFalse(outcome["has_generation"])
+        self.assertIn("候选模板测量部位不同", outcome["error"])
+
+    def test_required_chart_from_input_is_checked_before_promoting_a_generation(self):
+        draft = "10001"
+        uid = self.ids[draft]
+        before = self.catalog.detail(SHOP, draft)
+        payload = {"detail": before, "rules": {"requiredSizeChart": True}}
+        empty = {"titles": {"en_title": "Hat"}, "size_chart": {"required": False, "generation_complete": True}}
+        chart = {"required": True, "generation_complete": True, "ready_for_writeback": False,
+                 "status": "已生成尺码表", "size_rows": [{"size": "均码", "scope": "商品",
+                      "cells": [{"field": "高", "mm": 200, "basis": "estimated"}]}]}
+        good = {**empty, "size_chart": chart}
+        with patch.object(self.catalog, "workflow_input", return_value=payload), \
+                patch.object(self.flow, "generate", side_effect=[empty, good, empty]):
+            self.app.run(uid)
+            failed = self.wait(draft)
+            self.assertFalse(failed["has_generation"])
+            self.assertIn("必填尺码表", failed["stage"])
+            self.assertIn("regenerate", failed["recovery_options"])
+            # The persisted unsuccessful response must stay out of completed products after restart.
+            Store(self.store.path)
+            self.assertFalse(self.app.detail(uid)["has_generation"])
+            self.app.resolve(uid, {"resolution": "regenerate"})
+            completed = self.wait(draft)
+            self.assertTrue(completed["has_generation"])
+            self.assertEqual(completed["result"]["size_chart"]["status"], "已生成尺码表")
+            self.assertFalse(completed["result"]["size_chart"]["ready_for_writeback"])
+            self.app.resolve(uid, {"resolution": "regenerate"})
+            failed_rerun = self.wait(draft)
+            self.assertEqual(failed_rerun["generation_id"], completed["generation_id"])
+            self.assertEqual(failed_rerun["raw_result"], good)
+            self.assertIn("必填尺码表", failed_rerun["stage"])
+
     def test_sku_submission_detail_matches_save_and_reports_invalid_generation(self):
         shop, draft = "23", "45"
         self.store.synchronize(self.app.scope, [{"shop_id": shop, "draft_id": draft, "shop_name": "店",

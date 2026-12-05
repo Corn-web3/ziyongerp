@@ -5,6 +5,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+from backend.coze import CozeError
 from backend.demo import DemoCatalog, DemoWorkflow, SHOP
 from backend.storage import Store, encode
 from backend.workbench import RequestError, Workbench
@@ -115,3 +116,62 @@ class RecoveryTests(unittest.TestCase):
         with self.assertRaises(RequestError) as err:
             self.app.resolve(self.uid, {"resolution": "regenerate"})
         self.assertEqual(err.exception.status, 409)
+
+    def test_explicit_rerun_after_uncertain_attempt_generates_once_from_current_draft(self):
+        self.interrupt(view_json=encode({"outcome": "conflict"}), error="上次调用的结果未知")
+        body = {"last_run_at": self.app.detail(self.uid)["last_run_at"]}
+        self.catalog.write("10001", self.before["multiLanguageTitleMap"]["en"], "Updated draft")
+        entered, release = threading.Event(), threading.Event()
+
+        def generate(payload, **kwargs):
+            self.assertEqual(payload["detail"]["multiLanguageTitleMap"]["en"], "Updated draft")
+            entered.set()
+            release.wait(3)
+            return {"review_questions": ["新的建议"]}
+
+        with patch.object(self.workflow, "generate", side_effect=generate) as call, \
+             patch.object(self.workflow, "resume", create=True) as resume, \
+             patch.object(self.catalog, "return_generated") as write:
+            try:
+                self.assertTrue(self.app.detail(self.uid)["can_rerun"])
+                self.app.rerun(self.uid, body)
+                self.assertTrue(entered.wait(1))
+                self.assertFalse(self.app.detail(self.uid)["can_rerun"])
+                self.assertIsNone(self.store.get(self.uid, self.app.scope)["execute_id"])
+                self.assertIsNone(self.app.detail(self.uid)["result"])
+                with self.assertRaises(RequestError):
+                    self.app.rerun(self.uid, body)
+            finally:
+                release.set()
+            self.assertTrue(self.wait_for_job()["has_generation"])
+            with self.assertRaises(RequestError):
+                self.app.rerun(self.uid, body)
+            call.assert_called_once()
+            resume.assert_not_called()
+            write.assert_not_called()
+
+    def test_completed_rerun_retains_last_success_and_excludes_active_writeback(self):
+        self.assertFalse(self.app.detail(self.uid)["can_rerun"])
+        with self.assertRaises(RequestError):
+            self.app.rerun(self.uid, {"last_run_at": None})
+        self.app.run(self.uid)
+        completed = self.wait_for_job()
+        self.assertEqual(completed["job_status"], "completed")
+        body = {"last_run_at": completed["last_run_at"]}
+        attempt, _ = self.store.claim_writeback(self.uid, self.app.scope)
+        self.assertFalse(self.app.detail(self.uid)["can_rerun"])
+        listed = next(p for p in self.store.listing(self.app.scope)[0] if p["id"] == self.uid)
+        self.assertFalse(listed["can_rerun"])
+        with self.assertRaises(RequestError):
+            self.app.rerun(self.uid, body)
+        self.store.finish_writeback(self.uid, attempt, "failed", "测试回执")
+        with patch.object(self.workflow, "generate", side_effect=CozeError("暂不可用")) as generate:
+            self.app.rerun(self.uid, body)
+            failed = self.wait_for_job()
+            generate.assert_called_once()
+        self.assertTrue(failed["can_rerun"])
+        self.assertEqual(failed["raw_result"], completed["raw_result"])
+        self.assertEqual(failed["generation_id"], completed["generation_id"])
+        self.assertEqual(failed["writeback"]["message"], "测试回执")
+        self.store.synchronize(self.app.scope, [])
+        self.assertFalse(self.app.detail(self.uid)["can_rerun"])

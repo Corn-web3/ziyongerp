@@ -8,9 +8,11 @@ from copy import deepcopy
 from uuid import uuid4
 
 from .attributes import attribute_approval_key, draft_required_attributes, review_attributes
+from .chart_repair import repair_required_chart
 from .coze import CozeError, CozeUncertain
-from .miaoshou import MiaoshouError, MiaoshouWriteUncertain, inventory_consent_for
-from .results import _sku_names, matches_product, preview_result, verify_result
+from .miaoshou import MiaoshouError, MiaoshouWriteUncertain, SizeChartRepairNeeded, inventory_consent_for
+from .results import (_sku_names, generation_preview, matches_product, populated_native_chart, preview_result,
+                      required_chart_error, verify_result)
 from .sku_return import applied_price_record, apply_sku_reports, input_price_bases, pricing_input, reusable_price_bases
 from .storage import encode, now
 
@@ -149,6 +151,7 @@ class Workbench:
             raise RequestError(receipt["message"], 409, receipt)
         status = "success"
         applied_prices = None
+        saved_template = None
         try:
             result = json.loads(row["generated_raw"])
             # Model-produced review rows cannot authorize changes. Use only the
@@ -157,10 +160,29 @@ class Workbench:
             if attribute_review is not None:
                 result["attribute_review"] = attribute_review
             bases = json.loads(row["price_bases_json"] or "{}")
-            message = self.catalog.return_generated(row["shop_id"], row["draft_id"], before, result,
-                                                    inventory_consent=consent, approved_attribute_pids=approvals,
-                                                    **({"price_bases": bases} if bases else {}))
+            options = self._template_options(row["shop_id"], before)
+            if bases:
+                options["price_bases"] = bases
+            def submit(proposal):
+                return self.catalog.return_generated(row["shop_id"], row["draft_id"], before, proposal,
+                                                     inventory_consent=consent, approved_attribute_pids=approvals,
+                                                     **options)
+
+            try:
+                message = submit(result)
+            except SizeChartRepairNeeded as gap:
+                # Only this exception guarantees that SAVE has never been dispatched.
+                result, problem = self._complete_chart(result, gap.draft, gap.rules)
+                if problem:
+                    raise MiaoshouError(problem) from gap
+                self.store.record_repaired_chart(uid, generation, attempt, result["size_chart"])
+                message = submit(result)  # Fetch current inventory, rules and template again before saving.
             applied_prices = applied_price_record(before, result)
+            chart = result.get("size_chart") or {}
+            if (self.mode == "live" and before.get("cid") and isinstance(chart, dict) and
+                    chart.get("size_rows") and str(chart.get("sizeTemplateId", "")).isdigit() and
+                    chart.get("sizeTemplateSource") in ("erp", "api") and not result.get("writeback")):
+                saved_template = (str(before["cid"]), str(chart["sizeTemplateId"]), chart["sizeTemplateSource"])
         except MiaoshouWriteUncertain as exc:
             status, message = "unknown", str(exc)
         except MiaoshouError as exc:
@@ -168,10 +190,30 @@ class Workbench:
         except Exception as exc:
             logging.error("Manual draft submission raised %s", type(exc).__name__)
             status, message = "unknown", "未能确认妙手回传结果，请先核对妙手草稿。"
-        receipt = self.store.finish_writeback(uid, attempt, status, message, applied_prices=applied_prices)
+        receipt = self.store.finish_writeback(uid, attempt, status, message, applied_prices=applied_prices,
+                                              saved_template=saved_template)
         if status != "success":
             raise RequestError(message, 502, receipt)
         return {"writeback": receipt}
+
+    def _template_options(self, shop, draft):
+        if self.mode == "live" and draft.get("cid"):
+            preferred = self.store.preferred_size_template(self.scope, shop, str(draft["cid"]))
+            if preferred:
+                return {"preferred_template": preferred}
+        return {}
+
+    def _complete_chart(self, result, before, rules):
+        problem = required_chart_error(result, before, rules)
+        if not problem:
+            return result, ""
+        try:
+            repaired = repair_required_chart(result, before, rules, getattr(self.workflow, "estimate_size_cells", None))
+        except CozeError as exc:
+            return result, f"尺码表自动补齐未完成。{exc}"
+        if repaired is not result:
+            repaired.setdefault("size_chart_before_repair", result.get("size_chart"))
+        return repaired, required_chart_error(repaired, before, rules)
 
     def original(self, uid):
         row = self.store.get(uid, self.scope)
@@ -226,37 +268,52 @@ class Workbench:
         if resolution not in self._recovery_options(row, view):
             raise RequestError("当前商品状态不支持此操作，请刷新详情", 409)
 
+        if resolution == "regenerate":
+            return self._start_regeneration(row, review_view=row["view_json"])
         fields = dict(error="", execute_id=None)
         if resolution == "no_write":
             fields.update(action="run", phase="", stage="已人工确认上次未写入，可重新执行",
                           before_json=None, input_json=None)
         else:
-            fields.update(job=uuid4().hex, status="running")
-            if resolution == "receipt":
-                result = body["result"]
-                if not isinstance(result, dict):
-                    raise RequestError("请提交扣子结束节点的商品 JSON")
-                try:
-                    serialized = json.dumps(result, ensure_ascii=False, allow_nan=False)
-                except (ValueError, TypeError, RecursionError):
-                    raise RequestError("回执内容不是有效的 JSON 对象") from None
-                before = json.loads(row["before_json"])
-                validation = verify_result(result, before, before, row["shop_id"], row["draft_id"])
-                if validation["outcome"] not in ("complete", "pending"):
-                    raise RequestError("回执须指向本店铺、本件草稿，并包含有效的拟写字段。")
-                fields.update(action="check", phase="verify", stage="核对人工提供的回执",
-                              raw_json=serialized, manual_receipt=1, view_json=None)
-            else:
-                if not self.workflow.ready:
-                    raise RequestError("请先配置扣子令牌，再重新生成", 409)
-                fields.update(action="run", phase="queued", stage="等候重新生成", last_run_at=now(),
-                              before_json=None, input_json=None, raw_json=None, manual_receipt=0)
+            result = body["result"]
+            if not isinstance(result, dict):
+                raise RequestError("请提交扣子结束节点的商品 JSON")
+            try:
+                serialized = json.dumps(result, ensure_ascii=False, allow_nan=False)
+            except (ValueError, TypeError, RecursionError):
+                raise RequestError("回执内容不是有效的 JSON 对象") from None
+            before = json.loads(row["before_json"])
+            validation = verify_result(result, before, before, row["shop_id"], row["draft_id"])
+            if validation["outcome"] not in ("complete", "pending"):
+                raise RequestError("回执须指向本店铺、本件草稿，并包含有效的拟写字段。")
+            fields.update(job=uuid4().hex, status="running", action="check", phase="verify",
+                          stage="核对人工提供的回执", raw_json=serialized, manual_receipt=1, view_json=None)
+        return self._resolve_attempt(row, **fields)
+
+    def rerun(self, uid, body):
+        if (not isinstance(body, dict) or set(body) != {"last_run_at"}
+                or (body["last_run_at"] is not None and not isinstance(body["last_run_at"], str))):
+            raise RequestError("请从商品当前的执行记录重新执行。")
+        row = self.store.get(uid, self.scope)
+        if body["last_run_at"] != row["last_run_at"] or not self.store.can_rerun(row):
+            raise RequestError("商品状态已更新或正在执行，请刷新后再试。", 409)
+        return self._start_regeneration(row)
+
+    def _start_regeneration(self, row, *, review_view=None):
+        if not self.workflow.ready:
+            raise RequestError("请先配置扣子令牌，再重新执行", 409)
+        return self._resolve_attempt(row, error="", execute_id=None, job=uuid4().hex, status="running",
+                                     action="run", phase="queued", stage="等候重新生成",
+                                     last_run_at=now(timespec="microseconds"), before_json=None,
+                                     input_json=None, raw_json=None, manual_receipt=0, view_json=review_view)
+
+    def _resolve_attempt(self, row, **fields):
         updated = self.store.resolve(row, **fields)
         if updated is None:
             raise RequestError("商品状态已更新，请刷新详情", 409)
         if updated["job"]:
             self.pool.submit(self._work, updated, updated["job"])
-        return self.detail(uid)
+        return self.detail(row["id"])
 
     def run(self, uid):
         state = self.store.get(uid, self.scope)
@@ -288,7 +345,8 @@ class Workbench:
         before = json.loads(row["before_json"] or "null")
         payload = json.loads(row["input_json"] or "null")
         try:
-            if raw is None:
+            new_response = raw is None
+            if new_response:
                 if row["action"] == "check" and row["execute_id"]:
                     save(stage="查询扣子运行结果", phase="dispatch")
                     raw = self.workflow.resume(row["execute_id"])
@@ -300,13 +358,30 @@ class Workbench:
                 else:
                     save(stage="读取妙手商品资料", phase="preparing", execute_id=None)
                     before = self.catalog.detail(shop, draft)
-                    payload = self.catalog.workflow_input(shop, draft, before)
+                    payload = self.catalog.workflow_input(shop, draft, before, **self._template_options(shop, before))
+                    rules = payload.get("rules") or {}
+                    template = rules.get("sizeChartTemplate") or {}
+                    if (rules.get("requiredSizeTemplate") is True and template.get("status") == "unavailable"
+                            and not populated_native_chart(before.get("sizeCharts"))):
+                        raise MiaoshouError("生成前未能确定妙手必填尺码模板。" + str(template.get("reason") or "请核对类目模板。"))
                     bases = reusable_price_bases(before, json.loads(row["applied_prices_json"] or "null"))
                     if bases:
                         payload["detail"] = pricing_input(payload["detail"], bases)
                     save(stage="扣子正在处理商品", phase="dispatch", before_json=encode(before),
                          input_json=encode(payload))
                     raw = self.workflow.generate(payload, on_started=lambda eid: save(execute_id=eid))
+            if not row["manual_receipt"] and matches_product(raw, before, shop, draft):
+                original = raw
+                raw, problem = self._complete_chart(raw, before, (payload or {}).get("rules") or {})
+                if problem:
+                    # Keep the failed attempt available without replacing a previous complete generation.
+                    preview = generation_preview(raw, before)
+                    preview["message"] = problem
+                    save(raw_json=encode(raw), view_json=encode(preview), status="pending", action="review",
+                         stage="必填尺码表未生成完整", error=problem, job=None, phase="")
+                    return
+                new_response = new_response or original is not raw
+            if new_response:
                 # Commit the response before read-back: retry never generates a second result.
                 attributes = None
                 if (isinstance(raw, dict) and isinstance(payload, dict)

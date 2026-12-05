@@ -25,6 +25,21 @@ class ManualWritebackStoreTests(unittest.TestCase):
     def claim_write(self):
         return self.store.claim_writeback(self.uid, self.scope)
 
+    def test_template_preference_is_scoped_and_only_saved_on_business_success(self):
+        self.generate("first")
+        template = ("1495", "475634", "erp")
+        attempt, _ = self.claim_write()
+        self.store.finish_writeback(self.uid, attempt, "failed", "拒绝保存", saved_template=template)
+        self.assertIsNone(self.store.preferred_size_template(self.scope, "s", "1495"))
+        attempt, _ = self.claim_write()
+        self.store.finish_writeback(self.uid, attempt, "success", "已保存", saved_template=template)
+        reopened = Store(self.path)
+        self.assertEqual(reopened.preferred_size_template(self.scope, "s", "1495"),
+                         {"sizeTemplateId": "475634", "sizeTemplateSource": "erp"})
+        for scope, shop, category in (("other", "s", "1495"), (self.scope, "t", "1495"),
+                                      (self.scope, "s", "123")):
+            self.assertIsNone(reopened.preferred_size_template(scope, shop, category))
+
     def test_atomic_claim_and_generation_specific_success(self):
         self.generate("first")
         with ThreadPoolExecutor(max_workers=4) as pool:

@@ -52,8 +52,27 @@ function Titles({ items }) {
     </article>)}</div>
 }
 
+function SizeChartRows({ rows }) {
+  const fields = [...new Set(rows.flatMap(row => (row.cells || []).map(cell => cell.field)))]
+  return <div className="size-chart-scroll"><table className="size-chart-table" aria-label="各尺码的测量值与来源">
+    <thead><tr><th scope="col">尺码</th>{fields.map(field => <th key={field} scope="col">{field}</th>)}</tr></thead>
+    <tbody>{rows.map(row => <tr key={row.size}><th scope="row">{row.size}</th>
+      {fields.map(field => {
+        const cell = row.cells?.find(item => item.field === field)
+        if (!cell || (cell.g == null && cell.mm == null)) return <td key={field}>待补齐</td>
+        const weight = cell.g != null
+        const value = weight ? Number(cell.g) : Number(cell.mm) / 10
+        const label = cell.basis === 'estimated' ? '推断' : cell.basis === 'reported' ? '资料值' : '来源未注明'
+        return <td key={field}><strong>{value.toLocaleString('zh-CN', { maximumFractionDigits: 4 })} {weight ? 'g' : 'cm'}</strong>
+          {cell.reason ? <details><summary>{label}</summary><p>{cell.reason}</p></details> : <small>{label}</small>}
+        </td>
+      })}
+    </tr>)}</tbody>
+  </table></div>
+}
+
 function Specifications({ measurements, chart }) {
-  const hasChart = chart && (chart.status || chart.rows?.length > 0)
+  const hasChart = chart && (chart.status || chart.rows?.length || chart.size_rows?.length)
   if (!measurements.length && !hasChart) return <Empty>本次返回未提供规格、尺寸或尺码表。</Empty>
   return <>
     {measurements.length > 0 && <section className="detail-section"><h3>规格与尺寸</h3>
@@ -64,7 +83,13 @@ function Specifications({ measurements, chart }) {
     </section>}
     {hasChart && <section className="detail-section"><h3>尺码表</h3>
       {chart.status && <p>{chart.status}</p>}
-      {chart.rows?.map((row, i) => <p key={i} className="chart-row">{displayValue(row)}</p>)}
+      {chart.size_rows?.length > 0 ? <SizeChartRows rows={chart.size_rows} />
+        : chart.rows?.map((row, i) => <p key={i} className="chart-row">{displayValue(row)}</p>)}
+      {chart.ready_for_writeback === false && chart.issues?.length > 0 &&
+        <ul className="review-list">{chart.issues.map((issue, i) => <li key={i}>{displayValue(issue)}</li>)}</ul>}
+      {chart.writeback_issues?.length > 0 &&
+        <div><h4>回传妙手</h4><ul className="review-list">{chart.writeback_issues.map((issue, i) =>
+          <li key={i}>{displayValue(issue)}</li>)}</ul></div>}
     </section>}
   </>
 }
@@ -97,7 +122,7 @@ export default function ResultContent({ result, raw, product, onReload }) {
   const counts = {
     titles: titles.length,
     images: previewImages.length,
-    specs: measurements.length + Number(Boolean(chart?.status || chart?.rows?.length)),
+    specs: measurements.length + Number(Boolean(chart?.status || chart?.rows?.length || chart?.size_rows?.length)),
     attributes: required?.length,
     reviews: reviews.length,
   }

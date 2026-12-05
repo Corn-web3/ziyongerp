@@ -136,7 +136,7 @@ export default function ProductDrawer({ id, row, onClose, onChanged }) {
   const p = detail || row
   return <Drawer title={p?.has_generation ? '扣子生成结果' : '商品执行详情'} onClose={onClose}>
       {p && <>
-        <div className="detail-product"><ProductImage url={p.image_url} /><div><Status status={p.status} /><h3>{p.title || '无标题商品'}</h3></div></div>
+        <div className="detail-product"><ProductImage url={p.image_url} /><div><Status status={p.job_status === 'running' ? 'running' : p.status} /><h3>{p.title || '无标题商品'}</h3></div></div>
         <dl className="metadata">
           <div><dt>店铺</dt><dd>{p.shop_name || p.shop_id}</dd></div>
           <div><dt>草稿 ID</dt><dd>{p.draft_id}</dd></div>

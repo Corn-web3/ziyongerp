@@ -1,9 +1,9 @@
 import React, { useEffect, useState } from 'react'
 import ResultContent from './ResultContent'
-import { api, formatTime, Icon, ProductImage } from './ui'
+import { api, formatTime, Icon, ProductImage, RerunButton } from './ui'
 import './results-page.css'
 
-function ResultPreview({ product, onOpenDetails }) {
+function ResultPreview({ product, onOpenDetails, pendingAction, submissionError, onRun }) {
   const [detail, setDetail] = useState(null)
   const [error, setError] = useState('')
   const [retry, setRetry] = useState(0)
@@ -24,7 +24,10 @@ function ResultPreview({ product, onOpenDetails }) {
     <header className="results-preview-head">
       <div className="results-preview-title">
         <h2 id="result-product-name">{product.title || '无标题商品'}</h2>
-        {onOpenDetails && <button className="text-btn" onClick={() => onOpenDetails(id)}>执行详情 <Icon name="next" size={13} /></button>}
+        <div className="results-preview-actions">
+          <RerunButton product={product} pendingAction={pendingAction} onSubmit={onRun} />
+          {onOpenDetails && <button className="text-btn" onClick={() => onOpenDetails(id)}>执行详情 <Icon name="next" size={13} /></button>}
+        </div>
       </div>
       <div className="results-preview-meta">
         {product.draft_id && <span>草稿 ID {product.draft_id}</span>}
@@ -33,6 +36,7 @@ function ResultPreview({ product, onOpenDetails }) {
       </div>
     </header>
     {job_status === 'running' && <p className="results-pending" role="status"><Icon name="active" size={15} />正在执行，当前展示最近一次成功返回的结果。</p>}
+    {submissionError && <p className="notice warn" role="alert">{submissionError}</p>}
     {error && <div className="notice warn" role="alert"><Icon name="info" size={17} /><span>读取生成结果失败。{error}</span>
       <button className="text-btn" onClick={() => setRetry(n => n + 1)}>重新读取</button></div>}
     {detail?.result ? <ResultContent key={detail.generation_id} result={detail.result} raw={detail.raw_result} product={detail} onReload={() => setRetry(n => n + 1)} />
@@ -43,7 +47,7 @@ function ResultPreview({ product, onOpenDetails }) {
   </article>
 }
 
-export default function ResultsPage({ items, loading, error, onGoToProducts, onChanged, productId, onSelectProduct, onOpenDetails }) {
+export default function ResultsPage({ items, loading, error, onGoToProducts, onChanged, productId, onSelectProduct, onOpenDetails, pendingActions, rowErrors, onRun }) {
   const [query, setQuery] = useState('')
   const term = query.trim().toLowerCase()
   const visible = items.filter(p => !term || [p.title, p.draft_id, p.shop_name, p.shop_id]
@@ -77,7 +81,8 @@ export default function ResultsPage({ items, loading, error, onGoToProducts, onC
           </button>
         </li>)}</ul>}
       </aside>
-      {selected ? <ResultPreview key={selected.id} product={selected} onOpenDetails={onOpenDetails} /> : <section className="results-blank empty" role="status">
+      {selected ? <ResultPreview key={selected.id} product={selected} onOpenDetails={onOpenDetails}
+        pendingAction={pendingActions[selected.id]} submissionError={rowErrors[selected.id]} onRun={onRun} /> : <section className="results-blank empty" role="status">
         <div className="empty-symbol"><Icon name="search" size={25} /></div><h2>没有符合条件的商品</h2>
         <button className="text-btn" onClick={() => setQuery('')}>清除搜索</button>
       </section>}

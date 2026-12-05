@@ -36,6 +36,14 @@ export function Status({ status }) {
   return <span className={'status ' + status}><i />{statuses[status]?.label || '未生成'}</span>
 }
 
+export function RerunButton({ product, pendingAction, onSubmit }) {
+  if (!product.can_rerun) return null
+  return <button type="button" className="run-btn" disabled={Boolean(pendingAction)}
+    aria-label={'重新执行，' + (product.title || product.draft_id)} onClick={() => onSubmit(product, 'rerun')}>
+    <Icon name="sync" size={13} />{pendingAction === 'rerun' ? '提交中' : '重新执行'}
+  </button>
+}
+
 export function formatTime(value, full = false) {
   if (!value) return '—'
   const d = new Date(value)

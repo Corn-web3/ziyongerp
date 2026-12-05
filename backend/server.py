@@ -16,7 +16,7 @@ from .storage import Store
 from .workbench import RequestError, Workbench
 
 ROOT = Path(__file__).resolve().parents[1]
-PRODUCT = re.compile(r"/api/products/([0-9a-f]{32})(/run|/resolve|/original|/attributes|/writeback)?")
+PRODUCT = re.compile(r"/api/products/([0-9a-f]{32})(/run|/rerun|/resolve|/original|/attributes|/writeback)?")
 LOOPBACK = {"localhost", "127.0.0.1", "::1"}
 
 
@@ -110,6 +110,8 @@ def make_handler(app, dist, token_path, env_managed=False):
                         return self.reply(app.resolve(match.group(1), body))
                     if match and match.group(2) == "/writeback":
                         return self.reply(app.writeback(match.group(1), body))
+                    if match and match.group(2) == "/rerun":
+                        return self.reply(app.rerun(match.group(1), body), 202)
                     if body != {}:
                         raise RequestError("此操作无需参数")
                     if path == "/api/sync":

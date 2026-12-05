@@ -8,6 +8,16 @@
 .result-type-panel { padding-top: 18px; min-width: 0; }
 .result-type-panel:focus-visible { outline: 2px solid #447dce; outline-offset: 2px; }
 .result-type-panel .detail-section:first-child { margin-top: 0; }
+.size-chart-scroll { max-width: 100%; overflow-x: auto; margin-top: 8px; }
+.size-chart-table { display: table; table-layout: auto; }
+.size-chart-table thead { display: table-header-group; }
+.size-chart-table tbody { display: table-row-group; }
+.size-chart-table tbody tr { display: table-row; }
+.size-chart-table th, .size-chart-table td { display: table-cell; vertical-align: top; padding: 8px 10px; }
+.size-chart-table td strong { white-space: nowrap; font-variant-numeric: tabular-nums; }
+.size-chart-table td small, .size-chart-table details { display: block; margin-top: 3px; color: var(--muted); font-size: 11px; }
+.size-chart-table summary { cursor: pointer; }
+.size-chart-table details p { margin-top: 4px; min-width: 8em; }
 .result-type-panel .preview-title p { font-size: 15px; line-height: 1.6; white-space: pre-line; }
 .result-type-panel .preview-title strong { font-size: 12px; }
 .result-type-empty { color: var(--muted); background: #f5f7f2; border-radius: 8px; padding: 15px; font-size: 13px; line-height: 1.6; }

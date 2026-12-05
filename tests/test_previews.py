@@ -1,9 +1,64 @@
 import unittest
 
-from backend.results import matches_product, preview_result, result_image_gallery
+from backend.results import matches_product, preview_result, required_chart_error, result_image_gallery
 
 
 class GenerationPreviews(unittest.TestCase):
+    def test_required_dog_bed_chart_checks_each_size_against_selected_template(self):
+        sizes = ("S", "M", "L", "XL")
+        draft = {"saleAttributes": [{"name": "尺码", "values": [
+            {"skuKey": size, "name": f"{size}:尺寸见选项图"} for size in sizes]}],
+            "skuMap": {f";{style};{size};": {"weight": 500} for style in range(4) for size in sizes}}
+        fields = ("长", "宽", "净重", "高")
+        columns = [{"id": i, "name": f, "unit": "g" if f == "净重" else "cm",
+                    "necessary": f != "高", "isRange": False} for i, f in enumerate(fields, start=1)]
+        rules = {"requiredSizeChart": True, "requiredSizeTemplate": True, "sizeChartTemplate": {
+            "status": "selected", "sizeTemplateId": "474714", "sizeTemplateSource": "erp", "columns": columns}}
+        rows = [{"size": s, "scope": "商品", "cells": [{"field": f, "mm": 350} for f in ("长度", "宽度", "高度")]}
+                for s in sizes]
+        result = {"size_chart": {"generation_complete": True, "size_rows": rows}}
+        self.assertIn("净重", required_chart_error(result, draft, rules))
+        for row in rows[:-1]:
+            row["cells"].append({"field": "净重", "g": 350, "basis": "estimated"})
+        self.assertIn("XL", required_chart_error(result, draft, rules))
+        for key, sku in draft["skuMap"].items():
+            if key.endswith(";XL;"):
+                sku["netWeight"] = 375
+        self.assertEqual(required_chart_error(result, draft, rules), "")
+        rows[0]["cells"][-1] = {"field": "净重", "mm": 350}
+        self.assertIn("单位", required_chart_error(result, draft, rules))
+
+    def test_required_template_unavailable_keeps_provisional_chart_for_review(self):
+        rules = {"requiredSizeChart": True, "requiredSizeTemplate": True, "sizeChartTemplate": {
+            "status": "unavailable", "reason": "多个模板的必填列不同"}}
+        result = {"size_chart": {"generation_complete": True, "ready_for_writeback": False,
+                  "size_rows": [{"size": "S", "cells": [{"field": "长度", "mm": 350}]}]}}
+        self.assertIn("多个模板的必填列不同", required_chart_error(result, {}, rules))
+        rules["requiredSizeTemplate"] = False
+        self.assertEqual(required_chart_error(result, {}, rules), "")
+
+    def test_reused_native_chart_checks_each_rows_required_element_ids(self):
+        rules = {"requiredSizeChart": True, "sizeChartTemplate": {"status": "selected", "sizeTemplateId": "22",
+                 "columns": [{"id": 9, "name": "净重", "necessary": True}]}}
+        chart = {"sizeTemplateId": "22", "sizeItems": [{"sizeName": s, "elementValueList": [
+            {"elementId": 7, "elementValue": 100}]} for s in ("S", "M")]}
+        result = {"size_chart": {"status": "沿用妙手已有尺码表"}}
+        before = {"sizeCharts": [chart]}
+        chart["sizeItems"][0]["elementValueList"].append({"elementId": 9, "elementValue": 400})
+        self.assertIn("必填值", required_chart_error(result, before, rules))
+        chart["sizeItems"][1]["elementValueList"].append({"elementId": 9, "elementValue": 600})
+        self.assertEqual(required_chart_error(result, before, rules), "")
+
+    def test_required_chart_keeps_grams_separate_from_millimetres(self):
+        cells = [{"field": "长度", "mm": 300}, {"field": "净重", "g": 750, "basis": "estimated"}]
+        result = {"size_chart": {"required": True, "generation_complete": True,
+                                 "size_rows": [{"size": "S", "cells": cells}]}}
+        self.assertEqual(required_chart_error(result, {}), "")
+        for bad in ({"field": "净重", "mm": 90}, {"field": "长度", "g": 750},
+                    {"field": "净重", "mm": 90, "g": 750}, {"field": "净重", "g": 0}):
+            cells[1] = bad
+            self.assertTrue(required_chart_error(result, {}), bad)
+
     def test_main_gallery_prefers_edits_then_fills_five_from_snapshot(self):
         originals = [f"https://example.com/{i}.jpg" for i in range(9)]
         edit = "https://example.com/new.jpg"

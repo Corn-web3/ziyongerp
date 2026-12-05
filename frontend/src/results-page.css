@@ -70,6 +70,7 @@
 .results-preview { padding: clamp(16px, 2vw, 28px); }
 .results-preview-head { margin-bottom: 20px; }
 .results-preview-title { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; }
+.results-preview-actions { display: flex; flex-shrink: 0; align-items: center; gap: 10px; }
 .results-preview-title .text-btn { flex: none; }
 .results-preview-head h2 {
   overflow-wrap: anywhere;
@@ -115,4 +116,5 @@
   .results-index-item .product-img { width: 36px; height: 36px; }
   .results-index-item-text strong { -webkit-line-clamp: 1; }
   .results-preview-head { margin-bottom: 15px; }
+  .results-preview-title { flex-wrap: wrap; gap: 8px; }
 }

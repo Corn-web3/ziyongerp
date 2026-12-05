@@ -14,6 +14,7 @@ class DraftReturnTests(unittest.TestCase):
         with patch.dict(os.environ, {"MIAOSHOU_APP_KEY": "sample-key", "MIAOSHOU_APP_SECRET": "sample-secret",
                                      "MIAOSHOU_REQUEST_INTERVAL": "0"}):
             self.client = Miaoshou()
+        self.client.category_rules = Mock(return_value={})
         self.original = "https://supplier.example/bed.png"
         self.candidate = "https://images.example/edited.png"
         self.before = {

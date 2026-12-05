@@ -69,6 +69,15 @@ class ServerTests(unittest.TestCase):
         self.app.original.assert_called_once_with(uid)
         self.app.run.assert_not_called()
 
+    def test_rerun_submits_the_displayed_attempt_to_a_separate_endpoint(self):
+        uid = "a" * 32
+        self.app.rerun = Mock(return_value={"job_status": "running"})
+        body = {"last_run_at": "2026-12-05T12:00:00+00:00"}
+        path = f"/api/products/{uid}/rerun"
+        self.assertEqual(self.request("GET", path)[0], 404)
+        self.assertEqual(self.request("POST", path, body), (202, {"job_status": "running"}))
+        self.app.rerun.assert_called_once_with(uid, body)
+
     def test_writeback_route_preserves_business_receipt_and_error(self):
         from backend.workbench import RequestError
         uid = "b" * 32

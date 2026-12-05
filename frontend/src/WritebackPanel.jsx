@@ -81,11 +81,13 @@ export default function WritebackPanel({ product, onReload, approvedPids, onTogg
       if (!statusLabels[writeback?.status]) throw new Error('服务端尚未返回可确认的回传结果。')
       setRecord(writeback)
       if (writeback.status === 'running') refreshReceipt()
+      else onReload()
     } catch (e) {
       const saved = e.responseBody?.writeback
       const rejected = e.status >= 400 && e.status < 500 && e.responseBody?.error
       setRecord(saved || { status: rejected ? 'failed' : 'unknown', message: e.message })
       if (saved?.status === 'running') refreshReceipt()
+      else if (saved) onReload()
     } finally {
       sendingRef.current = false
       setSending(false)
@@ -119,8 +121,14 @@ export default function WritebackPanel({ product, onReload, approvedPids, onTogg
     {readError && <p role="alert">读取回传记录失败。{readError}</p>}
     {outdated && <p role="alert">请重新读取这件商品的生成结果后再回传。</p>}
     {!outdated && status !== 'success' && imageShortfall && <p className="notice warn" role="status">{imageShortfall}</p>}
-    {!outdated && status !== 'success' && chart?.status === '待补齐' && !chart.rows?.length && !hasNativeChart &&
-      <p>扣子本次未生成尺码行。回传会保留草稿已有的尺码表，草稿原本为空时仍为空。</p>}
+    {!outdated && status !== 'success' && !hasNativeChart && chart?.ready_for_writeback === false &&
+      <p>{chart.generation_complete || chart.required ? '回传时会按妙手当前模板检查每个尺码，并自动补齐可估算的必填值。可在「规格」查看补齐后的数值和依据。'
+        : '尺码表待核实。回传时会保留草稿已有的尺码表。'}</p>}
+    {!outdated && status !== 'success' && !hasNativeChart && chart?.ready_for_writeback !== false &&
+      chart?.size_rows?.length > 0 && <p>本次将按妙手模板回传 {chart.size_rows.length} 个尺码。可在「规格」查看各项数值及推断依据。</p>}
+    {!outdated && status !== 'success' && chart?.status === '待补齐' && chart.ready_for_writeback !== false && !chart.rows?.length && !chart.size_rows?.length && !hasNativeChart &&
+      <p>{chart.required ? '这件商品的尺码表为必填，请重新生成完整尺码表后回传。'
+        : '扣子本次未生成尺码行。回传会保留草稿已有的尺码表。'}</p>}
     {!outdated && status !== 'success' && <AttributeWriteback rows={product.result?.attribute_review || []}
       approved={approvedPids} onToggle={onToggleCorrection} disabled={checking || status === 'running' || !!readError} />}
     {inventory && !outdated && status !== 'success' && <label className="inventory-consent">

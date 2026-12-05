@@ -2,6 +2,7 @@
 
 import json
 import os
+import re
 import socket
 import time
 from http.client import HTTPException
@@ -22,10 +23,14 @@ class _NoRedirect(HTTPRedirectHandler):
         return None
 
 
-def _unpack(payload):
+def _unpack(payload, *, size_estimates=False):
     # The endpoint serializes data; the end node may also serialize its output.
     for _ in range(10):
         if isinstance(payload, str):
+            if size_estimates:
+                fenced = re.fullmatch(r"\s*```(?:json)?\s*\n(.*?)\n\s*```\s*", payload, re.S | re.I)
+                if fenced:
+                    payload = fenced.group(1)
             try:
                 payload = json.loads(payload)
             except ValueError:
@@ -41,6 +46,10 @@ def _unpack(payload):
                 return payload
         else:
             break
+    if size_estimates:
+        # The estimator received a successful API envelope but no usable model cells.
+        # Its caller will retry only the outstanding cells with explicit feedback.
+        return {}
     raise CozeUncertain("扣子已接收请求，但结束节点没有返回可识别的商品 JSON。请核对本次运行记录。")
 
 
@@ -49,6 +58,7 @@ class Coze:
         self.token = (os.getenv("COZE_API_TOKEN") or os.getenv("COZE_API_KEY") or "").strip()
         self.workflow_id = os.getenv("COZE_WORKFLOW_ID", "7715288855662985225").strip()
         self.writeback_id = os.getenv("COZE_WRITEBACK_WORKFLOW_ID", "").strip()
+        self.size_chart_id = os.getenv("COZE_SIZE_CHART_WORKFLOW_ID", "7715794209534361640").strip()
         self.opener = build_opener(_NoRedirect())
 
     @property
@@ -59,7 +69,22 @@ class Coze:
         asynchronous = os.getenv("COZE_ASYNC", "").strip() == "1"
         return self._run(self.workflow_id, product_input, asynchronous, on_started)
 
-    def _run(self, workflow_id, product_input, asynchronous=False, on_started=None):
+    def estimate_size_cells(self, context):
+        """Run only the independent text model for the selected template's missing cells."""
+        if not context.get("missing"):
+            return {"cells": []}
+        if (not self.size_chart_id.isascii() or not self.size_chart_id.isdecimal()
+                or self.size_chart_id in (self.workflow_id, self.writeback_id)):
+            raise CozeError("尺码表自动补齐需要独立的已发布工作流，请检查 COZE_SIZE_CHART_WORKFLOW_ID。")
+        try:
+            output = self._run(self.size_chart_id, context, standalone=True)
+        except CozeUncertain as exc:
+            # This workflow only produces estimates. A lost response cannot change a draft.
+            raise CozeError(f"独立尺码表补齐未取得可用结果。{exc}") from exc
+        cells = output.get("cells")
+        return {"cells": cells if isinstance(cells, list) else []}
+
+    def _run(self, workflow_id, product_input, asynchronous=False, on_started=None, *, standalone=False):
         if not self.token:
             raise CozeError("尚未配置扣子令牌 COZE_API_TOKEN。")
         if not workflow_id:
@@ -70,7 +95,8 @@ class Coze:
         }
         if asynchronous:
             body["is_async"] = True
-        for name in ("bot_id", "app_id"):
+        # The independent size estimator is a library workflow without an app or bot.
+        for name in (() if standalone else ("bot_id", "app_id")):
             value = os.getenv("COZE_" + name.upper(), "").strip()
             if value:
                 body[name] = value
@@ -80,7 +106,8 @@ class Coze:
             headers={"Authorization": "Bearer " + self.token, "Content-Type": "application/json"},
             method="POST",
         )
-        api = self._fetch(request, allow_execute_id=asynchronous)
+        # A synchronous response includes the result of every image batch and retry.
+        api = self._fetch(request, allow_execute_id=asynchronous, timeout=95 if asynchronous or standalone else 660)
         if asynchronous:
             execute_id = str(api.get("execute_id") or "")
             if not execute_id.isascii() or not execute_id.isdecimal():
@@ -90,11 +117,11 @@ class Coze:
             return self.resume(execute_id)
         if api.get("interrupt_data"):
             raise CozeUncertain("本次扣子运行正在等待交互，请在扣子运行记录中核对。")
-        return _unpack(api.get("data"))
+        return _unpack(api.get("data"), size_estimates=standalone)
 
-    def _fetch(self, request, allow_execute_id=False):
+    def _fetch(self, request, allow_execute_id=False, timeout=95):
         try:
-            with self.opener.open(request, timeout=95) as response:
+            with self.opener.open(request, timeout=timeout) as response:
                 api = json.load(response)
         except HTTPError as exc:
             # Auth/validation/rate limiting rejects the call before execution.
@@ -116,7 +143,7 @@ class Coze:
             code = str(api["code"])[:15]
             message = str(api.get("msg") or "请查看扣子运行记录").replace(self.token, "＊＊＊")[:240]
             # Known preflight failures. Other node errors may follow a write.
-            rejected = {"4000", "4006", "4008", "4009", "4015", "4100", "4101", "4102", "4200", "6003", "700012006"}
+            rejected = {"4000", "4006", "4008", "4009", "4015", "4026", "4100", "4101", "4102", "4200", "6003", "700012006"}
             cls = CozeError if code in rejected else CozeUncertain
             raise cls(f"扣子返回 {code}，{message}")
         return api

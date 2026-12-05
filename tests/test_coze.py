@@ -95,6 +95,44 @@ class CozeTests(unittest.TestCase):
         req = self.client.opener.open.call_args.args[0]
         self.assertEqual(req.full_url, "https://api.coze.cn/v1/workflow/run")
         self.assertEqual(json.loads(json.loads(req.data)["parameters"]["input"]), {"商品": "碗"})
+        self.assertGreaterEqual(self.client.opener.open.call_args.kwargs["timeout"], 600)
+
+    def test_targeted_estimation_uses_only_dedicated_text_flow_and_requested_context(self):
+        context = {"title": "狗窝", "missing": [{"id": "S-net", "size": "S", "field": "净重",
+                                              "unit": "g", "gross_upper_g": 1000}]}
+        cells = [{"id": "S-net", "g": 651, "reason": "小尺码的填充结构"}]
+        wrapped = {"output": "```json\n" + json.dumps({"cells": cells}) + "\n```"}
+        self.client.opener.open.return_value = response({"code": 0, "data": json.dumps(wrapped)})
+        with patch.dict(os.environ, {"COZE_BOT_ID": "100", "COZE_APP_ID": "200", "COZE_ASYNC": "1"}):
+            self.assertEqual(self.client.estimate_size_cells(context), {"cells": cells})
+        self.client.opener.open.assert_called_once()
+        body = json.loads(self.client.opener.open.call_args.args[0].data)
+        self.assertEqual(set(body), {"workflow_id", "parameters"})
+        self.assertEqual(body["workflow_id"], "7715794209534361640")
+        self.assertEqual(json.loads(body["parameters"]["input"]), context)
+
+    def test_size_repair_disabled_empty_or_colliding_config_never_generates_or_writes(self):
+        self.assertEqual(self.client.estimate_size_cells({"missing": []}), {"cells": []})
+        self.client.writeback_id = "999"
+        for flow in ["", "bad", self.client.workflow_id, self.client.writeback_id]:
+            with self.subTest(flow=flow), patch.dict(os.environ, {"COZE_SIZE_CHART_WORKFLOW_ID": flow}):
+                self.client.size_chart_id = Coze().size_chart_id
+                with self.assertRaisesRegex(CozeError, "独立"):
+                    self.client.estimate_size_cells({"missing": [{"id": "1"}]})
+        self.client.opener.open.assert_not_called()
+
+    def test_size_repair_leaves_unusable_cells_outstanding_for_the_bounded_retry(self):
+        for output in ({"titles": {}}, "invalid JSON", {"cells": "invalid list"}):
+            with self.subTest(output=output):
+                self.client.opener.open.return_value = response({"code": 0, "data": output})
+                self.assertEqual(self.client.estimate_size_cells({"missing": [{"id": "1"}]}), {"cells": []})
+
+    def test_size_repair_timeout_does_not_imply_an_uncertain_writeback(self):
+        self.client.opener.open.side_effect = TimeoutError()
+        with self.assertRaisesRegex(CozeError, "独立尺码表补齐") as error:
+            self.client.estimate_size_cells({"missing": [{"id": "1"}]})
+        self.assertNotIsInstance(error.exception, CozeUncertain)
+        self.client.opener.open.assert_called_once()
 
     def test_async_launch_and_recovery_do_not_replay_generation(self):
         call_ids = []
@@ -125,6 +163,15 @@ class CozeTests(unittest.TestCase):
         with self.assertRaises(CozeError) as error:
             self.client.generate({})
         self.assertNotIsInstance(error.exception, CozeUncertain)
+
+    def test_async_plan_rejection_does_not_dispatch_or_replay(self):
+        self.client.opener.open.return_value = response({"code": 4026, "msg": "is_async requires Coze Professional"})
+        started = []
+        with patch.dict(os.environ, {"COZE_ASYNC": "1"}), self.assertRaises(CozeError) as error:
+            self.client.generate({}, on_started=started.append)
+        self.assertNotIsInstance(error.exception, CozeUncertain)
+        self.assertEqual(started, [])
+        self.client.opener.open.assert_called_once()
 
     def test_retry_submits_only_pending_fields_to_a_separate_flow(self):
         output = receipt([{"path": ["title"], "value": DRAFT["title"]}, TITLE_CHANGE])

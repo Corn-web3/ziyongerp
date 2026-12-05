@@ -2,7 +2,7 @@ import React, { useCallback, useEffect, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import ProductDrawer, { OriginalDrawer } from './ProductDrawer'
 import ResultsPage from './ResultsPage'
-import { api, formatTime, Icon, ProductImage, statuses, Status } from './ui'
+import { api, formatTime, Icon, ProductImage, RerunButton, statuses, Status } from './ui'
 import './styles.css'
 
 const filters = [
@@ -10,7 +10,7 @@ const filters = [
   ...Object.entries(statuses).map(([value, options]) => ({ value, ...options })),
 ]
 const actionLabels = { run: '执行', retry: '重试', check: '核对结果', review: '查看建议', details: '查看结果' }
-const resource = id => '/api/products/' + encodeURIComponent(id) + '/run'
+const isRunning = product => product.job_status === 'running'
 
 function initialSelection() {
   const params = new URL(window.location.href).searchParams
@@ -82,15 +82,16 @@ function CozeSetup({ onSaved, configured = false, envManaged = false }) {
   </section>
 }
 
-function ProductRow({ p, busy, error, onOpen, onOriginal, onPreview, onRun }) {
+function ProductRow({ p, pendingAction, error, onOpen, onOriginal, onPreview, onRun }) {
   const titleButton = useRef(null)
-  const running = p.job_status === 'running'
+  const running = isRunning(p)
   const preview = p.has_generation
   const original = p.status === 'pending' && !running && !preview
   const opens = preview || running || ['review', 'details'].includes(p.action)
-  const label = preview ? '预览结果' : running ? '查看进度' : actionLabels[p.action] || '执行'
-  const extraAction = preview && p.listed && !running && ['retry', 'check', 'run'].includes(p.action)
-  const openDetails = preview ? onPreview : onOpen
+  const label = running ? '查看进度' : preview ? '预览结果' : actionLabels[p.action] || '执行'
+  const rerunReplacesRun = p.can_rerun && (p.action === 'run' || (p.action === 'retry' && !p.has_result))
+  const extraAction = preview && p.listed && !running && !rerunReplacesRun && ['retry', 'check', 'run'].includes(p.action)
+  const openDetails = preview && !running ? onPreview : onOpen
   const actionText = p.action === 'retry' && preview && p.stage?.includes('写') ? '重试写回' : actionLabels[p.action]
   const productName = p.title || '无标题商品'
   const displayError = error || (p.action !== 'review' || !preview ? p.error : '')
@@ -108,18 +109,19 @@ function ProductRow({ p, busy, error, onOpen, onOriginal, onPreview, onRun }) {
         <small>草稿 ID <span>{p.draft_id}</span>{p.listed === false && ' · 已移出采集箱'}</small></div>
     </div></td>
     <td className="col-shop"><span>{p.shop_name || p.shop_id || '—'}</span></td>
-    <td className="col-status"><Status status={p.status} />
+    <td className="col-status"><Status status={running ? 'running' : p.status} />
       {displayError && <small className="row-error" role="status">{displayError}</small>}
       {!displayError && p.stage && running && <small className="row-stage">{p.stage}</small>}
     </td>
     <td className="col-time" data-label="最近执行"><time dateTime={p.last_run_at || undefined}>{formatTime(p.last_run_at)}</time></td>
     <td className="col-action"><div className="actions">
-      <button className={opens ? 'link-btn' : 'run-btn'} disabled={!opens && busy} aria-label={(!opens && busy ? '正在提交' : label) + '，' + p.title}
-        onClick={() => opens ? openDetails(p.id) : onRun(p.id)}>
+      <RerunButton product={p} pendingAction={pendingAction} onSubmit={onRun} />
+      {(opens || !rerunReplacesRun) && <button className={opens || p.can_rerun ? 'link-btn' : 'run-btn'} disabled={!opens && Boolean(pendingAction)} aria-label={label + '，' + productName}
+        onClick={() => opens ? openDetails(p.id) : onRun(p)}>
         {!opens && <Icon name={p.action === 'retry' || p.action === 'check' ? 'sync' : 'play'} size={13} />}
-        {!opens && busy ? '提交中' : label}{opens && <Icon name="next" size={13} />}
-      </button>
-      {extraAction && <button className="text-btn secondary-action" disabled={busy} onClick={() => onRun(p.id)}>{busy ? '提交中' : actionText}</button>}
+        {!opens && pendingAction === 'run' ? '提交中' : label}{opens && <Icon name="next" size={13} />}
+      </button>}
+      {extraAction && <button className="text-btn secondary-action" disabled={Boolean(pendingAction)} onClick={() => onRun(p)}>{pendingAction === 'run' ? '提交中' : actionText}</button>}
       {!opens && (p.has_result || p.action === 'check') && <button className="text-btn" onClick={() => onOpen(p.id)}>{p.has_result ? '查看结果' : '处理异常'}</button>}
     </div></td>
   </tr>
@@ -133,7 +135,7 @@ function App() {
   const [{ filter, productId }, setSelection] = useState(initialSelection)
   const [query, setQuery] = useState('')
   const [opened, setOpened] = useState(null)
-  const [busyIds, setBusyIds] = useState({})
+  const [pendingActions, setPendingActions] = useState({})
   const [rowErrors, setRowErrors] = useState({})
   const timer = useRef()
   const alive = useRef(true)
@@ -148,7 +150,7 @@ function App() {
       if (!alive.current || key !== request.current) return
       setData(d)
       setLoadError('')
-      if (d.syncing || d.items.some(x => x.job_status === 'running')) delay = 1500
+      if (d.syncing || d.items.some(isRunning)) delay = 1500
     } catch (e) {
       if (alive.current && key === request.current) setLoadError(e.message)
     } finally {
@@ -177,28 +179,32 @@ function App() {
     catch (e) { setSyncError(e.message) }
     finally { setBusySync(false) }
   }
-  async function run(id) {
+  async function run(product, action = 'run') {
+    const id = product.id
     if (locks.current.has(id)) return
     locks.current.add(id)
-    setBusyIds(s => ({ ...s, [id]: true }))
+    setPendingActions(s => ({ ...s, [id]: action }))
     setRowErrors(s => ({ ...s, [id]: '' }))
-    try { await api(resource(id), 'POST') }
+    try {
+      const payload = action === 'rerun' ? { last_run_at: product.last_run_at ?? null } : {}
+      await api('/api/products/' + encodeURIComponent(id) + '/' + action, 'POST', undefined, payload)
+    }
     catch (e) { setRowErrors(s => ({ ...s, [id]: e.message })) }
     finally {
       await refresh()
-      setBusyIds(s => ({ ...s, [id]: false }))
+      setPendingActions(s => ({ ...s, [id]: null }))
       locks.current.delete(id)
     }
   }
 
   const items = data?.items || []
   const term = query.trim().toLowerCase()
-  const shown = items.filter(p => (filter === 'all' || p.status === filter) &&
+  const shown = items.filter(p => (filter === 'all' || (filter === 'running' ? isRunning(p) : p.status === filter)) &&
     (!term || [p.title, p.draft_id, p.shop_name, p.shop_id].some(s => String(s ?? '').toLowerCase().includes(term))))
   const completedItems = items.filter(p => p.has_generation)
     .sort((a, b) => (b.generated_at || b.last_run_at || '').localeCompare(a.generated_at || a.last_run_at || ''))
-  const counts = { all: items.length, pending: 0, running: 0, completed: 0 }
-  for (const p of items) if (p.status in statuses) counts[p.status]++
+  const counts = { all: items.length, pending: items.filter(p => p.status === 'pending').length,
+    running: items.filter(isRunning).length, completed: completedItems.length }
   const isSyncing = busySync || data?.syncing
   const error = loadError || syncError || data?.sync_error
   const empty = !shown.length
@@ -226,6 +232,7 @@ function App() {
         {filter === 'completed'
           ? <ResultsPage items={completedItems} loading={initialLoading} error={loadError}
               productId={productId} onSelectProduct={previewProduct} onOpenDetails={openExecution}
+              pendingActions={pendingActions} rowErrors={rowErrors} onRun={run}
               onGoToProducts={() => selectFilter('all')} onChanged={refresh} />
           : <section className="ledger" aria-labelledby="list-title">
             <div className="ledger-head"><div className="list-title"><h2 id="list-title">商品列表</h2><span>{shown.length.toLocaleString('zh-CN')} 件</span></div>
@@ -234,7 +241,7 @@ function App() {
             </div>
             {!empty && <table><colgroup><col className="width-product" /><col className="width-shop" /><col className="width-status" /><col className="width-time" /><col className="width-action" /></colgroup>
               <thead><tr><th scope="col">商品信息</th><th scope="col">店铺</th><th scope="col">AI 生成状态</th><th scope="col">最近执行</th><th scope="col" className="right">操作</th></tr></thead>
-              <tbody>{shown.map(p => <ProductRow key={p.id} p={p} busy={busyIds[p.id]} error={rowErrors[p.id]} onPreview={previewProduct} onOpen={openExecution} onOriginal={openOriginal} onRun={run} />)}</tbody>
+              <tbody>{shown.map(p => <ProductRow key={p.id} p={p} pendingAction={pendingActions[p.id]} error={rowErrors[p.id]} onPreview={previewProduct} onOpen={openExecution} onOriginal={openOriginal} onRun={run} />)}</tbody>
             </table>}
             {empty && <div className="empty" role="status"><div className="empty-symbol"><Icon name={initialLoading ? 'sync' : isFiltered ? 'search' : 'box'} size={26} className={initialLoading ? 'spin' : ''} /></div>
               <h3>{initialLoading ? '正在读取商品' : error && !items.length ? '暂时无法读取商品' : isFiltered ? '没有符合条件的商品' : '还没有商品'}</h3>

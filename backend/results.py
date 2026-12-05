@@ -2,6 +2,7 @@
 
 import json
 from decimal import Decimal, InvalidOperation
+from unicodedata import normalize
 from urllib.parse import urlparse
 
 from .coze import WRITEBACK_STATUSES
@@ -207,6 +208,103 @@ def native_size_charts(result):
     return []
 
 
+def populated_native_chart(charts, *, template=None):
+    """Miaoshou can return an empty template shell before the first size row is filled."""
+    tables = _list(charts)
+    required_ids = {str(col["id"]) for col in _list(_mapping(template).get("columns"))
+                    if isinstance(col, dict) and col.get("necessary") and col.get("id")}
+    for chart in tables:
+        chart = _mapping(chart)
+        if template and any(chart.get(key) and str(chart[key]) != str(template[key])
+                            for key in ("sizeTemplateId", "sizeTemplateSource") if key in template):
+            return False
+        rows = _list(chart.get("sizeItems"))
+        if not rows:
+            return False
+        for row in rows:
+            values = _list(_mapping(row).get("elementValueList"))
+            if not isinstance(_mapping(row).get("sizeName"), str) or not row["sizeName"].strip() or not values:
+                return False
+            if required_ids:
+                filled = {str(cell["elementId"]) for cell in values if isinstance(cell, dict)
+                          and cell.get("elementId") and positive_number(cell.get("elementValue")) is not None}
+                if not required_ids.issubset(filled):
+                    return False
+                continue
+            for cell in values:
+                value = _mapping(cell).get("elementValue")
+                if not (_mapping(cell).get("elementId") and type(value) in (str, int, float) and str(value).strip()):
+                    return False
+    return bool(tables)
+
+
+def valid_size_cell(cell):
+    if not isinstance(cell, dict) or not isinstance(cell.get("field"), str) or not cell["field"].strip():
+        return False
+    # Reports store lengths in millimetres and net weight in grams, independent of template units.
+    field = normalize("NFKC", cell["field"]).strip().lower()
+    is_weight = field in ("净重", "净重量", "产品净重", "商品净重", "net weight", "netweight")
+    unit, other = ("g", "mm") if is_weight else ("mm", "g")
+    return cell.get(other) is None and positive_number(cell.get(unit)) is not None
+
+
+def required_chart_error(result, before, rules=None):
+    rules = _mapping(rules)
+    chart = _mapping(_mapping(result).get("size_chart"))
+    if rules.get("requiredSizeChart") is not True and chart.get("required") is not True:
+        return ""
+    if "generation_complete" in chart and chart["generation_complete"] is not True:
+        issues = [item for item in _list(chart.get("issues")) if isinstance(item, str) and item.strip()]
+        if issues:
+            return "必填尺码表尚未补齐。" + "；".join(issues[:3])
+        return "扣子返回的必填尺码表尚未生成完整，请重新生成。"
+    snapshot = _mapping(rules.get("sizeChartTemplate"))
+    selected = snapshot if snapshot.get("status") == "selected" else None
+    native = native_size_charts(result)
+    if native:
+        return "" if populated_native_chart(native, template=selected) else "扣子拟回传的妙手尺码表缺少尺码行或模板必填值，请重新生成。"
+    if chart.get("status") == "沿用妙手已有尺码表":
+        if selected and not result.get("writeback"):
+            # A filled row is not proof that every sale size is present. This
+            # check uses only the draft, even when the active template has gaps.
+            from .chart_repair import repair_required_chart
+            checked = repair_required_chart(result, _mapping(before), rules)
+            if checked is not result:
+                issues = checked["size_chart"].get("issues") or []
+                return issues[0] if issues else "妙手原尺码表有可从 SKU 资料补齐的必填项。"
+        if populated_native_chart(_mapping(before).get("sizeCharts"), template=selected):
+            return ""
+        return "扣子标记沿用原表，但草稿尺码行或模板必填值不完整，请重新生成。"
+    if rules.get("requiredSizeTemplate") is True and snapshot.get("status") == "unavailable":
+        reason = snapshot.get("reason") or "未取得该类目的可用模板"
+        return f"妙手要求尺码模板，本次未能核对模板必填列。{str(reason).rstrip('。')}。请确认模板后重新执行。"
+    # Legacy completed results predate generation_complete. A partial preview is not a completed chart.
+    if chart.get("generation_complete") is not True and chart.get("ready_for_writeback") is False:
+        return "扣子只返回了待复核的尺码表，请重新生成必填尺码表。"
+    if selected:
+        # Reuse the save mapper with the draft and template columns captured for this generation.
+        from .size_chart_return import mapped_size_items
+        if any(chart.get(key) and str(chart[key]) != str(selected.get(key))
+               for key in ("sizeTemplateId", "sizeTemplateSource")):
+            return "扣子返回的尺码模板与本次妙手所选模板不一致，请重新执行。"
+        rows = chart.get("rows")
+        try:
+            mapped_size_items(rows or chart.get("size_rows"), _mapping(before), selected,
+                              selected["columns"], product_level=not rows)
+        except ValueError as exc:
+            return str(exc)
+        except (AttributeError, KeyError, TypeError):
+            return "尺码表或模板字段格式不完整，无法核对必填列，请重新执行。"
+        return ""
+    product_rows = _list(chart.get("size_rows"))
+    rows = product_rows or _list(chart.get("rows"))
+    label = "size" if product_rows else "sku"
+    if rows and all(_mapping(row).get(label) and _list(row.get("cells")) and
+                    all(valid_size_cell(cell) for cell in row["cells"]) for row in rows):
+        return ""
+    return "妙手要求填写尺码表，扣子未返回完整的尺码行和测量值，请重新生成。"
+
+
 def generation_preview(result, before):
     """Build display fields from a Coze output, without implying a remote write."""
     sku_names = _sku_names(result)
@@ -224,20 +322,27 @@ def generation_preview(result, before):
 
     chart = _mapping(result.get("size_chart"))
     chart_rows = _list(chart.get("rows"))
+    size_rows = _list(chart.get("size_rows"))
     chart_status = _text(chart.get("status"))
-    if not chart_rows:
+    if not chart_rows and not size_rows:
         native = native_size_charts(result)
         if native:
             chart_rows = [item for table in native for item in _list(table.get("sizeItems"))]
             chart_status = "按扣子返回的妙手尺码表回传"
-        elif _list(_mapping(before).get("sizeCharts")):
+        elif populated_native_chart(_mapping(before).get("sizeCharts")):
             chart_status = "沿用妙手已有尺码表"
+            chart_rows = [item for table in before["sizeCharts"] for item in table["sizeItems"]]
     images = _image_previews(result, sku_names)
     return {
         "outcome": "review", "message": "已生成建议，需复核", "changes": [], "titles": titles,
         "reviews": reviews, "images": images, "main_images": result_image_gallery(result, before, previews=images),
         "measurements": _measurements(result, sku_names, before),
-        "size_chart": {"status": chart_status, "rows": chart_rows} if chart or chart_status else None,
+        "size_chart": {"status": chart_status, "rows": chart_rows, "size_rows": size_rows,
+                       "issues": _list(chart.get("issues")),
+                       "required": chart.get("required"),
+                       "generation_complete": chart.get("generation_complete"),
+                       "writeback_issues": _list(chart.get("writeback_issues")),
+                       "ready_for_writeback": chart.get("ready_for_writeback")} if chart or chart_status else None,
     }
 
 

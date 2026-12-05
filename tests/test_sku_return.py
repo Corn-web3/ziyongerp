@@ -15,6 +15,7 @@ class SkuReturnTests(unittest.TestCase):
     def setUp(self):
         with patch.dict(os.environ, {"MIAOSHOU_APP_KEY": "test", "MIAOSHOU_APP_SECRET": "test"}):
             self.catalog = Miaoshou()
+        self.catalog.category_rules = Mock(return_value={})
         images = [f"https://supplier.example/{i}.jpg" for i in range(5)]
         self.before = {
             "shopId": "23", "detailId": "45", "currency": "CNY", "imgUrls": images,
