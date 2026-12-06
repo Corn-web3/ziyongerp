@@ -1,7 +1,7 @@
 """Validate SKU packages and bind re-estimates to unchanged draft data."""
 from decimal import Decimal, localcontext
 
-from .results import PACKAGING_FIELDS, positive_number
+from .results import PACKAGING_FIELDS, _number, positive_number
 
 # Inclusive general limits from Miaoshou Temu get_item_options.packageLimitConfig,
 # verified 2026-12-06. Use the same offline snapshot for preflight and final save.
@@ -55,18 +55,29 @@ def package_snapshot(sku):
     return {k: sku.get(k) for k in (*PACKAGING_FIELDS, "netWeight")}
 
 
-def authorize_package_estimates(payload, before, current, estimates):
-    """Extend actual AI fills to unchanged originals only for a failing package."""
+def authorize_package_estimates(payload, before, current, estimates, *, has_report):
+    """Allow missing dimensions or corrections to a complete failing package."""
     originals = before.get("skuMap") or {}
     live = current.get("skuMap") or {}
     for key, sku in (payload.get("skuMap") or {}).items():
         original = originals.get(key)
         if not isinstance(original, dict) or not isinstance(sku, dict) or not isinstance(live.get(key), dict):
             continue
-        problem, oversized = package_problem(sku)
-        if not problem or any(sku.get(k) in (None, "") for k in PACKAGING_FIELDS):
+        problem, oversized = package_problem(sku, required=has_report)
+        if not problem or sku.get("weight") in (None, ""):
             estimates.pop(key, None)
             continue
+        if has_report:
+            # Imported drafts also use zero as an empty dimension. Only fill
+            # unchanged gaps, never replace a known value or undo a seller edit.
+            missing = [k for k in ("length", "width", "height")
+                       if sku.get(k) in (None, "") or _number(sku.get(k)) == 0]
+            if missing:
+                if all(live[key].get(k) == original.get(k) for k in missing):
+                    estimates[key] = missing
+                else:
+                    estimates.pop(key, None)
+                continue
         # Never reinterpret a newer seller edit as an original, even when it
         # happens to match a generated estimate. Keep the old volume-only
         # fallback for fields actually filled alongside such an edit.

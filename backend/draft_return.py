@@ -247,7 +247,7 @@ def build_return_draft(shop, draft_id, before, current, result, *, attribute_rul
             raise ValueError("妙手中的字段已修改，请重新生成后再回传：" + label)
         target[path[-1]] = value
     # Also check complete packages in older generations without a package report.
-    authorize_package_estimates(payload, before, current, package_estimates)
+    authorize_package_estimates(payload, before, current, package_estimates, has_report="sku_packaging" in result)
     if repair_patches:
         apply_package_repairs(payload, repair_patches, package_estimates)
         # Existing and explicitly approved attributes take precedence over

@@ -268,11 +268,62 @@ class VolumePreflightTests(unittest.TestCase):
         self.assertEqual((sku["height"], sku["numberOfPieces"]), ("5.5", 1))
         self.agent.identify_quantity.assert_called_once()
 
-    def test_incomplete_package_report_is_not_a_pass(self):
+    def test_missing_dimensions_are_filled_after_identifying_quantity(self):
+        image = self.before["imgUrls"][0]
+        self.before["skuMap"][";a;"].update(imgUrl=image, length=None, width="", height=0, weight=15)
+        self.row.update(length=None, width=None, height=None, weight=15,
+                        sources=dict(length="missing", width="missing", height="missing", weight="original"))
+        self.result["sku_quantities"] = {"rows": [
+            dict(sku_key=";a;", name="蓝色", status="needs_review", quantity=None, image_url=image)]}
+        self.agent.identify_quantity = Mock(return_value=dict(quantity=1, reason="图中一件"))
+        self.agent._call_llm.return_value = {"patches": [estimate(length=8, width=4, height=2)]}
+        report = self.check()
+        self.assertEqual([p["op"] for p in report["patches"]], ["identify_quantity", "reestimate_package"])
+        review = self.agent._call_llm.call_args.args[0]["skus"][0]["package_review"]
+        self.assertEqual(review["allowed_fields"], ["length", "width", "height"])
+        self.assertEqual(review["current"]["weight"], 15)
+        self.assertIn("长度 未填", public_preflight(report)["patches"][1]["value"])
+        sku = self.save(report)[";a;"]
+        self.assertEqual((sku["length"], sku["width"], sku["height"], sku["weight"]), ("8", "4", "2", 15))
+
+    def test_missing_height_cannot_change_known_values_or_bypass_volume_check(self):
         self.row["height"] = None
+        self.agent._call_llm.side_effect = [
+            {"patches": [estimate(height=5, weight=110)]},
+            {"patches": [estimate(height=5, length=9)]},
+            {"patches": [estimate(height=6)]},
+        ]
         report = self.check()
         self.assertEqual(report["status"], "review")
         self.assertIn("高度", report["issues"][0])
+        self.assertEqual([a["accepted"] for a in report["package_attempts"]], [0, 0, 0])
+        self.assertEqual(report["patches"], [])
+        self.assertIn("材积重量", report["package_attempts"][-1]["reason"])
+
+    def test_missing_dimensions_preserve_seller_edits_and_require_complete_estimate(self):
+        self.before["skuMap"][";a;"].update(length=None, width=None)
+        self.row.update(length=None, width=None, height=None)
+        current = deepcopy(self.before)
+        current["skuMap"][";a;"]["length"] = "10"
+        self.agent._call_llm.side_effect = [
+            {"patches": [estimate(height=5)]}, {"patches": [estimate(width=10, height=5)]}]
+        report = self.check(current)
+        self.assertEqual([a["accepted"] for a in report["package_attempts"]], [0, 1])
+        self.assertEqual(self.agent._call_llm.call_args.args[0]["skus"][0]["package_review"]["allowed_fields"],
+                         ["width", "height"])
+        current["skuMap"][";a;"]["width"] = "9"
+        self.client.detail.return_value = current
+        with self.assertRaisesRegex(ReturnValidationError, "重新预检"):
+            self.client.return_generated(*self.args, repair_patches=report["patches"])
+        self.client._call.assert_not_called()
+
+    def test_seller_cleared_dimension_and_legacy_gaps_are_not_filled(self):
+        current = deepcopy(self.before)
+        current["skuMap"][";a;"]["width"] = None
+        self.assertEqual(self.check(current)["status"], "review")
+        del self.result["sku_packaging"]
+        self.result["measurements"] = []
+        self.assertEqual(self.check()["status"], "passed")
         self.agent._call_llm.assert_not_called()
 
     def test_existing_input_change_invalidates_the_previous_estimate(self):
