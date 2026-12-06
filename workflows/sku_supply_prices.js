@@ -19,7 +19,7 @@ function calculatePrice(value, currency) {
   const [whole, fraction = ""] = text.split(".");
   const scale = BigInt("1" + "0".repeat(fraction.length));
   const units = BigInt(whole + fraction);
-  const multiplier = units < BigInt(10) * scale ? 40 : units <= BigInt(30) * scale ? 3 : 2;
+  const multiplier = units < BigInt(10) * scale ? 4 : units <= BigInt(30) * scale ? 3 : 2;
   const hundredths = units * BigInt(multiplier * 100);
   const cents = (hundredths * BigInt(2) + scale) / (BigInt(2) * scale);
   if (cents > BigInt(Number.MAX_SAFE_INTEGER)) return pending("核算金额超出可精确表示的范围");

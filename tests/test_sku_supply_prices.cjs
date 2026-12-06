@@ -12,10 +12,10 @@ async function run(input) {
 
 test("the eight observed shop SKUs use their own original supply prices", async () => {
   const cases = [
-    ["85ceef32", "经典条纹款", 2.6, 104], ["3905bb39", "蜜蜂小熊款", 2.6, 104],
-    ["e55d8b7e", "英伦风毛衣款", 2.6, 104], ["a26bcaa0", "开衫小熊款", 2.6, 104],
-    ["ab22f914", "费尔岛三件套", 3, 120], ["34ec8612", "蓝白小熊毛绒背心", 2.6, 104],
-    ["fc815fac", "四款各1", 9.5, 380], ["9d59a527", "六款各1", 13.5, 40.5],
+    ["85ceef32", "经典条纹款", 2.6, 10.4], ["3905bb39", "蜜蜂小熊款", 2.6, 10.4],
+    ["e55d8b7e", "英伦风毛衣款", 2.6, 10.4], ["a26bcaa0", "开衫小熊款", 2.6, 10.4],
+    ["ab22f914", "费尔岛三件套", 3, 12], ["34ec8612", "蓝白小熊毛绒背心", 2.6, 10.4],
+    ["fc815fac", "四款各1", 9.5, 38], ["9d59a527", "六款各1", 13.5, 40.5],
   ];
   const detail = {
     currency: "CNY",
@@ -31,7 +31,7 @@ test("the eight observed shop SKUs use their own original supply prices", async 
 
 test("tier boundaries precede half-up rounding to fen and invalid prices produce no suggestion", async () => {
   const cases = [
-    [0, 40, 0], ["9.99", 40, 399.6], [10, 3, 30], [29.99, 3, 89.97],
+    [0, 4, 0], [7.5, 4, 30], ["9.99", 4, 39.96], [10, 3, 30], [29.99, 3, 89.97],
     [30, 3, 90], [30.01, 2, 60.02], ["10.005", 3, 30.02],
     [null, null, null], ["", null, null], [-1, null, null], ["NaN", null, null],
   ];

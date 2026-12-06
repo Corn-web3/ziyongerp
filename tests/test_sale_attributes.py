@@ -214,8 +214,8 @@ class MiaoshouAndWorkbenchAutofillTest(unittest.TestCase):
             "source_meta": {"shop_id": "19148391", "detail_id": "3548059480"},
             "titles": {"zh_title": "宠物珍珠项链", "en_title": "Pet Pearl Necklace"},
             "sku_pricing": {"currency": "CNY", "rows": [
-                {"sku_key": ";1db64b40;", "status": "priced", "original_price": 5.8, "multiplier": 40, "adjusted_price": 232},
-                {"sku_key": ";b88deeae;", "status": "priced", "original_price": 5.8, "multiplier": 40, "adjusted_price": 232},
+                {"sku_key": ";1db64b40;", "status": "priced", "original_price": 5.8, "multiplier": 4, "adjusted_price": 23.2},
+                {"sku_key": ";b88deeae;", "status": "priced", "original_price": 5.8, "multiplier": 4, "adjusted_price": 23.2},
             ]},
             "size_chart": {
                 "required": True, "generation_complete": True, "ready_for_writeback": True,
@@ -246,14 +246,14 @@ class MiaoshouAndWorkbenchAutofillTest(unittest.TestCase):
         self.assertEqual(info["saleAttributes"][1]["values"][0]["vid"], 29161)
         self.assertEqual(info["saleAttributes"][1]["values"][0]["name"], "one-size")
         self.assertEqual(set(info["skuMap"]), {f";1db64b40;{size_key};", f";b88deeae;{size_key};"})
-        self.assertEqual(info["skuMap"][f";1db64b40;{size_key};"]["price"], 232)
+        self.assertEqual(info["skuMap"][f";1db64b40;{size_key};"]["price"], 23.2)
         self.assertEqual(info["basePlateSkuKey"], f";1db64b40;{size_key};")
         for sku in info["skuMap"].values():
             self.assertEqual((sku["pieceUnitCode"], sku["pieceNewUnitCode"]), (1, 1))
         self.assertEqual(info["sizeCharts"][0]["sizeItems"][0]["sizeName"], "one-size")
         self.assertEqual(info["sizeCharts"][0]["sizeItems"][0]["elementValueList"][0]["elementValue"], "22")
 
-        # Applied prices must be stored under migrated SKU keys so a later rerun reuses 5.8 instead of doubling 232!
+        # A rerun must reuse 5.8 under the migrated SKU key instead of marking up 23.2 again.
         from backend.sku_return import applied_price_record, reusable_price_bases
         applied = applied_price_record(self.draft, generated, sku_key_map=receipt.get("skuKeyMap"))
         self.assertEqual(set(applied["rows"]), {f";1db64b40;{size_key};", f";b88deeae;{size_key};"})

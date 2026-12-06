@@ -27,7 +27,7 @@ test("per-SKU photos and joined variant names survive an out-of-order batch", as
   ]);
   assert.equal(quantity_tasks, quantity_batch);
   const prices = JSON.parse(sku_pricing);
-  assert.deepEqual(prices.rows.map(r => r.adjusted_price), [79.6, 98, 80]);
+  assert.deepEqual(prices.rows.map(r => r.adjusted_price), [79.6, 98, 8]);
   const reports = [report(";red;12;", 12, "款式标为12件装，图中为同款。"), report(";red;S;", 1, "图中仅有一座窝。")];
   const { rows } = merge(prices, quantity_tasks, reports);
   assert.deepEqual(rows.map(r => [r.sku_key, r.quantity, r.status]), [

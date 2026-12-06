@@ -7,6 +7,7 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 from backend.miaoshou import Miaoshou, MiaoshouError, MiaoshouWriteUncertain, SAVE
+from backend.sku_return import pricing_input, reusable_price_bases
 from backend.storage import Store
 from backend.workbench import RequestError, Workbench
 
@@ -36,8 +37,8 @@ class SkuReturnTests(unittest.TestCase):
         self.result = {
             "source_meta": {"shop_id": "23", "detail_id": "45"},
             "sku_pricing": {"currency": "CNY", "rows": [
-                {"sku_key": ";b;", "name": "三件", "status": "priced", "multiplier": 40,
-                 "original_price": 2.6, "adjusted_price": 104},
+                {"sku_key": ";b;", "name": "三件", "status": "priced", "multiplier": 4,
+                 "original_price": 2.6, "adjusted_price": 10.4},
                 {"sku_key": ";a;", "name": "单件", "status": "priced", "multiplier": 3,
                  "original_price": "18.335", "adjusted_price": 55.01},
             ]},
@@ -65,7 +66,7 @@ class SkuReturnTests(unittest.TestCase):
 
     def test_sends_numeric_prices_and_matching_single_and_multipack_counts(self):
         draft = self.save(self.result)
-        for key, price, quantity, classification in ((";a;", 55.01, 1, 1), (";b;", 104, 3, 2)):
+        for key, price, quantity, classification in ((";a;", 55.01, 1, 1), (";b;", 10.4, 3, 2)):
             sku = draft["skuMap"][key]
             self.assertIn(type(sku["price"]), (int, float))
             self.assertEqual(sku["price"], price)
@@ -78,6 +79,25 @@ class SkuReturnTests(unittest.TestCase):
         self.assertEqual(self.current, self.before)
         self.catalog.detail.return_value = draft
         self.assertEqual(self.save(self.result), draft)
+
+    def test_legacy_fortyfold_price_cannot_reach_save(self):
+        self.before["skuMap"][";b;"]["price"] = self.current["skuMap"][";b;"]["price"] = 7.5
+        self.result["sku_pricing"]["rows"][0].update(original_price=7.5, multiplier=40, adjusted_price=300)
+        self.assert_rejected(self.result)
+
+    def test_regeneration_after_legacy_save_uses_original_price(self):
+        self.before["skuMap"][";b;"]["price"] = self.current["skuMap"][";b;"]["price"] = 300
+        applied = {"currency": "CNY", "rows": {
+            ";b;": {"original_price": 7.5, "saved_price": 300, "itemNum": ""},
+        }}
+        bases = reusable_price_bases(self.before, applied)
+        self.assertEqual(pricing_input(self.before, bases)["skuMap"][";b;"]["price"], 7.5)
+        self.result["sku_pricing"]["rows"][0].update(original_price=7.5, adjusted_price=30)
+        self.catalog.return_generated("23", "45", self.before, self.result, price_bases=bases)
+        self.catalog._call.assert_called_once()
+        endpoint, body = self.catalog._call.call_args.args
+        self.assertEqual(endpoint, SAVE)
+        self.assertEqual(body["shopCollectItemInfo"]["skuMap"][";b;"]["price"], 30)
 
     def test_legacy_classification_without_quantity_blocks_save(self):
         self.assert_rejected({"source_meta": self.result["source_meta"]})
@@ -159,8 +179,8 @@ class SkuReturnTests(unittest.TestCase):
         self.assert_rejected(self.result)
 
     def test_malformed_prices_and_counts_do_not_replace_valid_values(self):
-        for report, values in (("sku_pricing", {"adjusted_price": 104.001}),
-                               ("sku_pricing", {"adjusted_price": 103}),
+        for report, values in (("sku_pricing", {"adjusted_price": 10.401}),
+                               ("sku_pricing", {"adjusted_price": 10.3}),
                                ("sku_quantities", {"quantity": True}),
                                ("sku_quantities", {"quantity": 1.5})):
             with self.subTest(report=report, values=values):
@@ -185,7 +205,7 @@ class SkuReturnTests(unittest.TestCase):
             rows = []
             for key, sku in payload["detail"]["skuMap"].items():
                 base = sku["price"]
-                multiplier = 40 if base < 10 else 3 if base <= 30 else 2
+                multiplier = 4 if base < 10 else 3 if base <= 30 else 2
                 rows.append({"sku_key": key, "original_price": base, "adjusted_price": base * multiplier,
                              "multiplier": multiplier, "status": "priced"})
             return {"sku_pricing": {"currency": "CNY", "rows": rows}}
@@ -219,7 +239,7 @@ class SkuReturnTests(unittest.TestCase):
         self.assertEqual(snapshot["skuMap"]["keep"]["price"], 51)
         self.assertEqual(app.writeback(uid, {"generation_id": second["generation_id"]})["writeback"]["status"], "success")
         self.assertEqual({k: v["price"] for k, v in self.current["skuMap"].items()},
-                         {"keep": 51, "manual": 66, "replace": 102, "new": 280})
+                         {"keep": 51, "manual": 66, "replace": 102, "new": 28})
 
     def test_failed_and_unknown_save_never_establish_a_price_baseline(self):
         app, uid = self.pricing_workbench()
