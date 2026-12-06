@@ -37,10 +37,25 @@ def native_group_ids(definition):
     raise ValueError("尺码模板含地区或其他换算分组，AI 数据缺少对应分组值。")
 
 
+class NoSizeTemplateError(ValueError):
+    """Miaoshou returned no size-chart templates for this category."""
+
+
+class AmbiguousSizeTemplateError(ValueError):
+    """Several equally ranked, compatible templates require a human decision."""
+    def __init__(self, matches):
+        self.choices = [{"sizeTemplateId": str(t["sizeTemplateId"]), "sizeTemplateSource": t["sizeTemplateSource"],
+                         "name": str(t.get("name") or "")} for t, _, _ in matches]
+        labels = "、".join(t["name"] or t["sizeTemplateId"] for t in self.choices)
+        super().__init__("无法唯一确定适合本商品的妙手尺码模板，请选择一个模板：" + labels)
+
+
 def _candidates(catalog, draft, report):
     templates = catalog.get("sizeTemplateList") if isinstance(catalog, dict) else None
-    if not isinstance(templates, list) or not templates:
-        raise ValueError("妙手未提供该类目的尺码模板，请在妙手产品模板中创建适用于该类目的尺码表模板后再回传。")
+    if not isinstance(templates, list):
+        raise ValueError("妙手返回的尺码模板列表格式异常，请重新获取类目模板。")
+    if not templates:
+        raise NoSizeTemplateError("妙手未提供该类目的尺码模板，请在妙手产品模板中创建适用于该类目的尺码表模板后再回传。")
     if catalog.get("classType") != 0 or catalog.get("minSizeChartNum") not in (0, 1):
         raise ValueError("该类目使用多表或重点展示部件，请先确认对应的尺码表。")
     charts = draft.get("sizeCharts") or []
@@ -49,7 +64,8 @@ def _candidates(catalog, draft, report):
     current = charts[0] if charts else {}
     ids = {str(v) for v in (draft.get("sizeTemplateId"), current.get("sizeTemplateId"),
                             report.get("sizeTemplateId")) if v}
-    sources = {v for v in (current.get("sizeTemplateSource"), report.get("sizeTemplateSource")) if v}
+    sources = {v for v in (draft.get("sizeTemplateSource"), current.get("sizeTemplateSource"),
+                           report.get("sizeTemplateSource")) if v}
     choices = {}
     for entry in templates:
         if not isinstance(entry, dict):
@@ -140,8 +156,18 @@ def _measurement_subjects(name):
     return tuple(label for label, markers in qualifiers.items() if any(m in text for m in markers))
 
 
-def resolve_size_template(catalog, draft, report, load_definition, *, preferred_template=None):
+def resolve_size_template(catalog, draft, report, load_definition, *, preferred_template=None, template_choice=None):
     choices = _candidates(catalog, draft, report)
+    if template_choice is not None:
+        # A manual decision is binding. Never fall back to a different template
+        # when the chosen entry disappears, conflicts with the draft or fails validation.
+        if (not isinstance(template_choice, dict) or not draft.get("cid")
+                or template_choice.get("cid") != str(draft["cid"])):
+            raise ValueError("商品类目与所选尺码模板不一致，请重新检查。")
+        choices = [t for t in choices if template_choice.get("sizeTemplateSource") == t["sizeTemplateSource"]
+                   and template_choice.get("sizeTemplateId") == str(t["sizeTemplateId"])]
+        if not choices:
+            raise ValueError("所选尺码模板已失效或与草稿绑定不一致，请重新检查。")
     existing_columns = {cid for chart in draft.get("sizeCharts") or [] for cid in chart.get("elementIds") or []}
     rows = report.get("size_rows") or report.get("rows") or []
     fields = {_column_name(c["field"]) for r in rows if isinstance(r, dict)
@@ -165,7 +191,8 @@ def resolve_size_template(catalog, draft, report, load_definition, *, preferred_
         if rank < best_rank:
             break
         species = _pet_species(_text(template.get("name")))
-        if len(choices) > 1 and len(target_species) == 1 and species and species.isdisjoint(target_species):
+        if ((template_choice is not None or len(choices) > 1) and len(target_species) == 1
+                and species and species.isdisjoint(target_species)):
             rejected.append("模板适用物种与商品标题不一致：" + str(template.get("name")))
             continue
         definition = load_definition(template)
@@ -225,5 +252,4 @@ def resolve_size_template(catalog, draft, report, load_definition, *, preferred_
     if (len(required_shapes) == 1 and any(col["necessary"] for col in remaining[0][2])
             and len(species) <= 1):
         return min(remaining, key=stable_key)
-    labels = "、".join(str(t.get("name") or t["sizeTemplateId"]) for t, _, _ in remaining)
-    raise ValueError("无法唯一确定适合本商品的妙手尺码模板，请在该草稿选择一次模板：" + labels)
+    raise AmbiguousSizeTemplateError(remaining)

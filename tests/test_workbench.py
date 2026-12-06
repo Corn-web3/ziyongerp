@@ -342,25 +342,23 @@ class JobsTest(unittest.TestCase):
                 self.assertIn(str(problem), error.exception.writeback["message"])
                 submit.assert_called_once()
 
-    def test_inventory_risk_is_bound_to_the_previewed_generation(self):
+    def test_writeback_saves_with_existing_stock_without_inventory_consent(self):
         uid = self.ids["10002"]
         detail = self.catalog.detail(SHOP, "10002")
         detail["skuMap"] = {"one": {"stock": 0}, "two": {"stock": 11}}
         with patch.object(self.catalog, "detail", return_value=detail):
             self.app.run(uid)
             product = self.wait("10002")
-        warning = product["inventory_warning"]
-        self.assertEqual(warning["sku_count"], 2)
+        self.assertNotIn("inventory_warning", product)
         body = {"generation_id": product["generation_id"]}
         with patch.object(self.catalog, "return_generated", return_value="保存成功") as submit:
-            for invalid in [body, {**body, "inventory_signature": "wrong"},
-                            {**body, "shop_id": "another"}, {"generation_id": "old"}]:
+            for invalid in [{**body, "shop_id": "another"}, {"generation_id": "old"}]:
                 with self.assertRaises(RequestError):
                     self.app.writeback(uid, invalid)
             submit.assert_not_called()
-            receipt = self.app.writeback(uid, {**body, "inventory_signature": warning["signature"]})
+            receipt = self.app.writeback(uid, body)
             self.assertEqual(receipt["writeback"]["status"], "success")
-            self.assertEqual(submit.call_args.kwargs["inventory_consent"]["stock"], {"one": 0, "two": 11})
+            submit.assert_called_once()
 
     def test_generation_succeeds_without_writeback_and_survives_failed_rerun_or_archiving(self):
         self.app.run(self.ids["10002"])
@@ -377,10 +375,30 @@ class JobsTest(unittest.TestCase):
         self.assertIn("额度", retried["error"])
         self.store.synchronize(self.app.scope, [])
         rows, _ = self.store.listing(self.app.scope)
-        self.assertEqual([(x["id"], x["listed"], x["status"]) for x in rows], [(uid, False, "completed")])
-        self.assertNotIn("raw_result", rows[0])
+        self.assertEqual(rows, [])
         self.assertEqual(self.app.detail(uid)["raw_result"], product["raw_result"])
+        self.store.synchronize(self.app.scope, self.catalog.list_products())
+        restored = next(p for p in self.store.listing(self.app.scope)[0] if p["id"] == uid)
+        self.assertEqual(restored["status"], "completed")
+        self.assertNotIn("raw_result", restored)
+        self.assertEqual(self.app.detail(uid)["generation_id"], product["generation_id"])
         self.assertFalse(self.store.listing("other-account")[0])
+
+    def test_unlisted_jobs_and_results_are_excluded_from_current_collection(self):
+        self.app.run(self.ids["10002"])
+        self.wait("10002")
+        self.store.claim(self.ids["10003"], self.app.scope, "in-flight")
+        self.store.synchronize(self.app.scope, self.catalog.list_products()[:1])
+        self.assertEqual(self.app.detail(self.ids["10003"])["job_status"], "running")
+        self.assertEqual([row["draft_id"] for row in self.store.listing(self.app.scope)[0]], ["10001"])
+        with patch.object(self.catalog, "list_products") as refresh:
+            restarted = Workbench(self.store, self.catalog, self.flow, "demo")
+            self.addCleanup(restarted.pool.shutdown)
+            page = restarted.listing()
+            refresh.assert_not_called()
+        self.assertEqual([row["draft_id"] for row in page["items"]], ["10001"])
+        self.assertEqual(page["template_audit"]["product_count"], 1)
+        self.assertTrue(restarted.detail(self.ids["10002"])["has_generation"])
 
     def test_backfill_imports_only_actual_matched_coze_responses(self):
         raw = {"source_meta": {"shop_id": SHOP, "detail_id": "10001"},
@@ -495,3 +513,153 @@ class JobsTest(unittest.TestCase):
         self.assertFalse(self.store.listing("other-account")[0])
         with self.assertRaises(KeyError):
             self.store.get(self.ids["10001"], "other-account")
+
+    def test_coze_generation_serializes_concurrent_runs_by_default(self):
+        lock = threading.Lock()
+        active = [0]
+        peak = [0]
+        first_entered = threading.Event()
+        release_first = threading.Event()
+        original = self.flow.generate
+
+        def slow_generate(*args, **kwargs):
+            with lock:
+                active[0] += 1
+                peak[0] = max(peak[0], active[0])
+                is_first = not first_entered.is_set()
+                first_entered.set()
+            try:
+                if is_first:
+                    release_first.wait(2)
+                return original(*args, **kwargs)
+            finally:
+                with lock:
+                    active[0] -= 1
+
+        with patch.object(self.flow, "generate", side_effect=slow_generate):
+            self.app.run(self.ids["10001"])
+            self.assertTrue(first_entered.wait(2))
+            self.app.run(self.ids["10002"])
+            # Give the second worker time to reach the queue before releasing the first.
+            time.sleep(0.08)
+            self.assertEqual(peak[0], 1)
+            release_first.set()
+            first = self.wait("10001")
+            second = self.wait("10002")
+        self.assertEqual(peak[0], 1)
+        self.assertTrue(first["has_generation"])
+        self.assertTrue(second["has_generation"])
+
+    def test_coze_slot_enforces_cooldown_only_after_first_call(self):
+        import os
+        from backend.workbench import _coze_cooldown_seconds
+        from backend.coze import Coze
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("COZE_COOLDOWN_SECONDS", None)
+            self.assertEqual(_coze_cooldown_seconds(self.flow), 0.0)
+            self.assertEqual(_coze_cooldown_seconds(Coze()), 8.0)
+        for bad in ("inf", "nan", "-1", "999"):
+            with patch.dict(os.environ, {"COZE_COOLDOWN_SECONDS": bad}):
+                self.assertEqual(_coze_cooldown_seconds(self.flow), 8.0)
+
+        sleeps = []
+        notified = []
+        with patch.dict(os.environ, {"COZE_COOLDOWN_SECONDS": "10"}), \
+                patch("backend.workbench.time.sleep", side_effect=sleeps.append), \
+                patch("backend.workbench.time.monotonic", side_effect=[100.0, 102.0, 110.0]):
+            with self.app._coze_slot(on_cooldown=lambda: notified.append("first")):
+                pass
+            with self.app._coze_slot(on_cooldown=lambda: notified.append("second")):
+                pass
+        self.assertEqual(notified, ["second"])
+        self.assertEqual(sleeps, [8.0])
+
+    def test_listing_and_detail_distinguish_generating_from_fifo_queued_items(self):
+        entered = {draft: threading.Event() for draft in ("10001", "10002", "10003")}
+        releases = {draft: threading.Event() for draft in ("10001", "10002", "10003")}
+        releases["10002"].set()
+        order = []
+        detail_calls = []
+        original_generate = self.flow.generate
+        original_detail = self.catalog.detail
+
+        def tracked_detail(shop_id, draft_id):
+            detail_calls.append(draft_id)
+            return original_detail(shop_id, draft_id)
+
+        def controlled_generate(payload, **kwargs):
+            draft = payload["detail"]["detailId"]
+            order.append(draft)
+            entered[draft].set()
+            releases[draft].wait(3)
+            return original_generate(payload, **kwargs)
+
+        with patch.object(self.catalog, "detail", side_effect=tracked_detail), \
+                patch.object(self.flow, "generate", side_effect=controlled_generate):
+            try:
+                first_resp = self.app.run(self.ids["10001"])
+                self.assertEqual((first_resp["run_state"], first_resp["queue_position"]), ("generating", None))
+                self.assertTrue(entered["10001"].wait(2))
+                third_resp = self.app.run(self.ids["10003"])
+                second_resp = self.app.run(self.ids["10002"])
+                self.assertEqual((third_resp["run_state"], third_resp["queue_position"]), ("queued", 1))
+                self.assertEqual((second_resp["run_state"], second_resp["queue_position"]), ("queued", 2))
+
+                by_draft = {item["draft_id"]: item for item in self.app.listing()["items"]}
+                self.assertEqual((by_draft["10001"]["run_state"], by_draft["10001"]["queue_position"], by_draft["10001"]["phase"]),
+                                 ("generating", None, "dispatch"))
+                self.assertEqual((by_draft["10003"]["run_state"], by_draft["10003"]["queue_position"], by_draft["10003"]["phase"]),
+                                 ("queued", 1, "queued"))
+                self.assertEqual((by_draft["10002"]["run_state"], by_draft["10002"]["queue_position"], by_draft["10002"]["phase"]),
+                                 ("queued", 2, "queued"))
+                # Queued products must not eagerly read Miaoshou before their turn.
+                self.assertEqual(detail_calls, ["10001"])
+
+                releases["10001"].set()
+                self.assertTrue(entered["10003"].wait(3))
+                self.wait("10001")
+                mid = {item["draft_id"]: item for item in self.app.listing()["items"]}
+                self.assertEqual((mid["10001"]["run_state"], mid["10001"]["queue_position"]), (None, None))
+                self.assertEqual((mid["10003"]["run_state"], mid["10003"]["queue_position"]), ("generating", None))
+                self.assertEqual((mid["10002"]["run_state"], mid["10002"]["queue_position"]), ("queued", 1))
+            finally:
+                for event in releases.values():
+                    event.set()
+            for draft in ("10001", "10003", "10002"):
+                done = self.wait(draft)
+                self.assertIsNone(done["run_state"])
+                self.assertIsNone(done["queue_position"])
+        self.assertEqual(order, ["10001", "10003", "10002"])
+
+    def test_preflight_failure_advances_queued_item_and_rerun_enters_queue(self):
+        self.app.run(self.ids["10001"])
+        completed = self.wait("10001")
+        started, release = threading.Event(), threading.Event()
+        original_input = self.catalog.workflow_input
+
+        def gated_input(shop_id, draft_id, detail, **kwargs):
+            if draft_id == "10002":
+                started.set()
+                release.wait(3)
+                raise MiaoshouError("缺少模板")
+            return original_input(shop_id, draft_id, detail, **kwargs)
+
+        with patch.object(self.catalog, "workflow_input", side_effect=gated_input):
+            try:
+                self.app.run(self.ids["10002"])
+                self.assertTrue(started.wait(2))
+                rerun_resp = self.app.rerun(self.ids["10001"], {"last_run_at": completed["last_run_at"]})
+                third_resp = self.app.run(self.ids["10003"])
+                self.assertEqual((rerun_resp["job_status"], rerun_resp["run_state"], rerun_resp["queue_position"]),
+                                 ("running", "queued", 1))
+                self.assertEqual((third_resp["job_status"], third_resp["run_state"], third_resp["queue_position"]),
+                                 ("running", "queued", 2))
+            finally:
+                release.set()
+            failed = self.wait("10002")
+            rerun_done = self.wait("10001")
+            third_done = self.wait("10003")
+        self.assertIn("缺少模板", failed["error"])
+        self.assertIsNone(failed["run_state"])
+        self.assertTrue(rerun_done["has_generation"])
+        self.assertTrue(third_done["has_generation"])

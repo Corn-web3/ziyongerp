@@ -112,13 +112,26 @@ def make_handler(app, dist, token_path, env_managed=False):
                         return self.reply(app.writeback(match.group(1), body))
                     if match and match.group(2) == "/rerun":
                         return self.reply(app.rerun(match.group(1), body), 202)
+                    if match and match.group(2) == "/run":
+                        if not isinstance(body, dict) or set(body) - {"template_choice"}:
+                            raise RequestError("执行参数有误。")
+                        uid = match.group(1)
+                        return self.reply(app.run(uid, body) if body else app.run(uid), 202)
+                    if path == "/api/template-audit/open":
+                        return self.reply(app.open_editor(body))
+                    if path == "/api/template-audit":
+                        if (not isinstance(body, dict) or set(body) - {"refresh_all", "refresh_categories"}
+                                or any(type(v) is not bool for v in body.values())
+                                or (body.get("refresh_categories") and not body.get("refresh_all"))):
+                            raise RequestError("无效的模板检查选项。")
+                        if app.recheck_templates(**body) is False:
+                            return self.reply({"accepted": False, "up_to_date": True})
+                        return self.reply({"accepted": True}, 202)
                     if body != {}:
                         raise RequestError("此操作无需参数")
                     if path == "/api/sync":
                         app.sync()
                         return self.reply({"accepted": True}, 202)
-                    if match and match.group(2) == "/run":
-                        return self.reply(app.run(match.group(1)), 202)
                 elif path == "/api/products":
                     return self.reply({**app.listing(), "coze_env_managed": env_managed})
                 elif match and match.group(2) == "/original":
@@ -139,6 +152,10 @@ def make_handler(app, dist, token_path, env_managed=False):
                 self.reply({"error": "当前账号的商品列表中没有这件草稿"}, 404)
             except RequestError as exc:
                 result = {"error": str(exc)}
+                if exc.code:
+                    result["code"] = exc.code
+                if exc.template is not None:
+                    result["template"] = exc.template
                 if exc.writeback is not None:
                     result["writeback"] = exc.writeback
                 self.reply(result, exc.status)

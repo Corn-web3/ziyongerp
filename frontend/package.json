@@ -5,6 +5,7 @@
   "version": "0.1.0",
   "scripts": {
     "dev": "vite",
+    "prebuild": "node check-render.mjs",
     "build": "vite build",
     "preview": "vite preview"
   },

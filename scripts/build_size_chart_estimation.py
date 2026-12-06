@@ -95,6 +95,21 @@ def build(graph):
         if source_inputs["code"].count(old_terms) != 1:
             raise ValueError("Size source text filter was independently modified")
         source_inputs["code"] = source_inputs["code"].replace(old_terms, new_terms, 1)
+    # Skip expensive size-chart text/image extraction when Miaoshou explicitly marks the category unsupported.
+    old_tail = """  const rule = product.rules?.requiredSizeChart ?? product.size_chart_required;
+  const required = (typeof rule === "boolean") ? rule : null;
+  const images = [...found.values()].sort((a,b) => a.rank - b.rank);
+  const context = {title: draft.title || source.title || product.source_title || "", sizes, template, required,
+    existing, texts, image_paths: images.map(item => item.path)};
+  const textRoute = !existing && texts.some(item => /\\d/.test(item.text)) ? "read" : "skip";
+  return {context: JSON.stringify(context), text_route: textRoute,
+    image_tasks: existing ? [] : images.map(({url,path}) => JSON.stringify({url,path}))};
+}"""
+    new_tail = updated[updated.index("  const rule = product.rules?.requiredSizeChart"):]
+    if new_tail not in source_inputs["code"]:
+        if source_inputs["code"].count(old_tail) != 1:
+            raise ValueError("Size source tail was independently modified; please inspect")
+        source_inputs["code"] = source_inputs["code"].replace(old_tail, new_tail, 1)
 
     # Apply the same evidence rules on the initial, follow-up and retry image reads.
     def refresh_prompt(node, filename, *previous_hashes):
@@ -123,6 +138,21 @@ def build(graph):
                        "12218b5de98cb0e4b7dd779757000698191684ef8a26e43cf26c896b37dacc3d",
                        "28a44ab7983c62b88e6d017c6d72e1bf5d95a7e975277d1bcab66bbf15329766")
         model_retry(vision, 1)
+
+    # Cap all parallel image/SKU batches to 1 and enable 1 transient retry on non-chart LLM/plugin nodes
+    # so a single product stays within Coze's model & SeedEdit concurrency limits.
+    for batch_id in ("1954403", "2068102", "2097200"):
+        if batch_id in by_id:
+            by_id[batch_id]["data"]["inputs"]["concurrentSize"]["value"]["content"] = 1
+    retry_targets = {"1763202", "1973301", "1973304", "20950102", "20950003", "20950202",
+                     "2057103", "2068112", "2078103", "2097212"}
+    def apply_retries(node_list):
+        for item in node_list:
+            if item["id"] in retry_targets and "settingOnError" in item.get("data", {}).get("inputs", {}):
+                if item["data"]["inputs"]["settingOnError"].get("retryTimes", 0) < 1:
+                    item["data"]["inputs"]["settingOnError"]["retryTimes"] = 1
+            apply_retries(item.get("blocks") or [])
+    apply_retries(graph["nodes"])
 
     def node(template, new_id, title, x, y):
         if new_id in owned and by_id[new_id]["data"]["nodeMeta"]["title"] != title:
@@ -276,24 +306,25 @@ def build(graph):
         raise ValueError("Unexpected input of the final collector")
     ref["blockID"] = RETURN
     old = "previousChart.rows?.length && !foundChart.rows.length && !foundChart.observations.length"
-    new = "previousChart.rows?.length && !foundChart.size_rows?.length && !foundChart.rows.length && !foundChart.observations.length"
-    if new not in collector["code"]:
-        if collector["code"].count(old) != 1:
+    mid = "previousChart.rows?.length && !foundChart.size_rows?.length && !foundChart.rows.length && !foundChart.observations.length && foundChart.status !== \"沿用妙手已有尺码表\""
+    safe = (mid + ' && foundChart.required !== true && foundChart.status !== "类目不支持尺码模板"')
+    if safe not in collector["code"]:
+        if mid in collector["code"]:
+            collector["code"] = collector["code"].replace(mid, safe, 1)
+        elif old in collector["code"]:
+            collector["code"] = collector["code"].replace(old, safe.replace(' && foundChart.status !== "沿用妙手已有尺码表"', ""), 1)
+        else:
             raise ValueError("Collector's size chart fallback changed; please inspect")
-        collector["code"] = collector["code"].replace(old, new)
-    # A legacy branch also reports packaging measurements. It must never substitute
-    # those for a missing required product chart when merging the parallel branches.
-    marker = '  const previousChart = draft.size_chart || {};'
-    guard = '''  if (foundChart.required === true && foundChart.status !== "沿用妙手已有尺码表" &&
+    # Remove the hard throw on incomplete required charts so the rest of the generated product
+    # survives rate limits and the workbench can repair missing size cells via Temu_Size_Chart_Repair.
+    old_guard = '''  if (foundChart.required === true && foundChart.status !== "沿用妙手已有尺码表" &&
       (foundChart.generation_complete === false || ![...(foundChart.size_rows || []), ...(foundChart.rows || [])]
         .some(row => row?.cells?.length))) {
     throw Error("必填商品尺码表生成不完整：" + (foundChart.issues || []).join("；"));
   }
 '''
-    if guard not in collector["code"]:
-        if collector["code"].count(marker) != 1:
-            raise ValueError("Could not locate the final product size chart merge")
-        collector["code"] = collector["code"].replace(marker, guard + marker)
+    if old_guard in collector["code"]:
+        collector["code"] = collector["code"].replace(old_guard, "", 1)
     code_count = count_code_nodes(graph["nodes"])
     if code_count > 50:
         raise ValueError(f"Coze supports up to 50 code nodes per workflow, found {code_count}")

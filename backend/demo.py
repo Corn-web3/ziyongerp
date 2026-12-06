@@ -36,7 +36,7 @@ class DemoCatalog:
 
     def list_products(self):
         images = [sku.get("imgUrl", "") for sku in self.sample["skus"]]
-        return [dict(shop_id=SHOP, draft_id=key, shop_name="演示店铺", title=title,
+        return [dict(shop_id=SHOP, draft_id=key, shop_name="演示店铺", title=title, cid="1", category_name="宠物碗",
                      image_url=images[index % len(images)] if images else "")
                 for index, (key, (title, _)) in enumerate(CASES.items())]
 
@@ -47,7 +47,7 @@ class DemoCatalog:
             english = db.execute("SELECT english FROM demo_titles WHERE draft_id=?", (draft_id,)).fetchone()[0]
             images = db.execute("SELECT urls FROM demo_images WHERE draft_id=?", (draft_id,)).fetchone()[0]
         product = next(row for row in self.list_products() if row["draft_id"] == draft_id)
-        return {"shopId": shop_id, "detailId": draft_id, "title": product["title"],
+        return {"shopId": shop_id, "detailId": draft_id, "title": product["title"], "cid": "1", "categoryName": "宠物碗",
                 "thumbnail": product["image_url"], "imgUrls": json.loads(images),
                 "multiLanguageTitleMap": {"en": english}}
 
@@ -55,7 +55,10 @@ class DemoCatalog:
         return {"detail": detail}
 
     def category_rules(self, shop_id, cid):
-        return {"productAttributeRules": []}
+        return {"productAttributeRules": [], "requiredSizeTemplate": True}
+
+    def size_templates(self, cid):
+        return {"sizeTemplateList": []}
 
     def unpublished(self, shop_id, draft_id):
         return self.detail(shop_id, draft_id)
@@ -65,7 +68,7 @@ class DemoCatalog:
             db.execute("UPDATE demo_titles SET english=? WHERE draft_id=? AND english=?",
                        (new_value, draft, expected))
 
-    def return_generated(self, shop_id, draft_id, before, result, *, inventory_consent=None, approved_attribute_pids=()):
+    def return_generated(self, shop_id, draft_id, before, result, *, approved_attribute_pids=()):
         self.unpublished(shop_id, draft_id)
         value = (result.get("titles") or {}).get("en_title")
         with closing(sqlite3.connect(self.path)) as db, db:

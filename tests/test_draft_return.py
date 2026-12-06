@@ -5,7 +5,7 @@ from copy import deepcopy
 from unittest.mock import Mock, patch
 
 from backend.draft_return import build_return_draft
-from backend.miaoshou import SAVE, Miaoshou, MiaoshouError, MiaoshouWriteUncertain, inventory_consent_for
+from backend.miaoshou import SAVE, Miaoshou, MiaoshouError, MiaoshouWriteUncertain
 from backend.results import generation_preview
 
 
@@ -216,24 +216,12 @@ class DraftReturnTests(unittest.TestCase):
         self.assertEqual(draft["goodsLayerDecorationReqs"], [])
         self.assertEqual(draft["skuMap"][";p;"]["imgUrl"], self.original)
 
-    def test_only_explicit_exact_inventory_consent_allows_one_save(self):
+    def test_return_generated_saves_draft_with_existing_stock_without_inventory_consent(self):
         self.before["skuMap"][";p;"]["stock"] = 0
         self.current = deepcopy(self.before)
-        consent = inventory_consent_for(self.before)
         with (patch.object(self.client, "unpublished"), patch.object(self.client, "detail", return_value=self.current),
               patch.object(self.client, "_call") as send):
-            with self.assertRaisesRegex(MiaoshouError, "请先确认"):
-                self.client.return_generated("23", "45", self.before, self.result)
-            with self.assertRaisesRegex(MiaoshouError, "请先确认"):
-                self.client.return_generated("23", "45", self.before, self.result,
-                                             inventory_consent={**consent, "shop_id": "24"})
-            self.current["skuMap"][";p;"]["stock"] = 7
-            with self.assertRaisesRegex(MiaoshouError, "库存已变化"):
-                self.client.return_generated("23", "45", self.before, self.result, inventory_consent=consent)
-            send.assert_not_called()
-            self.current["skuMap"][";p;"]["stock"] = 0
-            self.assertIn("确认", self.client.return_generated("23", "45", self.before, self.result,
-                                                             inventory_consent=consent))
+            self.assertIn("确认", self.client.return_generated("23", "45", self.before, self.result))
             endpoint, body = send.call_args.args
             self.assertEqual(send.call_count, 1)
             self.assertEqual((endpoint, body["detailId"], body["shopId"]), (SAVE, 45, 23))

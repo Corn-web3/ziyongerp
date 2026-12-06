@@ -27,8 +27,11 @@
 .writeback-panel > .notice { width: 100%; margin: 0; overflow-wrap: anywhere; }
 .writeback-panel .notice p { margin: 4px 0 0; white-space: pre-wrap; }
 .writeback-panel .notice small { font-variant-numeric: tabular-nums; }
-.inventory-consent { display: flex; align-items: baseline; gap: 8px; padding: 10px 12px; border: 1px solid #e9d9b8; border-radius: 8px; background: #fcf7ea; color: #735622; }
-.inventory-consent input { flex: none; margin: 0; accent-color: var(--green); }
+.size-ref-images { margin-top: 6px; }
+.size-ref-images ul { display: flex; flex-wrap: wrap; gap: 8px; list-style: none; margin: 6px 0 0; padding: 0; }
+.size-ref-images a { display: inline-flex; align-items: center; gap: 6px; padding: 4px 8px 4px 4px; border: 1px solid var(--line); border-radius: 6px; background: #fff; color: var(--green); font-size: 12px; text-decoration: none; }
+.size-ref-images a:hover { border-color: var(--green); }
+.size-ref-images img { width: 36px; height: 36px; object-fit: cover; border-radius: 4px; }
 .writeback-actions { display: flex; flex-wrap: wrap; gap: 10px 16px; align-items: center; }
 .writeback-actions .sync-btn:disabled[aria-busy="false"] { cursor: not-allowed; }
 .sku-submission { width: 100%; min-width: 0; }

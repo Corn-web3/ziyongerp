@@ -13,11 +13,13 @@ import time
 from collections import defaultdict
 from pathlib import Path
 
-from .attributes import generation_rules
-from .draft_return import build_return_draft, inventory_consent_for
+from .attributes import generation_rules as attribute_generation_rules
+from .draft_return import build_return_draft
 from .results import native_size_charts, populated_native_chart, required_chart_error
+from .sale_attributes import (apply_autofilled_size_to_draft, inject_autofilled_size_axis,
+                              migrated_sku_key_map, plan_required_sale_size)
 from .size_chart_return import coze_size_rows, mapped_size_chart
-from .size_templates import resolve_size_template
+from .size_templates import AmbiguousSizeTemplateError, NoSizeTemplateError, resolve_size_template
 from .sku_return import SAVED_PLATFORM_SKU
 
 HOST = "openapi-erp.91miaoshou.com"
@@ -26,6 +28,7 @@ LIST = TEMU + "search_collect_box_detail_list"
 DETAIL = TEMU + "get_shop_collect_item_info"
 SAVE = TEMU + "save_shop_collect_item_info"
 RULES = TEMU + "get_category_attribute_rules"
+CATEGORY_TREE = TEMU + "get_category_tree_by_site"
 SIZE_TEMPLATES = TEMU + "get_size_template_list"
 SIZE_TEMPLATE_DETAIL = TEMU + "get_size_charts_by_size_template_id"
 SOURCE = "/open/v1/product/common_collect_box/common_collect_box/get_common_collect_box_detail"
@@ -34,6 +37,18 @@ DEFAULT_SETTINGS = Path(__file__).resolve().parents[2] / "自用 ERP" / "data" /
 
 class MiaoshouError(RuntimeError):
     """Message suitable for display in the workbench."""
+
+
+class MiaoshouGlobalError(MiaoshouError):
+    """Account or service failures prevent continuing a batch of reads."""
+
+
+class MiaoshouMissingTemplate(MiaoshouError):
+    """A confirmed empty catalog prevented this draft from being saved."""
+    def __init__(self, message, cid, required_template):
+        super().__init__(message)
+        self.cid = str(cid)
+        self.required_template = required_template
 
 
 class MiaoshouWriteUncertain(MiaoshouError):
@@ -56,6 +71,24 @@ def _id(value, label):
 
 def allow_estimated_net_weight():
     return os.getenv("MIAOSHOU_ESTIMATE_NET_WEIGHT", "1").strip().lower() in ("1", "true", "yes", "on")
+
+
+def _global_error(code):
+    if not isinstance(code, str):
+        return None
+    if code.endswith("RateLimit"):
+        return "妙手接口调用频率或额度已超限，请稍后重试。"
+    return {"ipNotInWhitelist": "请核对妙手应用的 IP 白名单。",
+            "appNoPermission": "当前应用缺少该妙手接口权限。",
+            "signMissing": "妙手请求缺少签名参数，请检查应用配置。",
+            "signInvalid": "请核对妙手应用 Key 与密钥。",
+            "signExpired": "请核对运行服务的系统时间。",
+            "appNotFound": "妙手应用 Key 无效或应用已停用。"}.get(code)
+
+
+def _selected_template_info(template):
+    return {"status": "selected", "sizeTemplateId": str(template["sizeTemplateId"]),
+            "sizeTemplateSource": template["sizeTemplateSource"], "name": template.get("name", "")}
 
 
 def _sku_mapping(detail, source):
@@ -101,11 +134,11 @@ class Miaoshou:
                     if not isinstance(settings, dict):
                         raise ValueError
                 except (OSError, ValueError):
-                    raise MiaoshouError("无法读取妙手配置，请检查 MIAOSHOU_SETTINGS_PATH。") from None
+                    raise MiaoshouGlobalError("无法读取妙手配置，请检查 MIAOSHOU_SETTINGS_PATH。") from None
         key = os.getenv("MIAOSHOU_APP_KEY") or settings.get("miaoshou_app_key") or ""
         secret = os.getenv("MIAOSHOU_APP_SECRET") or settings.get("miaoshou_app_secret") or ""
         if not isinstance(key, str) or not isinstance(secret, str):
-            raise MiaoshouError("妙手应用 Key 与密钥应为文本。")
+            raise MiaoshouGlobalError("妙手应用 Key 与密钥应为文本。")
         self._key, self._secret = key.strip(), secret.strip()
         self._account = str(os.getenv("MIAOSHOU_SUB_ACCOUNT_ID", settings.get("miaoshou_sub_account_id") or "")).strip()
         try:
@@ -113,9 +146,11 @@ class Miaoshou:
             if not math.isfinite(self._interval) or self._interval < 0:
                 raise ValueError
         except (TypeError, ValueError):
-            raise MiaoshouError("妙手请求间隔必须是非负秒数。") from None
+            raise MiaoshouGlobalError("妙手请求间隔必须是非负秒数。") from None
         self._lock = threading.Lock()
         self._last_call = 0.0
+        self._tree_lock = threading.Lock()
+        self._tree = None
 
     @property
     def configured(self):
@@ -127,8 +162,8 @@ class Miaoshou:
 
     def _call(self, path, payload):
         if not self.configured:
-            raise MiaoshouError("缺少妙手配置，请设置 MIAOSHOU_APP_KEY 和 MIAOSHOU_APP_SECRET，或指定旧 ERP 的配置文件。")
-        if path not in (LIST, DETAIL, RULES, SOURCE, SAVE, SIZE_TEMPLATES, SIZE_TEMPLATE_DETAIL):
+            raise MiaoshouGlobalError("缺少妙手配置，请设置 MIAOSHOU_APP_KEY 和 MIAOSHOU_APP_SECRET，或指定旧 ERP 的配置文件。")
+        if path not in (LIST, DETAIL, RULES, CATEGORY_TREE, SOURCE, SAVE, SIZE_TEMPLATES, SIZE_TEMPLATE_DETAIL):
             raise ValueError("未知的妙手接口")
         body = json.dumps(payload, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
         with self._lock:
@@ -145,34 +180,42 @@ class Miaoshou:
             headers["x-sub-account-id"] = self._account
         conn = http.client.HTTPSConnection(HOST, timeout=30)
         try:
-            conn.request("POST", path, body.encode("utf-8"), headers)
+            try:
+                conn.request("POST", path, body.encode("utf-8"), headers)
+            except ValueError:
+                raise MiaoshouGlobalError("妙手请求头无效，请核对应用凭证。") from None
             response = conn.getresponse()
-            if not 200 <= response.status < 300 and path != SAVE:
-                raise MiaoshouError(f"妙手接口返回 HTTP {response.status}。")
+            if response.status in (401, 403, 429) and path != SAVE:
+                raise MiaoshouGlobalError(f"妙手接口返回 HTTP {response.status}，请检查应用凭证、权限与调用额度。")
+            if response.status >= 500 and path != SAVE:
+                raise MiaoshouGlobalError(f"妙手服务暂时不可用（HTTP {response.status}），请稍后重试。")
             raw = response.read()
             if path == SAVE:
                 return self._save_response(response.status, raw, signature)
-            data = json.loads(raw)
-        except (http.client.HTTPException, OSError):
+        except (http.client.HTTPException, OSError, ValueError):
             if path == SAVE:
                 raise MiaoshouWriteUncertain("回传时与妙手的连接中断，未取得保存回执。") from None
-            raise MiaoshouError("无法连接妙手开放平台，请检查网络与接口配置。") from None
-        except (UnicodeError, ValueError):
-            raise MiaoshouError("妙手接口返回的内容无法解析。") from None
+            raise MiaoshouGlobalError("无法连接妙手开放平台，请检查网络与接口配置。") from None
         finally:
             conn.close()
-        if not isinstance(data, dict) or data.get("result") != "success":
+        success = 200 <= response.status < 300
+        try:
+            data = json.loads(raw)
+        except ValueError:
+            if success:
+                raise MiaoshouError("妙手接口返回的内容无法解析。") from None
+            data = None
+        if not success or not isinstance(data, dict) or data.get("result") != "success":
             code = data.get("code") if isinstance(data, dict) else None
+            message = _global_error(code)
+            if message:
+                raise MiaoshouGlobalError(message)
+            if not success:
+                raise MiaoshouError(f"妙手接口返回 HTTP {response.status}。")
             if (path == SOURCE and code == "fail"
                     and data.get("message") == "找不到对应产品，请确认是否已经删除"):
                 return {"editCommonCollectBoxDetail": {}}
-            messages = {"ipNotInWhitelist": "请核对妙手应用的 IP 白名单。",
-                        "appNoPermission": "当前应用缺少该妙手接口权限。",
-                        "signInvalid": "请核对妙手应用 Key 与密钥。",
-                        "signExpired": "请核对运行服务的系统时间。",
-                        "appNotFound": "妙手应用 Key 无效。"}
-            message = messages.get(code) if isinstance(code, str) else None
-            raise MiaoshouError(message or "妙手未确认读取成功，请检查应用权限与调用额度。")
+            raise MiaoshouError("妙手未确认读取成功，请检查应用权限与调用额度。")
         if "data" not in data:
             raise MiaoshouError("妙手读取结果缺少商品数据。")
         return data["data"]
@@ -192,25 +235,36 @@ class Miaoshou:
                         message = message.replace(secret, "＊＊＊")
                 message = re.sub(r"https?://[^\s）】<>]+", "[链接]", message)
                 message = re.sub(r"(?i)(bearer\s+|(?:token|secret|sign)\s*[=:]\s*)[^\s,，;；]+", r"\1＊＊＊", message)
-                raise MiaoshouError("妙手拒绝回传：" + (" ".join(message.split())[:600] or "接口未提供错误说明。"))
+                global_error = status in (401, 403, 429) or _global_error(envelope.get("code"))
+                error = MiaoshouGlobalError if global_error else MiaoshouError
+                raise error("妙手拒绝回传：" + (" ".join(message.split())[:600] or "接口未提供错误说明。"))
             if 200 <= status < 300 and result == "success":
                 # Unlike the read endpoints, SAVE can confirm success with no data.
                 return
         raise MiaoshouWriteUncertain(f"妙手没有返回明确的保存回执（HTTP {status}）。")
 
-    def prepare_return(self, shop_id, draft_id, before, result, *, inventory_consent=None, approved_attribute_pids=(),
-                       price_bases=None, preferred_template=None):
+    def _prepare_return(self, shop_id, draft_id, before, result, *, approved_attribute_pids=(),
+                        price_bases=None, preferred_template=None, template_choice=None):
         shop_id, draft_id = _id(shop_id, "店铺"), _id(draft_id, "草稿")
         self.unpublished(shop_id, draft_id)
         current = self.detail(shop_id, draft_id)
-        expected = inventory_consent_for(current)
-        if expected != inventory_consent_for(before):
-            raise MiaoshouError("该商品的 SKU 或库存已变化，请重新生成后再确认回传。")
-        if expected is not None and inventory_consent != expected:
-            raise MiaoshouError("妙手保存接口会清空这件商品的草稿库存，请先确认本次库存影响。")
+        if template_choice is not None and (not isinstance(template_choice, dict)
+                or template_choice.get("cid") != _id(current.get("cid"), "类目")
+                or template_choice.get("cid") != str(before.get("cid"))):
+            raise MiaoshouError("草稿类目与本次手选尺码模板不一致，请重新生成。")
         category_rules = self.category_rules(shop_id, current.get("cid"))
         rules = category_rules.get("productAttributeRules")
+        template_unsupported = False
+        receipt = {}
+        autofilled_size = ""
         try:
+            sale_plan = plan_required_sale_size(current, category_rules)
+            if sale_plan.get("status") == "blocked":
+                raise ValueError(sale_plan.get("reason") or "妙手必填销售规格为空，请先在妙手补选后再回传。")
+            if sale_plan.get("status") == "autofill":
+                autofilled_size = str((sale_plan.get("option") or {}).get("name") or "")
+            effective_current = apply_autofilled_size_to_draft(current, sale_plan)
+            effective_before = apply_autofilled_size_to_draft(before, sale_plan)
             chart = result.get("size_chart") or {}
             if not allow_estimated_net_weight() and any(
                     cell.get("basis") == "estimated" and ("g" in cell or cell.get("field") in ("净重", "净重量"))
@@ -219,36 +273,69 @@ class Miaoshou:
                 raise ValueError("当前配置已关闭净重推断，请补充商品实际净重后再回传。")
             chart_rows = coze_size_rows(result)
             selected_template = None
-            chart_rules = category_rules
+            chart_rules = {**category_rules, **({"saleSizeAutofill": sale_plan} if autofilled_size else {})}
             required = category_rules.get("requiredSizeChart") is True or chart.get("required") is True
-            reuse = chart.get("status") == "沿用妙手已有尺码表" or native_size_charts(result)
+            template_required = category_rules.get("requiredSizeTemplate")
+            if not isinstance(template_required, bool):
+                template_required = None
+            native_charts = native_size_charts(result)
+            if template_choice is not None:
+                keys = ("sizeTemplateId", "sizeTemplateSource")
+                if (any(chart.get(k) and str(chart[k]) != template_choice.get(k) for k in keys)
+                        or any(str(table.get(k)) != template_choice.get(k) for table in native_charts for k in keys)):
+                    raise ValueError("扣子返回的尺码模板与本次手选模板不一致，请重新生成。")
+            reuse = chart.get("status") == "沿用妙手已有尺码表" or bool(native_charts)
             bound = current.get("sizeTemplateId") or any(
                 table.get("sizeTemplateId") for table in current.get("sizeCharts") or [] if isinstance(table, dict))
-            if chart_rows or (required and (category_rules.get("requiredSizeTemplate") or bound or chart and not reuse)):
+            # Categories with requiredSizeTemplate=False and an empty template list do not
+            # support structured sizeCharts in Miaoshou (they only require a size image in imgUrls).
+            allow_template_skip = (template_choice is None and template_required is False and not bound
+                                   and not current.get("sizeCharts") and not native_charts)
+            if (template_choice is not None or chart_rows
+                    or (required and (template_required or bound or (chart and not reuse) or allow_template_skip))):
                 cid = int(_id(current.get("cid"), "类目"))
-                template, definition, columns = self._size_template(
-                    cid, current, chart, preferred_template=preferred_template)
-                selected_template = {**template, "status": "selected", "columns": columns}
-                chart_rules = {**category_rules, "sizeChartTemplate": selected_template,
-                               "allowEstimatedNetWeight": allow_estimated_net_weight()}
-            chart_error = required_chart_error(result, current, chart_rules)
+                try:
+                    template, definition, columns = self._size_template(
+                        cid, effective_current, chart, preferred_template=preferred_template,
+                        template_choice=template_choice)
+                except NoSizeTemplateError as exc:
+                    if not allow_template_skip:
+                        raise MiaoshouMissingTemplate(str(exc), cid, template_required) from exc
+                    template_unsupported = True
+                    chart_rows = []
+                    verified = {"status": "unsupported", "catalogEmpty": True}
+                    chart_rules = {**chart_rules, "sizeChartTemplate": verified}
+                else:
+                    verified = _selected_template_info(template)
+                    selected_template = {**template, "status": "selected", "columns": columns}
+                    chart_rules = {**chart_rules, "sizeChartTemplate": selected_template,
+                                   "allowEstimatedNetWeight": allow_estimated_net_weight()}
+                receipt = {"cid": str(cid), "requiredSizeTemplate": template_required, "sizeChartTemplate": verified}
+            chart_error = required_chart_error(result, effective_current, chart_rules)
             if chart_error:
-                if selected_template and not native_size_charts(result):
+                if selected_template and not native_charts:
                     if (str(current.get("cid")) != str(before.get("cid"))
                             or current.get("saleAttributes") != before.get("saleAttributes")
                             or current.get("sizeCharts") != before.get("sizeCharts")
                             or set(current.get("skuMap") or {}) != set(before.get("skuMap") or {})):
                         raise ValueError("生成后类目、销售规格或尺码表发生变化，请重新读取该商品后核对。")
-                    raise SizeChartRepairNeeded(chart_error, current, chart_rules)
+                    raise SizeChartRepairNeeded(chart_error, effective_current, chart_rules)
                 raise ValueError(chart_error)
             payload = build_return_draft(shop_id, draft_id, before, current, result,
                                          attribute_rules=rules, approved_attribute_pids=approved_attribute_pids,
                                          price_bases=price_bases)
+            sku_key_map = {}
+            if autofilled_size:
+                sku_key_map = migrated_sku_key_map(payload, sale_plan)
+                payload = apply_autofilled_size_to_draft(payload, sale_plan)
             if chart_rows:
+                size_rows = result["size_chart"].get("size_rows")
+                product_level = (not result["size_chart"].get("rows")) or (bool(autofilled_size) and bool(size_rows))
                 payload["sizeCharts"] = mapped_size_chart(
-                    chart_rows, before, current, template, definition,
-                    product_level=not result["size_chart"].get("rows"))
-            if (category_rules.get("requiredSizeChart") is True
+                    size_rows if product_level and size_rows else chart_rows,
+                    effective_before, effective_current, template, definition,
+                    product_level=product_level)
+            if (category_rules.get("requiredSizeChart") is True and not template_unsupported
                     and not populated_native_chart(payload.get("sizeCharts"), template=selected_template)):
                 raise ValueError("妙手要求尺码表，但待发送的草稿缺少完整尺码表，已停止回传。")
             # Clear only the per-variant platform code in the outgoing save request.
@@ -258,19 +345,38 @@ class Miaoshou:
             raise MiaoshouError(str(exc)) from exc
         except (KeyError, TypeError, AttributeError) as exc:
             raise MiaoshouError("生成结果或妙手草稿的字段格式不完整，无法组装回传数据。") from exc
-        return {"detailId": int(draft_id), "shopId": int(shop_id), "shopCollectItemInfo": payload}
+        return ({"detailId": int(draft_id), "shopId": int(shop_id), "shopCollectItemInfo": payload},
+                receipt, category_rules.get("requiredSizeChart") is True, autofilled_size, sku_key_map)
 
-    def return_generated(self, shop_id, draft_id, before, result, *, inventory_consent=None, approved_attribute_pids=(),
-                         price_bases=None, preferred_template=None):
-        body = self.prepare_return(shop_id, draft_id, before, result,
-                                   inventory_consent=inventory_consent, approved_attribute_pids=approved_attribute_pids,
-                                   price_bases=price_bases, preferred_template=preferred_template)
+    def prepare_return(self, shop_id, draft_id, before, result, *, approved_attribute_pids=(),
+                       price_bases=None, preferred_template=None, template_choice=None):
+        body, _, _, _, _ = self._prepare_return(shop_id, draft_id, before, result,
+                                                approved_attribute_pids=approved_attribute_pids,
+                                                price_bases=price_bases, preferred_template=preferred_template,
+                                                template_choice=template_choice)
+        return body
+
+    def return_generated(self, shop_id, draft_id, before, result, *, approved_attribute_pids=(),
+                         price_bases=None, preferred_template=None, template_receipt=None, template_choice=None):
+        body, receipt, chart_required, autofilled_size, sku_key_map = self._prepare_return(
+            shop_id, draft_id, before, result,
+            approved_attribute_pids=approved_attribute_pids,
+            price_bases=price_bases, preferred_template=preferred_template, template_choice=template_choice)
         self._call(SAVE, body)
+        if template_receipt is not None:
+            template_receipt.clear()
+            template_receipt.update(receipt)
+            if sku_key_map:
+                template_receipt["skuKeyMap"] = sku_key_map
         tables = body["shopCollectItemInfo"].get("sizeCharts") or []
         row_count = sum(len(table.get("sizeItems") or []) for table in tables)
+        size_note = f"（已自动补填尺码：{autofilled_size}）" if autofilled_size else ""
         if row_count:
-            return f"妙手已确认保存当前商品草稿，本次提交尺码表共 {row_count} 行。"
-        return "妙手已确认保存当前商品草稿。"
+            return f"妙手已确认保存当前商品草稿{size_note}，本次提交尺码表共 {row_count} 行。"
+        if receipt.get("sizeChartTemplate", {}).get("status") == "unsupported":
+            suffix = "；发布前请确认轮播图包含尺寸图" if chart_required else ""
+            return f"妙手已确认保存当前商品草稿{size_note}（该类目在妙手不支持尺码表模板，未写入尺码表{suffix}）。"
+        return f"妙手已确认保存当前商品草稿{size_note}。"
 
     def _records(self):
         page, received, total = 1, 0, None
@@ -357,35 +463,85 @@ class Miaoshou:
             raise MiaoshouError("妙手类目规则格式异常。")
         return rules
 
-    def _size_template(self, cid, draft, report, *, preferred_template=None):
-        catalog = self._call(SIZE_TEMPLATES, {"cid": int(cid), "isRsync": 0})
+    def category_tree(self, *, refresh=False):
+        # One tree covers every category for this account. Only resolved paths
+        # are persisted in SQLite, and a failed fetch must remain retryable.
+        with self._tree_lock:
+            if self._tree is None or refresh:
+                data = self._call(CATEGORY_TREE, {})
+                tree = data.get("cateTree") if isinstance(data, dict) else None
+                if not isinstance(tree, dict):
+                    raise MiaoshouError("妙手类目树格式异常。")
+                self._tree = tree or None
+            return self._tree or {}
+
+    def size_templates(self, cid):
+        return self._call(SIZE_TEMPLATES, {"cid": int(_id(cid, "类目")), "isRsync": 0})
+
+    def _size_template(self, cid, draft, report, *, preferred_template=None, template_choice=None):
+        catalog = self.size_templates(cid)
 
         def load(template):
             return self._call(SIZE_TEMPLATE_DETAIL, {
                 "cid": int(cid), "sizeTemplateId": int(template["sizeTemplateId"]),
                 "sizeTemplateSource": template["sizeTemplateSource"]})
 
-        return resolve_size_template(catalog, draft, report, load, preferred_template=preferred_template)
+        return resolve_size_template(catalog, draft, report, load, preferred_template=preferred_template,
+                                     template_choice=template_choice)
 
-    def _workflow_size_template(self, cid, draft, *, preferred_template=None):
+    def _workflow_size_template(self, cid, draft, *, preferred_template=None, required_template=None,
+                                template_choice=None):
         """Send the active columns to Coze without the template's sample measurements."""
         try:
-            template, _, columns = self._size_template(cid, draft, {}, preferred_template=preferred_template)
-            return {"status": "selected", "sizeTemplateId": str(template["sizeTemplateId"]),
-                    "sizeTemplateSource": template["sizeTemplateSource"], "name": template.get("name", ""),
-                    "selectedColumnsOnly": True, "columns": columns}
+            template, _, columns = self._size_template(cid, draft, {}, preferred_template=preferred_template,
+                                                       template_choice=template_choice)
+            return {**_selected_template_info(template), "selectedColumnsOnly": True, "columns": columns}
+        except AmbiguousSizeTemplateError as exc:
+            return {"status": "unavailable", "reason": str(exc), "choices": exc.choices}
+        except NoSizeTemplateError as exc:
+            if (template_choice is None and required_template is False
+                    and not draft.get("sizeTemplateId") and not draft.get("sizeCharts")):
+                return {"status": "unsupported", "catalogEmpty": True,
+                        "reason": "该类目在妙手不支持尺码表模板，回传将跳过尺码表；发布前请确认轮播图包含尺寸图。"}
+            return {"status": "unavailable", "reason": str(exc), "catalogEmpty": True}
         except (ValueError, MiaoshouError) as exc:
             # Missing template metadata still allows the workflow to find and report product evidence.
             return {"status": "unavailable", "reason": str(exc)}
         except (AttributeError, TypeError, KeyError):
             return {"status": "unavailable", "reason": "妙手尺码模板格式异常。"}
 
-    def workflow_input(self, shop_id, draft_id, detail, *, preferred_template=None):
+    def generation_rules(self, shop_id, detail, *, preferred_template=None, template_choice=None):
+        """Check category requirements without fetching the source product or starting generation."""
+        shop_id = _id(shop_id, "店铺")
+        if str(detail.get("shopId")) != shop_id:
+            raise MiaoshouError("商品与所选店铺不一致，请重新读取草稿。")
+        cid = _id(detail.get("cid"), "类目")
+        rules = self.category_rules(shop_id, cid)
+        context_rules = {k: rules[k] for k in ("requiredSizeChart", "requiredSizeTemplate") if k in rules}
+        if any(type(value) is not bool for value in context_rules.values()):
+            raise MiaoshouError("妙手类目规则中的尺码表或模板必填标志格式异常，请重新检查后再生成。")
+        sale_plan = plan_required_sale_size(detail, rules)
+        if sale_plan.get("status") in ("autofill", "blocked"):
+            context_rules["saleSizeAutofill"] = sale_plan
+        if (context_rules.get("requiredSizeChart") or context_rules.get("requiredSizeTemplate")
+                or detail.get("sizeTemplateId") or detail.get("sizeCharts") or template_choice is not None):
+            template = self._workflow_size_template(
+                cid, detail, preferred_template=preferred_template, template_choice=template_choice,
+                required_template=context_rules.get("requiredSizeTemplate"))
+            if template_choice is not None and template["status"] == "selected":
+                template["_userSelected"] = True
+            context_rules["sizeChartTemplate"] = template
+            context_rules["allowEstimatedNetWeight"] = allow_estimated_net_weight()
+        if isinstance(rules.get("productAttributeRules"), list):
+            context_rules["productAttributeRules"] = attribute_generation_rules(rules["productAttributeRules"])
+        return context_rules
+
+    def workflow_input(self, shop_id, draft_id, detail, *, preferred_template=None, prepared_rules=None):
         shop_id, draft_id = _id(shop_id, "店铺"), _id(draft_id, "草稿")
         if str(detail.get("shopId")) != shop_id or str(detail.get("detailId")) != draft_id:
             raise MiaoshouError("工作流输入与所选店铺草稿不一致。")
         listing = self.unpublished(shop_id, draft_id)
-        cid = _id(detail.get("cid"), "类目")
+        _id(detail.get("cid"), "类目")
         common_id = listing.get("commonCollectBoxDetailId")
         linked = detail.get("commonCollectBoxDetailId")
         if linked not in (None, "", 0, "0") and str(linked) != str(common_id):
@@ -399,20 +555,16 @@ class Miaoshou:
                 raise MiaoshouError("关联来源商品 ID 与所选草稿不一致。")
             if source:
                 source = {**source, "commonCollectBoxDetailId": common_id}
-        rules = self.category_rules(shop_id, cid)
+        context_rules = (prepared_rules if prepared_rules is not None else
+                         self.generation_rules(shop_id, detail, preferred_template=preferred_template))
+        sale_plan = context_rules.get("saleSizeAutofill") or {}
+        coze_detail = inject_autofilled_size_axis(detail, sale_plan) if sale_plan.get("status") == "autofill" else detail
         categories = source.get("cateList")
         category = detail.get("category") or detail.get("categoryName") or ""
         if not category and isinstance(categories, list) and categories and isinstance(categories[-1], str):
             category = categories[-1]
-        context_rules = {k: rules[k] for k in ("requiredSizeChart", "requiredSizeTemplate") if k in rules}
-        if (context_rules.get("requiredSizeChart") or context_rules.get("requiredSizeTemplate")
-                or detail.get("sizeTemplateId") or detail.get("sizeCharts")):
-            context_rules["sizeChartTemplate"] = self._workflow_size_template(cid, detail, preferred_template=preferred_template)
-            context_rules["allowEstimatedNetWeight"] = allow_estimated_net_weight()
-        if isinstance(rules.get("productAttributeRules"), list):
-            context_rules["productAttributeRules"] = generation_rules(rules["productAttributeRules"])
         return {
-            "detail": detail, "source": source, "common_id": common_id or None,
+            "detail": coze_detail, "source": source, "common_id": common_id or None,
             "sku_mapping": _sku_mapping(detail, source),
             "rules": context_rules,
             "category": category, "image_mode": "edit", "image_limit": 5,

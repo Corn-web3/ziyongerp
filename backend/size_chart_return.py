@@ -246,8 +246,9 @@ def mapped_size_items(rows, current, template, active, group_ids=(), *, product_
                                  positive_number(values[i]) != positive_number(value) for i, value in cells.items()):
             raise ValueError("生成值与妙手尺码表现有数值不同，请先核对：" + size)
         values.update(cells)
-        for col in active:
-            if col.get("necessary") and positive_number(values.get(col["id"])) is None:
+        must_fill = [col for col in active if col.get("necessary")] or active
+        for col in must_fill:
+            if positive_number(values.get(col["id"])) is None:
                 missing_by_field.setdefault(col["name"], []).append(size)
         if set(values) - set(ids):
             raise ValueError("已有尺码表含当前模板未选用的列，请先核对：" + size)

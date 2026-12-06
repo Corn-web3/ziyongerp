@@ -115,8 +115,8 @@ async function main({params}) {
     String(c.sizeTemplateId) === String(template.sizeTemplateId)) && (!c.sizeTemplateSource || !validTemplate ||
     c.sizeTemplateSource === template.sizeTemplateSource));
   const oldLabels = oldCharts.flatMap(c => list(c.sizeItems).map(row => sizeName(row.sizeName))).filter(Boolean);
-  const paperLabels = observed.map(o => sizeName(o.size)).filter(name => name &&
-    !/^\d+(?:[.,]\d+)?\s*(?:cm|mm|厘米|毫米)?\s*[*×x]/i.test(name));
+  const bogusSize = /^(?:\d+(?:[.,]\d+)?\s*(?:cm|mm|厘米|毫米)?\s*[*×x]|(?:约|建议(?:体重)?|适合|小于|大于|≤|≥|<|>)?\s*\d+(?:[.,]\d+)?(?:\s*[-–—~至～]\s*\d+(?:[.,]\d+)?)?\s*(?:cm|mm|in(?:ch(?:es)?)?|m|厘米|毫米|公分|英寸|米|kg|g|lbs?|斤|公斤|千克|克|磅)(?:以?[内外上下])?$)/i;
+  const paperLabels = observed.map(o => sizeName(o.size)).filter(name => name && !bogusSize.test(name));
   const hasVariants = Object.keys(skuSizes).length > 1;
   const photoLabels = required && hasVariants ? paperLabels.filter(s => !/^(?:均码|通码|one\s*size)$/i.test(s)) : paperLabels;
   let sizes = draftLabels.length ? draftLabels : [...new Set([...supplierLabels, ...oldLabels, ...(supplierLabels.size ? [] : photoLabels)])];
@@ -180,8 +180,9 @@ async function main({params}) {
       }
     }
   }
+  const garmentPattern = /礼服|婚纱|燕尾服|犬衣|猫衣|狗衣|狗狗?衣服|猫咪?衣服|宠物衣服?|狗狗?服装|猫咪?服装|宠物服装?|宠物服(?!务)|狗服饰|猫服饰|宠物服饰|变装|狗西装|猫西装|宠物西装|(?:春|夏|秋|冬|秋冬|春夏|新年|圣诞|唐|亲子)装(?![饰扮备配箱包袋])|棉衣|冲锋衣|卫衣|毛衣|雨衣|雨披|救生衣|游泳衣|睡衣|防晒衣|外套|夹克|马甲|四脚衣|两脚衣|连衣裙|连体裙|胸背|背心/i;
   if (!validTemplate || (required && !fields.length)) {
-    const garment = /礼服|犬衣|狗狗服装|宠物服|狗.*装|宠物.*衣|胸背|背心/i.test(category + title);
+    const garment = garmentPattern.test(category + title);
     const tableware = /猫碗|狗碗|食盆|食具|陶瓷碗/.test(category + title);
     const home = /窝|猫爬架|笼|宠物垫/.test(category + title);
     const defaults = garment ? ["胸围","颈围","背长"] : tableware ? ["碗口直径","高度"] : ["长度","宽度","高度"];
@@ -206,6 +207,12 @@ async function main({params}) {
     return {context:JSON.stringify(ctx),route,images};
   }
   const nativeRows = oldCharts.flatMap(c => list(c.sizeItems));
+  if (template.status === "unsupported" && product.rules?.requiredSizeTemplate === false
+      && !list(draft.sizeCharts).length && !draft.sizeTemplateId) {
+    ctx.template_unsupported = true;
+    ctx.template_reason = String(template.reason || "").trim();
+    return output("complete");
+  }
   const nativeComplete = nativeRows.length && sizes.every(s => nativeRows.some(r => sizeName(r.sizeName) === s)) &&
     nativeRows.every(r => requiredCols.every(col => list(r.elementValueList).some(c =>
       String(c.elementId) === String(col.id) && clean(c.elementValue) !== "")));
@@ -216,7 +223,7 @@ async function main({params}) {
     ctx.existing = true;
     return output("complete");
   }
-  if (chart.required === false && !sizes.length && !/礼服|犬衣|宠物服|狗.*装|宠物.*衣|胸背|背心/.test(category + title)) {
+  if (chart.required === false && !sizes.length && !garmentPattern.test(category + title)) {
     ctx.notApplicable = true;
     return output("complete");
   }
@@ -242,7 +249,9 @@ async function main({params}) {
   if (gramFields.length) {
     // Miaoshou SKU netWeight and weight are grams. Only netWeight can supply a reported value.
     ctx.grossWeightBounds = {};
-    for (const [sku,size] of Object.entries(skuSizes)) {
+    const soleSize = draftAxes.length === 1 && axisLabels.length === 1 && !selectedSizes.length ? axisLabels[0] : "";
+    for (const [sku, rawSize] of Object.entries(skuSizes)) {
+      const size = rawSize || soleSize;
       const record = draft.skuMap?.[sku];
       if (!record || !size) continue;
       if (Number(record.netWeight) > 0)

@@ -163,9 +163,10 @@ class SkuReturnTests(unittest.TestCase):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         store = Store(Path(directory.name) / "test.sqlite3")
+        self.current["cid"] = "3"
         self.current["skuMap"] = {k: {"price": 17, "itemNum": k} for k in ("keep", "manual", "replace")}
         self.catalog.detail.side_effect = lambda shop, draft: deepcopy(self.current)
-        self.catalog.workflow_input = lambda shop, draft, detail: {"detail": detail}
+        self.catalog.unpublished.return_value = {}
 
         def save_remote(endpoint, body):
             self.assertEqual(endpoint, SAVE)

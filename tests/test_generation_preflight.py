@@ -1,0 +1,296 @@
+import tempfile
+import threading
+import time
+import unittest
+from copy import deepcopy
+from pathlib import Path
+from unittest.mock import Mock, patch
+
+from backend.coze import Coze, CozeError
+from backend.miaoshou import (CATEGORY_TREE, DETAIL, LIST, RULES, SAVE, SIZE_TEMPLATE_DETAIL, SIZE_TEMPLATES,
+                              Miaoshou, MiaoshouError)
+from backend.storage import Store
+from backend.workbench import RequestError, Workbench
+
+
+class GenerationPreflightTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        settings = patch.dict("os.environ", {"MIAOSHOU_APP_KEY": "unit", "MIAOSHOU_APP_SECRET": "test",
+                                             "COZE_COOLDOWN_SECONDS": "0"})
+        settings.start()
+        self.addCleanup(settings.stop)
+        self.draft = {
+            "shopId": "1", "detailId": "2", "cid": "3", "title": "可拆洗宠物窝", "editModel": "shop",
+            "saleAttributes": [{"name": "尺码", "values": [{"skuKey": "S", "name": "S"}]}],
+            "skuMap": {";S;": {"weight": 900, "stock": 3}},
+        }
+        self.templates = []
+        self.fields = {"5": "长", "6": "宽"}
+        self.draft_ids = ["2"]
+        self.length = {"sizeTemplateId": "5", "sizeTemplateSource": "erp", "name": "甲款"}
+        self.catalog = Miaoshou()
+        self.catalog._call = Mock(side_effect=self.remote)
+        self.model = Mock(spec=Coze, ready=True)
+        self.model.generate.return_value = {
+            "source_meta": {"detail_id": "2", "shop_id": "1"}, "titles": {"en_title": "Pet bed"},
+            "size_chart": {"status": "已生成尺码表", "required": True, "generation_complete": True,
+                           "size_rows": [{"size": "S", "scope": "商品", "cells": [
+                               {"field": "长", "mm": 450, "basis": "reported", "reason": "货源标注"}]}]},
+        }
+        self.store = Store(Path(tmp.name) / "work.sqlite3")
+        self.store.synchronize(self.catalog.scope(), [
+            {"shop_id": "1", "shop_name": "店铺", "draft_id": "2", "title": self.draft["title"]}])
+        self.app = Workbench(self.store, self.catalog, self.model, "live")
+        self.addCleanup(self.app.pool.shutdown)
+        self.uid = self.store.listing(self.app.scope)[0][0]["id"]
+
+    def remote(self, endpoint, data):
+        if endpoint == LIST:
+            return {"total": len(self.draft_ids), "items": [
+                {"collectBoxDetailId": int(d), "collectBoxDetailShopList": [{"shopId": 1}]} for d in self.draft_ids]}
+        if endpoint == DETAIL:
+            return {"claimToShopIds": [1], "shopCollectItemInfo": dict(deepcopy(self.draft), detailId=str(data["detailId"]))}
+        if endpoint == RULES:
+            return {"requiredSizeChart": True, "requiredSizeTemplate": True}
+        if endpoint == CATEGORY_TREE:
+            return {"cateTree": {"1": {"cid": "1", "nameChinese": "宠物用品", "children": {
+                "3": {"cid": "3", "nameChinese": "宠物窝"}}}}}
+        if endpoint == SIZE_TEMPLATES:
+            if isinstance(self.templates, Exception):
+                raise self.templates
+            return {"classType": 0, "minSizeChartNum": 1, "sizeTemplateList": deepcopy(self.templates)}
+        if endpoint == SIZE_TEMPLATE_DETAIL:
+            tid = str(data["sizeTemplateId"])
+            field = self.fields[tid]
+            return {"sizeTemplateId": tid, "sizeSpecMeta": {"groupList": [], "elementList": [
+                {"id": 4, "name": field, "unit": "cm", "necessary": True}]},
+                    "sizeCharts": {"elementIds": [4], "elementIdAndIsRangeMap": {"4": False}}}
+        if endpoint == SAVE:
+            return {}
+        self.fail(f"Unexpected API call: {endpoint}")
+
+    def calls_to(self, endpoint):
+        return [c.args[1] for c in self.catalog._call.call_args_list if c.args[0] == endpoint]
+
+    def blocked(self, start):
+        before = self.store.get(self.uid, self.app.scope)
+        with patch.object(self.store, "claim", wraps=self.store.claim) as claim, \
+                patch.object(self.store, "resolve", wraps=self.store.resolve) as resolve:
+            with self.assertRaises(RequestError) as caught:
+                start()
+            claim.assert_not_called()
+            resolve.assert_not_called()
+        self.assertEqual(self.store.get(self.uid, self.app.scope), before)
+        self.assertEqual(self.model.method_calls, [])
+        return caught.exception
+
+    def wait_for_job(self, uid):
+        deadline = time.monotonic() + 4
+        while time.monotonic() < deadline:
+            detail = self.app.detail(uid)
+            if detail["job_status"] != "running":
+                return detail
+            time.sleep(.01)
+        self.fail("Generation did not finish")
+
+    def generate(self, *args):
+        self.catalog._call.reset_mock()
+        self.app.run(self.uid, *args)
+        detail = self.wait_for_job(self.uid)
+        self.assertEqual(detail["status"], "completed", detail["error"])
+        self.assertEqual(detail["raw_result"], self.model.generate.return_value)
+        self.model.generate.assert_called_once()
+        selected = self.model.generate.call_args.args[0]["rules"]["sizeChartTemplate"]
+        self.assertEqual((selected["status"], selected["sizeTemplateId"]), ("selected", "5"))
+        self.assertEqual(self.calls_to(RULES), [{"cid": 3, "shopIds": [1]}])
+        self.assertEqual(self.calls_to(SIZE_TEMPLATES), [{"cid": 3, "isRsync": 0}])
+        self.assertEqual(self.calls_to(SIZE_TEMPLATE_DETAIL),
+                         [{"cid": 3, "sizeTemplateId": 5, "sizeTemplateSource": "erp"}])
+        self.assertEqual(self.calls_to(CATEGORY_TREE), [])
+        return detail
+
+    def test_first_run_stops_before_claim_then_uses_new_template_without_duplicate_reads(self):
+        error = self.blocked(lambda: self.app.run(self.uid))
+        self.assertEqual((error.status, error.code), (409, "size_template_missing"))
+        self.assertEqual(error.template["cid"], "3")
+        self.assertEqual(error.template["category_name"], "宠物窝")
+        self.assertEqual(error.template["category_path"], "宠物用品 > 宠物窝")
+        self.assertEqual(self.calls_to(CATEGORY_TREE), [{}])
+        self.assertEqual(self.calls_to(SIZE_TEMPLATES), [{"cid": 3, "isRsync": 0}])
+        self.assertEqual(self.calls_to(SIZE_TEMPLATE_DETAIL), [])
+        self.assertEqual(self.calls_to(LIST), [])
+        self.assertEqual([i["cid"] for i in self.app.listing()["template_audit"]["items"]], ["3"])
+        self.templates = [self.length]
+        self.generate()
+        self.assertEqual(self.app.listing()["template_audit"]["items"], [])
+        self.catalog._call.reset_mock()
+        self.assertFalse(self.app.recheck_templates())
+        self.catalog._call.assert_not_called()
+
+    def test_rerun_and_review_regeneration_preserve_previous_result_and_timestamp(self):
+        self.templates = [self.length]
+        previous = self.generate()
+        self.assertIn("regenerate", previous["recovery_options"])
+        self.model.reset_mock()
+        self.templates = []
+        for action in (lambda: self.app.rerun(self.uid, {"last_run_at": previous["last_run_at"]}),
+                       lambda: self.app.resolve(self.uid, {"resolution": "regenerate"})):
+            error = self.blocked(action)
+            self.assertEqual((error.status, error.code), (409, "size_template_missing"))
+            self.assertEqual(self.app.detail(self.uid), previous)
+
+    def test_ambiguous_templates_require_a_choice_and_honor_it_on_retry(self):
+        self.templates = [self.length, {"sizeTemplateId": "6", "sizeTemplateSource": "api", "name": "乙款"}]
+        error = self.blocked(lambda: self.app.run(self.uid))
+        self.assertEqual((error.status, error.code), (409, "size_template_choice"))
+        self.assertEqual(error.template["cid"], "3")
+        self.assertCountEqual(error.template["choices"], self.templates)
+        self.assertEqual(self.app.listing()["template_audit"]["items"], [])
+        self.generate({"template_choice": {"cid": "3", "sizeTemplateId": "5", "sizeTemplateSource": "erp"}})
+
+    def test_deleted_choice_never_falls_back_to_a_different_available_template(self):
+        self.templates = [self.length]
+        choice = {"cid": "3", "sizeTemplateId": "6", "sizeTemplateSource": "api"}
+        error = self.blocked(lambda: self.app.run(self.uid, {"template_choice": choice}))
+        self.assertEqual(error.status, 409)
+        self.assertNotEqual(error.code, "size_template_missing")
+        self.assertEqual(self.calls_to(SIZE_TEMPLATE_DETAIL), [])
+        self.assertEqual(self.app.listing()["template_audit"]["items"], [])
+
+    def generate_with_manual_choice(self):
+        # Both templates accept the model's length column, but measure different things.
+        self.fields["6"] = "长"
+        self.templates = [dict(self.length, name="内尺寸"), dict(self.length, sizeTemplateId="6", name="外尺寸")]
+        self.draft["imgUrls"] = [f"https://product.example/{i}.jpg" for i in range(5)]
+        error = self.blocked(lambda: self.app.run(self.uid))
+        self.assertEqual(error.code, "size_template_choice")
+        choice = {"cid": "3", "sizeTemplateId": "5", "sizeTemplateSource": "erp"}
+        detail = self.generate({"template_choice": choice})
+        self.assertNotIn("sizeTemplateId", detail["raw_result"]["size_chart"])
+        return detail
+
+    def test_manual_choice_survives_other_draft_preference_failed_rerun_and_restart(self):
+        self.draft_ids.append("4")
+        self.store.synchronize(self.app.scope, self.catalog.list_products())
+        other_uid = self.store.listing(self.app.scope)[0][1]["id"]
+        original = self.generate_with_manual_choice()
+        other_choice = {"cid": "3", "sizeTemplateId": "6", "sizeTemplateSource": "erp"}
+        self.model.generate.return_value = dict(self.model.generate.return_value,
+                                                source_meta={"shop_id": "1", "detail_id": "4"})
+        self.app.run(other_uid, {"template_choice": other_choice})
+        other = self.wait_for_job(other_uid)
+        self.app.writeback(other_uid, {"generation_id": other["generation_id"]})
+        self.assertEqual(self.store.preferred_size_template(self.app.scope, "1", "3")["sizeTemplateId"], "6")
+
+        # This replaces the current job's input, but must not change the previous successful result.
+        self.model.generate.side_effect = CozeError("额度不足")
+        self.app.rerun(self.uid, {"last_run_at": original["last_run_at"], "template_choice": other_choice})
+        self.assertIn("额度不足", self.wait_for_job(self.uid)["error"])
+        self.app.pool.shutdown()
+        self.app = Workbench(Store(self.store.path), self.catalog, self.model, "live")
+        self.addCleanup(self.app.pool.shutdown)
+        self.app.writeback(self.uid, {"generation_id": original["generation_id"]})
+        self.assertEqual([(body["detailId"], body["shopCollectItemInfo"]["sizeCharts"][0]["sizeTemplateId"])
+                          for body in self.calls_to(SAVE)], [(4, "6"), (2, "5")])
+        self.assertEqual(self.app.detail(self.uid)["raw_result"], original["raw_result"])
+
+    def test_manual_choice_deleted_after_generation_stops_writeback(self):
+        detail = self.generate_with_manual_choice()
+        self.templates = self.templates[1:]
+        self.catalog._call.reset_mock()
+        with self.assertRaises(RequestError) as caught:
+            self.app.writeback(self.uid, {"generation_id": detail["generation_id"]})
+        self.assertEqual(caught.exception.writeback["status"], "failed")
+        self.assertEqual(self.calls_to(SAVE), [])
+        self.assertEqual(self.calls_to(SIZE_TEMPLATE_DETAIL), [])
+
+    def test_both_writeback_passes_use_the_choice_when_a_new_required_column_needs_repair(self):
+        detail = self.generate_with_manual_choice()
+        self.model.estimate_size_cells.return_value = {"cells": [{"id": "c1", "mm": 350, "reason": "按比例估算宽度"}]}
+
+        def updated_template(endpoint, data):
+            response = self.remote(endpoint, data)
+            if endpoint == SIZE_TEMPLATE_DETAIL:
+                response["sizeSpecMeta"]["elementList"].append({"id": 9, "name": "宽", "unit": "cm", "necessary": True})
+                response["sizeCharts"] = {"elementIds": [4, 9], "elementIdAndIsRangeMap": {"4": False, "9": False}}
+            return response
+
+        self.catalog._call.reset_mock()
+        self.catalog._call.side_effect = updated_template
+        self.app.writeback(self.uid, {"generation_id": detail["generation_id"]})
+        self.model.estimate_size_cells.assert_called_once()
+        self.assertEqual([item["sizeTemplateId"] for item in self.calls_to(SIZE_TEMPLATE_DETAIL)], [5, 5])
+        self.assertEqual(len(self.calls_to(SAVE)), 1)
+        chart = self.calls_to(SAVE)[0]["shopCollectItemInfo"]["sizeCharts"][0]
+        self.assertEqual(chart["sizeTemplateId"], "5")
+        self.assertIn({"elementId": 9, "elementValue": "35"}, chart["sizeItems"][0]["elementValueList"])
+
+    def test_template_transport_failure_is_not_reported_as_an_empty_catalog(self):
+        self.templates = MiaoshouError("连接失败")
+        error = self.blocked(lambda: self.app.run(self.uid))
+        self.assertNotIn(error.code, ("size_template_missing", "size_template_choice"))
+        self.assertEqual(self.app.listing()["template_audit"]["items"], [])
+        self.assertNotIn("3", self.store.template_index(self.app.scope)["templates"])
+
+    def test_gap_opens_correct_editor_after_interrupted_audit_and_reuses_tree(self):
+        self.app._index["refresh"] = {"1:2": True}
+        tree = self.remote(CATEGORY_TREE, {})["cateTree"]
+        tree["1"]["children"]["8"] = {"cid": "8", "nameChinese": "宠物垫"}
+        self.catalog._call.side_effect = lambda endpoint, body: (
+            {"cateTree": tree} if endpoint == CATEGORY_TREE else self.remote(endpoint, body))
+        with patch("backend.workbench.open_template_editor") as editor:
+            for cid, name in (("3", "宠物窝"), ("8", "宠物垫")):
+                self.draft["cid"] = cid
+                error = self.blocked(lambda: self.app.run(self.uid))
+                self.assertEqual(error.code, "size_template_missing")
+                editor.assert_not_called()
+                self.app.open_editor({"cid": cid})
+                editor.assert_called_once_with("宠物用品 > " + name)
+                editor.reset_mock()
+        self.assertEqual(self.calls_to(CATEGORY_TREE), [{}])
+        self.assertEqual(self.calls_to(SAVE), [])
+
+    def test_queued_draft_with_changed_category_cannot_use_preflight_template(self):
+        self.templates = [self.length]
+        self.app._gen_limit = 1
+        self.app._gen_active.add("busy")
+        queued = self.app.run(self.uid)
+        self.assertEqual(queued["run_state"], "queued")
+        self.draft["cid"] = "8"
+        self.app._finish_generation("busy")
+        self.assertIn("排队期间商品资料已变化", self.wait_for_job(self.uid)["error"])
+        self.model.generate.assert_not_called()
+        self.assertEqual(self.calls_to(LIST), [])
+
+    def test_double_click_does_not_start_a_second_preflight(self):
+        entered, release = threading.Event(), threading.Event()
+        def slow_detail(endpoint, body):
+            if endpoint == DETAIL:
+                entered.set()
+                self.assertTrue(release.wait(3))
+            return self.remote(endpoint, body)
+        self.catalog._call.side_effect = slow_detail
+        first = self.app.pool.submit(self.app.run, self.uid)
+        try:
+            self.assertTrue(entered.wait(3))
+            with self.assertRaisesRegex(RequestError, "正在检查尺码模板"):
+                self.app.run(self.uid)
+        finally:
+            release.set()
+        with self.assertRaisesRegex(RequestError, "缺少必填"):
+            first.result(3)
+        self.assertEqual(len(self.calls_to(DETAIL)), 1)
+        self.assertEqual(len(self.calls_to(SIZE_TEMPLATES)), 1)
+        self.model.generate.assert_not_called()
+
+    def test_optional_category_without_a_chart_does_not_fetch_templates(self):
+        with patch.object(self.catalog, "category_rules", return_value={
+            "requiredSizeTemplate": False, "requiredSizeChart": False,
+        }):
+            self.app.run(self.uid)
+            self.assertEqual(self.wait_for_job(self.uid)["status"], "completed")
+        self.model.generate.assert_called_once()
+        self.assertEqual(self.calls_to(SIZE_TEMPLATES), [])
+        self.assertEqual(self.calls_to(CATEGORY_TREE), [])

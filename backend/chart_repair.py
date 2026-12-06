@@ -164,7 +164,8 @@ def _accept_estimates(report, pending, existing):
         reason = item.get("reason")
         if (value is None or item.get("mm" if unit == "g" else "g") is not None
                 or item.get("unit", unit) != unit):
-            errors[item["id"]] = f"请按 {unit} 返回一个正数"
+            wrong = "mm" if unit == "g" else "g"
+            errors[item["id"]] = f'请按 {unit} 使用字段名 "{unit}" 返回一个正数（不要使用 "{wrong}"）'
             continue
         if not isinstance(reason, str) or not reason.strip():
             errors[item["id"]] = "缺少估算依据"
@@ -211,7 +212,9 @@ def repair_required_chart(result, draft, rules, estimate=None):
                 complete_native = len(labels) == len(names) and names == set(labels)
             if not names:
                 return _incomplete(result, chart, "草稿原表缺少必填值，无法与在售尺码唯一对应")
-        columns, scope, sku_sizes, bounds, existing = _chart_inputs({} if reuse else chart, draft, template)
+        autofill_active = isinstance(rules.get("saleSizeAutofill"), dict) and rules["saleSizeAutofill"].get("status") == "autofill"
+        source_chart = {} if reuse else ({**chart, "rows": []} if autofill_active and chart.get("size_rows") else chart)
+        columns, scope, sku_sizes, bounds, existing = _chart_inputs(source_chart, draft, template)
         if complete_native:
             return result
     except ValueError as exc:
@@ -221,11 +224,10 @@ def repair_required_chart(result, draft, rules, estimate=None):
     pending = {}
     issues = []
     required_columns = [key for key, col in columns.items() if col.get("necessary")]
-    first_measurement = next((key for key in columns if key != "净重"), next(iter(columns)))
     for size, cells in existing.items():
-        # Some required tables have just an optional measurement (e.g. scarf strap length).
-        # Each sale size still needs a nonempty measurement row.
-        needed = required_columns or ([] if cells else [first_measurement])
+        # When a template marks every selected column optional (necessary=False),
+        # Miaoshou SAVE still validates every selected elementValue as non-empty.
+        needed = required_columns or list(columns)
         for key in needed:
             if key in cells:
                 continue
@@ -280,4 +282,8 @@ def repair_required_chart(result, draft, rules, estimate=None):
     if chart.get("issues"):
         previous = list(chart.get("discovery_issues") or [])
         out["discovery_issues"] = previous + [issue for issue in chart["issues"] if issue not in previous]
-    return {**result, "size_chart": out}
+    repaired = {**result, "size_chart": out}
+    if not gaps and isinstance(result.get("review_questions"), list) and chart.get("issues"):
+        resolved = "尺码表：" + "；".join(item for item in chart["issues"][:6] if isinstance(item, str))
+        repaired["review_questions"] = [item for item in result["review_questions"] if item != resolved]
+    return repaired

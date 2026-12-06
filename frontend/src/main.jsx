@@ -2,26 +2,45 @@ import React, { useCallback, useEffect, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import ProductDrawer, { OriginalDrawer } from './ProductDrawer'
 import ResultsPage from './ResultsPage'
-import { api, formatTime, Icon, ProductImage, RerunButton, statuses, Status } from './ui'
+import MissingTemplates, { missingCount } from './MissingTemplates'
+import TemplatePrompt, { submitGeneration } from './TemplatePrompt'
+import { api, displayStatus, formatTime, Icon, isGenerating, isQueued, isRunning, ProductImage, RerunButton, statuses, Status, useRequestError } from './ui'
 import './styles.css'
 
 const filters = [
-  { value: 'all', label: '全部商品', icon: 'layers' },
   ...Object.entries(statuses).map(([value, options]) => ({ value, ...options })),
+  { value: 'missing', label: '缺少模板', icon: 'template', unit: '个类目' },
+  { value: 'all', label: '全部商品', icon: 'layers' },
 ]
 const actionLabels = { run: '执行', retry: '重试', check: '核对结果', review: '查看建议', details: '查看结果' }
-const isRunning = product => product.job_status === 'running'
+const inCollection = product => product.listed !== false
 
 function initialSelection() {
-  const params = new URL(window.location.href).searchParams
+  const params = new URLSearchParams(globalThis.location?.search)
   const status = params.get('status')
+  if (params.get('tab') === 'missing') return { filter: 'missing', runFilter: 'all', productId: null }
   if (params.get('tab') === 'results' || status === 'completed') {
-    return { filter: 'completed', productId: params.get('product') }
+    return { filter: 'completed', runFilter: 'all', productId: params.get('product') }
   }
-  return { filter: ['pending', 'running'].includes(status) ? status : 'all', productId: null }
+  if (status === 'queued') return { filter: 'running', runFilter: 'queued', productId: null }
+  return { filter: ['pending', 'running'].includes(status) ? status : 'all', runFilter: 'all', productId: null }
 }
 
-function StatusTabs({ selected, counts, onChange }) {
+function compareRunning(a, b) {
+  const aQueued = isQueued(a) ? 1 : 0
+  const bQueued = isQueued(b) ? 1 : 0
+  if (aQueued !== bQueued) return aQueued - bQueued
+  if (aQueued && bQueued) {
+    const aPos = a.queue_position ?? Number.MAX_SAFE_INTEGER
+    const bPos = b.queue_position ?? Number.MAX_SAFE_INTEGER
+    if (aPos !== bPos) return aPos - bPos
+  }
+  const timeDiff = (a.last_run_at || '').localeCompare(b.last_run_at || '')
+  if (timeDiff !== 0) return timeDiff
+  return String(a.id).localeCompare(String(b.id))
+}
+
+function StatusTabs({ selected, counts, queueBreakdown, onChange }) {
   function handleKey(event, index) {
     const last = filters.length - 1
     const next = { ArrowLeft: (index + last) % filters.length, ArrowRight: (index + 1) % filters.length, Home: 0, End: last }[event.key]
@@ -31,14 +50,27 @@ function StatusTabs({ selected, counts, onChange }) {
     onChange(filters[next].value)
   }
 
-  return <div className="filters" role="tablist" aria-label="商品生成状态">
-    {filters.map(({ value, label, icon }, i) => <button type="button" key={value} role="tab" id={'tab-' + value}
-      className={'filter ' + value} aria-selected={selected === value} aria-controls="status-panel"
-      tabIndex={selected === value ? 0 : -1} aria-label={counts ? label + '，' + counts[value] + ' 件' : label}
-      onClick={() => onChange(value)} onKeyDown={e => handleKey(e, i)}>
-      <span className="filter-label">{label}</span><span className="filter-icon"><Icon name={icon} size={18} /></span>
-      <b>{counts ? counts[value].toLocaleString('zh-CN') : '—'}</b>
-    </button>)}
+  return <div className="filters" role="tablist" aria-label="商品和模板状态">
+    {filters.map(({ value, label, icon, unit = '件' }, i) => {
+      const showBreakdown = value === 'running' && counts[value] > 0 && queueBreakdown?.queued > 0
+      const ariaLabel = counts[value] != null
+        ? label + '，' + counts[value] + ' ' + unit + (showBreakdown ? `（生成中 ${queueBreakdown.generating} 件，排队中 ${queueBreakdown.queued} 件）` : '')
+        : label
+      return <button type="button" key={value} role="tab" id={'tab-' + value}
+        className={'filter ' + value} aria-selected={selected === value} aria-controls="status-panel"
+        tabIndex={selected === value ? 0 : -1} aria-label={ariaLabel}
+        onClick={() => onChange(value)} onKeyDown={e => handleKey(e, i)}>
+        <span className="filter-label">{label}</span><span className="filter-icon"><Icon name={icon} size={18} /></span>
+        <div className="filter-value">
+          <b>{counts[value]?.toLocaleString('zh-CN') ?? '—'}</b>
+          {showBreakdown && <span className="filter-breakdown">
+            <span className="breakdown-generating">{queueBreakdown.generating} 生成</span>
+            <span className="breakdown-sep" aria-hidden="true">·</span>
+            <span className="breakdown-queued">{queueBreakdown.queued} 排队</span>
+          </span>}
+        </div>
+      </button>
+    })}
   </div>
 }
 
@@ -106,10 +138,10 @@ function ProductRow({ p, pendingAction, error, onOpen, onOriginal, onPreview, on
       <ProductImage url={p.image_url} /><div className="product-identity">
         {preview || original ? <button type="button" ref={titleButton} className="product-title-btn" onClick={openProduct}
           aria-haspopup={original ? 'dialog' : undefined} aria-label={(preview ? '预览商品 ' : '查看妙手原始详情，') + productName}><strong>{productName}</strong></button> : <strong>{productName}</strong>}
-        <small>草稿 ID <span>{p.draft_id}</span>{p.listed === false && ' · 已移出采集箱'}</small></div>
+        <small>草稿 ID <span>{p.draft_id}</span></small></div>
     </div></td>
     <td className="col-shop"><span>{p.shop_name || p.shop_id || '—'}</span></td>
-    <td className="col-status"><Status status={running ? 'running' : p.status} />
+    <td className="col-status"><Status status={displayStatus(p)} queuePosition={p.queue_position} />
       {displayError && <small className="row-error" role="status">{displayError}</small>}
       {!displayError && p.stage && running && <small className="row-stage">{p.stage}</small>}
     </td>
@@ -119,23 +151,25 @@ function ProductRow({ p, pendingAction, error, onOpen, onOriginal, onPreview, on
       {(opens || !rerunReplacesRun) && <button className={opens || p.can_rerun ? 'link-btn' : 'run-btn'} disabled={!opens && Boolean(pendingAction)} aria-label={label + '，' + productName}
         onClick={() => opens ? openDetails(p.id) : onRun(p)}>
         {!opens && <Icon name={p.action === 'retry' || p.action === 'check' ? 'sync' : 'play'} size={13} />}
-        {!opens && pendingAction === 'run' ? '提交中' : label}{opens && <Icon name="next" size={13} />}
+        {!opens && pendingAction === 'run' ? '检查中' : label}{opens && <Icon name="next" size={13} />}
       </button>}
-      {extraAction && <button className="text-btn secondary-action" disabled={Boolean(pendingAction)} onClick={() => onRun(p)}>{pendingAction === 'run' ? '提交中' : actionText}</button>}
+      {extraAction && <button className="text-btn secondary-action" disabled={Boolean(pendingAction)} onClick={() => onRun(p)}>{pendingAction === 'run' ? '检查中' : actionText}</button>}
       {!opens && (p.has_result || p.action === 'check') && <button className="text-btn" onClick={() => onOpen(p.id)}>{p.has_result ? '查看结果' : '处理异常'}</button>}
     </div></td>
   </tr>
 }
 
-function App() {
-  const [data, setData] = useState(null)
+export function App({ initialData = null }) {
+  const [data, setData] = useState(initialData)
   const [loadError, setLoadError] = useState('')
-  const [syncError, setSyncError] = useState('')
+  const [syncError, setSyncError] = useRequestError(data?.sync_error)
   const [busySync, setBusySync] = useState(false)
-  const [{ filter, productId }, setSelection] = useState(initialSelection)
+  const [checking, setChecking] = useState(false)
+  const [{ filter, runFilter, productId }, setSelection] = useState(initialSelection)
   const [query, setQuery] = useState('')
   const [opened, setOpened] = useState(null)
   const [pendingActions, setPendingActions] = useState({})
+  const [prompts, setPrompts] = useState([])
   const [rowErrors, setRowErrors] = useState({})
   const timer = useRef()
   const alive = useRef(true)
@@ -150,7 +184,7 @@ function App() {
       if (!alive.current || key !== request.current) return
       setData(d)
       setLoadError('')
-      if (d.syncing || d.items.some(isRunning)) delay = 1500
+      if (d.syncing || d.template_audit?.status === 'running' || d.items.some(p => inCollection(p) && isRunning(p))) delay = 1500
     } catch (e) {
       if (alive.current && key === request.current) setLoadError(e.message)
     } finally {
@@ -162,22 +196,37 @@ function App() {
     refresh()
     return () => { alive.current = false; clearTimeout(timer.current) }
   }, [refresh])
-  function selectFilter(value) {
-    setSelection(current => ({ ...current, filter: value }))
+  function selectFilter(value, nextRunFilter = 'all') {
+    setSelection(current => ({ ...current, filter: value, runFilter: value === 'running' ? nextRunFilter : 'all' }))
   }
   function previewProduct(id) {
     if (filter !== 'completed') document.getElementById('tab-completed')?.focus()
-    setSelection({ filter: 'completed', productId: String(id) })
+    setSelection({ filter: 'completed', runFilter: 'all', productId: String(id) })
   }
   function openExecution(id) { setOpened({ type: 'execution', id }) }
   function openOriginal(row, opener) { setOpened({ type: 'original', id: row.id, row, opener }) }
   async function sync() {
-    if (busySync || data?.syncing) return
+    if (isSyncing || auditBusy) return
     setBusySync(true)
-    setSyncError('')
+    setSyncError(null)
     try { await api('/api/sync', 'POST'); await refresh() }
-    catch (e) { setSyncError(e.message) }
+    catch (e) {
+      setSyncError(e)
+      if (e.status === 409) await refresh()
+    }
     finally { setBusySync(false) }
+  }
+  // Checks for different products may complete together. Show their dialogs
+  // one at a time and retain each product lock until the user responds.
+  function askTemplate(prompt) {
+    // Preflight has already updated the local missing-template count.
+    void refresh()
+    return new Promise(resolve => setPrompts(queue => [...queue, { ...prompt, resolve }]))
+  }
+  function closePrompt(choice) {
+    const current = prompts[0]
+    setPrompts(queue => queue.filter(item => item !== current))
+    current.resolve(choice)
   }
   async function run(product, action = 'run') {
     const id = product.id
@@ -185,32 +234,59 @@ function App() {
     locks.current.add(id)
     setPendingActions(s => ({ ...s, [id]: action }))
     setRowErrors(s => ({ ...s, [id]: '' }))
+    let submitted = false
     try {
-      const payload = action === 'rerun' ? { last_run_at: product.last_run_at ?? null } : {}
-      await api('/api/products/' + encodeURIComponent(id) + '/' + action, 'POST', undefined, payload)
-    }
-    catch (e) { setRowErrors(s => ({ ...s, [id]: e.message })) }
-    finally {
+      submitted = await submitGeneration(product, action, askTemplate)
+      return submitted
+    } catch (e) {
+      if (action === 'regenerate') throw e
+      setRowErrors(s => ({ ...s, [id]: e.message }))
       await refresh()
+    } finally {
+      if (submitted && action !== 'regenerate') await refresh()
       setPendingActions(s => ({ ...s, [id]: null }))
       locks.current.delete(id)
     }
   }
 
-  const items = data?.items || []
+  // A running older backend may still include archived results until it restarts.
+  const items = (data?.items || []).filter(inCollection)
   const term = query.trim().toLowerCase()
-  const shown = items.filter(p => (filter === 'all' || (filter === 'running' ? isRunning(p) : p.status === filter)) &&
-    (!term || [p.title, p.draft_id, p.shop_name, p.shop_id].some(s => String(s ?? '').toLowerCase().includes(term))))
+  const runningItems = items.filter(isRunning)
+  const generatingCount = runningItems.filter(isGenerating).length
+  const queuedCount = runningItems.filter(isQueued).length
+  const filteredItems = items.filter(p => {
+    const matchesTab = filter === 'all'
+      || (filter === 'running'
+        ? isRunning(p) && (runFilter === 'all' || (runFilter === 'queued' ? isQueued(p) : isGenerating(p)))
+        : p.status === filter)
+    return matchesTab && (!term || [p.title, p.draft_id, p.shop_name, p.shop_id].some(s => String(s ?? '').toLowerCase().includes(term)))
+  })
+  const shown = filter === 'running' ? [...filteredItems].sort(compareRunning) : filteredItems
   const completedItems = items.filter(p => p.has_generation)
     .sort((a, b) => (b.generated_at || b.last_run_at || '').localeCompare(a.generated_at || a.last_run_at || ''))
-  const counts = { all: items.length, pending: items.filter(p => p.status === 'pending').length,
-    running: items.filter(isRunning).length, completed: completedItems.length }
+  const audit = data?.template_audit
+  const auditBusy = checking || audit?.status === 'running'
+  const counts = { all: items.length, missing: missingCount(audit) ?? 0,
+    pending: items.filter(p => p.status === 'pending').length,
+    running: runningItems.length, completed: completedItems.length }
   const isSyncing = busySync || data?.syncing
-  const error = loadError || syncError || data?.sync_error
+  const error = loadError || syncError
   const empty = !shown.length
   const initialLoading = !data && !error || isSyncing && !items.length
   const isFiltered = filter !== 'all' || term
   const selected = items.find(p => p.id === opened?.id)
+  const emptyHeading = initialLoading
+    ? '正在读取商品'
+    : error && !items.length
+    ? '暂时无法读取商品'
+    : !term && filter === 'running' && runFilter === 'queued'
+    ? '当前没有排队中的商品'
+    : !term && filter === 'running' && runFilter === 'generating'
+    ? '当前没有正在生成的商品'
+    : isFiltered
+    ? '没有符合条件的商品'
+    : '还没有商品'
   return <>
     <header className="app-bar"><div className="bar-inner">
       <div className="brand"><span className="brand-mark"><Icon name="layers" size={23} /></span>妙手商品工作流</div>
@@ -222,20 +298,54 @@ function App() {
     <main>
       <div className="page-heading">
         <div><div className="collection"><Icon name="box" size={15} />Temu 全托管采集箱</div><h1>商品生成工作台</h1></div>
-        <div className="sync-area"><button className="sync-btn" onClick={sync} disabled={isSyncing}><Icon name="sync" size={16} className={isSyncing ? 'spin' : ''} />{isSyncing ? '正在同步' : '刷新商品'}</button>
+        <div className="sync-area"><button className="sync-btn" onClick={sync} disabled={isSyncing || auditBusy}
+          title={auditBusy ? '模板检查完成后可刷新商品' : undefined}>
+          <Icon name="sync" size={16} className={isSyncing ? 'spin' : ''} />{isSyncing ? '正在同步' : '刷新商品'}</button>
           <small>上次同步　{formatTime(data?.synced_at)}</small></div>
       </div>
       {error && (filter !== 'completed' || !loadError) && <div className="notice warn" role="alert"><Icon name="info" size={17} /><span>{error}</span></div>}
       {data?.mode === 'live' && data.coze_ready === false && <CozeSetup envManaged={data.coze_env_managed} onSaved={refresh} />}
-      <StatusTabs selected={filter} counts={data ? counts : null} onChange={selectFilter} />
+      <StatusTabs selected={filter} counts={data ? counts : { missing: 0 }}
+        queueBreakdown={{ generating: generatingCount, queued: queuedCount }} onChange={selectFilter} />
       <div role="tabpanel" id="status-panel" aria-labelledby={'tab-' + filter}>
         {filter === 'completed'
           ? <ResultsPage items={completedItems} loading={initialLoading} error={loadError}
               productId={productId} onSelectProduct={previewProduct} onOpenDetails={openExecution}
               pendingActions={pendingActions} rowErrors={rowErrors} onRun={run}
               onGoToProducts={() => selectFilter('all')} onChanged={refresh} />
+          : filter === 'missing'
+          ? <MissingTemplates audit={audit} live={data?.mode === 'live'} syncing={initialLoading || isSyncing}
+              onChanged={refresh}
+              checking={checking} setChecking={setChecking} />
           : <section className="ledger" aria-labelledby="list-title">
-            <div className="ledger-head"><div className="list-title"><h2 id="list-title">商品列表</h2><span>{shown.length.toLocaleString('zh-CN')} 件</span></div>
+            <div className="ledger-head">
+              <div className="ledger-title-area">
+                <div className="list-title"><h2 id="list-title">商品列表</h2><span>{shown.length.toLocaleString('zh-CN')} 件</span></div>
+                {filter === 'running' && counts.running > 0 && <div className="run-subfilters" role="group" aria-label="筛选生成与排队状态">
+                  {[
+                    { value: 'all', label: '全部', count: counts.running },
+                    { value: 'generating', label: '生成中', count: generatingCount, tone: 'running' },
+                    { value: 'queued', label: '排队中', count: queuedCount, tone: 'queued' },
+                  ].map(option => <button type="button" key={option.value}
+                    className={'subfilter-btn' + (option.tone ? ' ' + option.tone : '')}
+                    aria-pressed={runFilter === option.value}
+                    onClick={() => selectFilter('running', option.value)}>
+                    {option.tone && <i aria-hidden="true" />}
+                    {option.label}
+                    <span>{option.count.toLocaleString('zh-CN')}</span>
+                  </button>)}
+                </div>}
+                {filter === 'all' && counts.running > 0 && <div className="queue-shortcuts" aria-label="当前执行状态概览">
+                  {generatingCount > 0 && <button type="button" className="shortcut-chip running"
+                    onClick={() => selectFilter('running', 'generating')}>
+                    <i aria-hidden="true" />生成中 <b>{generatingCount.toLocaleString('zh-CN')}</b>
+                  </button>}
+                  {queuedCount > 0 && <button type="button" className="shortcut-chip queued"
+                    onClick={() => selectFilter('running', 'queued')}>
+                    <i aria-hidden="true" />排队中 <b>{queuedCount.toLocaleString('zh-CN')}</b>
+                  </button>}
+                </div>}
+              </div>
               <label className="search"><Icon name="search" size={16} /><input value={query} onChange={e => setQuery(e.target.value)} type="search"
                 placeholder="搜索商品名称或 ID" aria-label="搜索商品名称、店铺或草稿 ID" /></label>
             </div>
@@ -244,17 +354,23 @@ function App() {
               <tbody>{shown.map(p => <ProductRow key={p.id} p={p} pendingAction={pendingActions[p.id]} error={rowErrors[p.id]} onPreview={previewProduct} onOpen={openExecution} onOriginal={openOriginal} onRun={run} />)}</tbody>
             </table>}
             {empty && <div className="empty" role="status"><div className="empty-symbol"><Icon name={initialLoading ? 'sync' : isFiltered ? 'search' : 'box'} size={26} className={initialLoading ? 'spin' : ''} /></div>
-              <h3>{initialLoading ? '正在读取商品' : error && !items.length ? '暂时无法读取商品' : isFiltered ? '没有符合条件的商品' : '还没有商品'}</h3>
+              <h3>{emptyHeading}</h3>
               {!initialLoading && (isFiltered
-                ? <button className="text-btn" onClick={() => { selectFilter(term ? filter : 'all'); setQuery('') }}>{term ? '清除搜索' : '查看全部商品'}</button>
+                ? <button className="text-btn" onClick={() => {
+                    if (term) { setQuery(''); return }
+                    if (filter === 'running' && runFilter !== 'all' && counts.running > 0) { selectFilter('running', 'all'); return }
+                    selectFilter('all')
+                  }}>{term ? '清除搜索' : filter === 'running' && runFilter !== 'all' && counts.running > 0 ? '查看全部进行中' : '查看全部商品'}</button>
                 : <p>点击「刷新商品」，读取采集箱中的店铺草稿。</p>)}
             </div>}
           </section>}
       </div>
     </main>
-    {opened?.type === 'execution' && <ProductDrawer key={opened.id} id={opened.id} row={selected} onChanged={refresh} onClose={() => setOpened(null)} />}
+    {opened?.type === 'execution' && <ProductDrawer key={opened.id} id={opened.id} row={selected} onChanged={refresh}
+      pendingAction={pendingActions[opened.id]} onRun={run} onClose={() => setOpened(null)} />}
     {opened?.type === 'original' && <OriginalDrawer key={opened.id} row={selected || opened.row} opener={opened.opener} onClose={() => setOpened(null)} />}
+    {prompts.length > 0 && <TemplatePrompt key={prompts[0].product.id} prompt={prompts[0]} onClose={closePrompt} onChanged={refresh} />}
   </>
 }
 
-createRoot(document.getElementById('root')).render(<App />)
+if (!import.meta.env.SSR) createRoot(document.getElementById('root')).render(<App />)

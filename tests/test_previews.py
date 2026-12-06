@@ -37,6 +37,36 @@ class GenerationPreviews(unittest.TestCase):
         rules["requiredSizeTemplate"] = False
         self.assertEqual(required_chart_error(result, {}, rules), "")
 
+    def test_unsupported_template_passes_required_chart_error_and_exposes_size_reference_images(self):
+        rules = {"requiredSizeChart": True, "requiredSizeTemplate": False,
+                 "sizeChartTemplate": {"status": "unsupported"}}
+        self.assertEqual(required_chart_error({"size_chart": {"generation_complete": False, "rows": []}}, {}, rules), "")
+        self.assertEqual(required_chart_error({}, {}, rules), "")
+
+        main_img = "https://example.com/main-size.jpg"
+        detail_img = "https://example.com/detail-size.jpg"
+        before = {"imgUrls": [main_img, "https://example.com/2.jpg", "https://example.com/3.jpg",
+                              "https://example.com/4.jpg", "https://example.com/5.jpg"]}
+        raw = {
+            "image_tasks": [{"role": "主图", "source_url": main_img, "image_report": {"kind": "size_chart"}}],
+            "size_chart": {
+                "status": "已生成尺码表", "required": True, "template_required": False,
+                "generation_complete": True, "ready_for_writeback": False,
+                "observations": [
+                    {"source": "image", "url": detail_img},
+                    {"source": "image", "url": detail_img},
+                    {"source": "text", "url": "https://example.com/ignored-text.jpg"},
+                ],
+                "size_rows": [{"size": "小号", "cells": [{"field": "长度", "mm": 350}]}],
+            },
+        }
+        view = preview_result(raw, before, None, "1", "2")
+        self.assertIs(view["size_chart"]["template_required"], False)
+        self.assertEqual(view["size_chart"]["reference_images"], [
+            {"url": main_img, "in_main_images": True},
+            {"url": detail_img, "in_main_images": False},
+        ])
+
     def test_reused_native_chart_checks_each_rows_required_element_ids(self):
         rules = {"requiredSizeChart": True, "sizeChartTemplate": {"status": "selected", "sizeTemplateId": "22",
                  "columns": [{"id": 9, "name": "净重", "necessary": True}]}}

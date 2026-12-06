@@ -149,3 +149,17 @@ test('contradicts a model that guesses units or relabels explicitly packaged dim
     assert.match(report.issues.join(' '),new RegExp(expected));
   }
 });
+test('skips text and image search when Miaoshou marks category unsupported for size templates', async () => {
+  const p = input('<p>尺寸 22cm</p><img src="https://i.example/detail.jpg">');
+  p.rules = {requiredSizeChart: true, requiredSizeTemplate: false,
+    sizeChartTemplate: {status: 'unsupported', reason: '该类目在妙手不支持尺码表模板'}};
+  const out = await read(p);
+  assert.equal(out.text_route, 'skip');
+  assert.deepEqual(out.image_tasks, []);
+  assert.equal(JSON.parse(out.context).unsupported_template, true);
+  // Existing draft chart or requiredSizeTemplate=true must not skip.
+  p.rules.requiredSizeTemplate = true;
+  const requiredOut = await read(p);
+  assert.equal(requiredOut.text_route, 'read');
+  assert.ok(requiredOut.image_tasks.length > 0);
+});

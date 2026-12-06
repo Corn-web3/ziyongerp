@@ -103,6 +103,11 @@
   font-size: 12px;
 }
 
+.results-pending.queued {
+  background: #fdf4e5;
+  color: #8c5218;
+}
+
 .results-preview-state { justify-content: center; min-height: 170px; color: var(--muted); font-size: 13px; }
 .results-blank.empty h2 { font-size: 17px; }
 .results-blank.empty p { max-width: 44em; overflow-wrap: anywhere; }

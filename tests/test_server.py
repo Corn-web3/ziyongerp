@@ -58,6 +58,25 @@ class ServerTests(unittest.TestCase):
                                       origin="https://example.org")[0], 403)
         self.assertFalse(self.token_path.exists())
 
+    def test_template_actions_require_local_posts(self):
+        self.app.recheck_templates = Mock()
+        self.app.open_editor = Mock(return_value={"opened": True, "selected": True})
+        path = "/api/template-audit"
+        self.assertEqual(self.request("POST", path, {"cid": "1"})[0], 400)
+        self.assertEqual(self.request("POST", path, {}), (202, {"accepted": True}))
+        self.app.recheck_templates.assert_called_once_with()
+        for bad in ({"refresh_categories": True}, {"refresh_all": 1}, {"refresh_all": "false"}, []):
+            self.assertEqual(self.request("POST", path, bad)[0], 400)
+        options = {"refresh_all": True, "refresh_categories": True}
+        self.assertEqual(self.request("POST", path, options)[0], 202)
+        self.app.recheck_templates.assert_called_with(**options)
+        body = {"cid": "40284"}
+        self.assertEqual(self.request("GET", path + "/open")[0], 404)
+        self.assertEqual(self.request("POST", path + "/open", body, origin="https://example.org")[0], 403)
+        self.app.open_editor.assert_not_called()
+        self.assertEqual(self.request("POST", path + "/open", body), (200, {"opened": True, "selected": True}))
+        self.app.open_editor.assert_called_once_with(body)
+
     def test_original_draft_route_is_read_only(self):
         uid = "a" * 32
         draft = {"shopId": "123", "detailId": "456", "title": "原商品"}
@@ -69,6 +88,21 @@ class ServerTests(unittest.TestCase):
         self.app.original.assert_called_once_with(uid)
         self.app.run.assert_not_called()
 
+    def test_conflicting_requests_and_browser_failure_have_distinct_responses(self):
+        from backend.workbench import RequestError
+        path = "/api/template-audit"
+        self.app.recheck_templates = Mock(return_value=False)
+        self.assertEqual(self.request("POST", path, {}), (200, {"accepted": False, "up_to_date": True}))
+        conflict = RequestError("请稍后再试", 409)
+        self.app.recheck_templates.side_effect = conflict
+        self.app.sync = Mock(side_effect=conflict)
+        self.app.open_editor = Mock(side_effect=conflict)
+        for route, body in ((path, {"refresh_all": True}), ("/api/sync", {}), (path + "/open", {"cid": "1"})):
+            self.assertEqual(self.request("POST", route, body), (409, {"error": "请稍后再试"}))
+        self.app.open_editor.side_effect = RequestError("无法打开", 502, code="template_editor_unavailable")
+        self.assertEqual(self.request("POST", path + "/open", {"cid": "1"}),
+                         (502, {"error": "无法打开", "code": "template_editor_unavailable"}))
+
     def test_rerun_submits_the_displayed_attempt_to_a_separate_endpoint(self):
         uid = "a" * 32
         self.app.rerun = Mock(return_value={"job_status": "running"})
@@ -77,6 +111,23 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(self.request("GET", path)[0], 404)
         self.assertEqual(self.request("POST", path, body), (202, {"job_status": "running"}))
         self.app.rerun.assert_called_once_with(uid, body)
+
+    def test_generation_preflight_can_request_creation_or_selection_before_dispatch(self):
+        from backend.workbench import RequestError
+        uid = "a" * 32
+        path = f"/api/products/{uid}/run"
+        template = {"cid": "3", "category_name": "宠物窝", "category_path": "宠物用品 > 宠物窝"}
+        self.app.run = Mock()
+        for code in ("size_template_missing", "size_template_choice"):
+            self.app.run.side_effect = RequestError("请确认模板", 409, code=code, template=template)
+            self.assertEqual(self.request("POST", path, {}),
+                             (409, {"code": code, "error": "请确认模板", "template": template}))
+        self.app.run.side_effect = None
+        self.app.run.return_value = {"job_status": "running"}
+        choice = {"template_choice": {"cid": "3", "sizeTemplateId": "4", "sizeTemplateSource": "erp"}}
+        self.assertEqual(self.request("POST", path, choice)[0], 202)
+        self.app.run.assert_called_with(uid, choice)
+        self.assertEqual(self.request("POST", path, {**choice, "skip": True})[0], 400)
 
     def test_writeback_route_preserves_business_receipt_and_error(self):
         from backend.workbench import RequestError

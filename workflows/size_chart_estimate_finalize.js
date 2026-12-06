@@ -12,6 +12,19 @@ async function main({params}) {
     if (ctx.required && ctx.existing) chart.generation_complete = true;
     return {size_chart:JSON.stringify(chart)};
   }
+  if (ctx.template_unsupported) {
+    chart.required = ctx.required;
+    chart.template_required = false;
+    chart.generation_complete = true;
+    chart.ready_for_writeback = false;
+    chart.rows = [];
+    chart.size_rows = [];
+    chart.status = "类目不支持尺码模板";
+    chart.issues = [];
+    chart.writeback_issues = [ctx.template_reason || "该类目在妙手不支持尺码表模板，回传将跳过尺码表；发布前请确认轮播图包含尺寸图。"];
+    chart.estimation = {mode:"skipped",estimated_cells:0,reported_cells:0};
+    return {size_chart:JSON.stringify(chart)};
+  }
   const list = a => Array.isArray(a) ? a : [];
   const clean = x => typeof x === "string" ? x.trim() : "";
   const report = read(params.estimate);
@@ -62,8 +75,9 @@ async function main({params}) {
     const m = /^(?:(\d*)X)?([LS])$/.exec(size);
     return m ? (m[2] === "L" ? 1 : -1)*(1+(m[1] === undefined ? 0 : Number(m[1] || 1))) : null;
   }
+  const garmentPattern = /礼服|婚纱|燕尾服|犬衣|猫衣|狗衣|狗狗?衣服|猫咪?衣服|宠物衣服?|狗狗?服装|猫咪?服装|宠物服装?|宠物服(?!务)|狗服饰|猫服饰|宠物服饰|变装|狗西装|猫西装|宠物西装|(?:春|夏|秋|冬|秋冬|春夏|新年|圣诞|唐|亲子)装(?![饰扮备配箱包袋])|棉衣|冲锋衣|卫衣|毛衣|雨衣|雨披|救生衣|游泳衣|睡衣|防晒衣|外套|夹克|马甲|四脚衣|两脚衣|连衣裙|连体裙|胸背|背心/i;
   // Only grade a recognized garment from complete, same-product rows. Never infer a SKU or use packaging data.
-  if (usedVision && visual && ctx.scope === "商品" && /礼服|犬衣|服装|宠物.*衣|胸背|背心/.test(ctx.title + ctx.category)) {
+  if (usedVision && visual && ctx.scope === "商品" && garmentPattern.test(ctx.title + ctx.category)) {
     const seeds = sizes.filter(s => sizeRank(s) !== null && fields.length && fields.every(f => {
       const k = JSON.stringify([s,f]);
       return anchors.has(k) || (!duplicate.has(k) && suggested.has(k));
@@ -130,9 +144,8 @@ async function main({params}) {
   chart.status = ready ? "可生成尺码表" : complete && ctx.required ? "已生成尺码表" : "待核实";
   chart.discovery_issues = chart.discovery_issues || chart.issues || [];
   chart.issues = ctx.required ? issues : [...issues,...bindingIssues];
-  if (ctx.required && !complete && (finalAttempt || ctx.route === "complete")) {
-    throw Error("必填尺码表生成失败：" + (issues.join("；") || "未获得完整的商品测量行"));
-  }
+  // Do not throw on incomplete required charts: preserve titles/images/attributes/SKUs so the
+  // workbench can repair only the missing size cells via Temu_Size_Chart_Repair instead of 5000.
   chart.estimation = {mode:usedVision ? "vision" : ctx.route === "text" || finalAttempt ? "text" : "sources",
     estimated_cells:inferred,reported_cells:rows.reduce((sum,r) => sum+r.cells.length,0)-inferred,
     ...(visual && usedVision ? {visual_evidence:visual} : {}),

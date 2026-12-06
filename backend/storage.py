@@ -42,6 +42,9 @@ class Store:
                 );
                 CREATE INDEX IF NOT EXISTS products_list ON products(scope, listed, list_order);
                 CREATE TABLE IF NOT EXISTS syncs (scope TEXT PRIMARY KEY, synced_at TEXT NOT NULL);
+                CREATE TABLE IF NOT EXISTS template_indexes (
+                    scope TEXT PRIMARY KEY, data_json TEXT NOT NULL
+                );
                 CREATE TABLE IF NOT EXISTS size_template_preferences (
                     scope TEXT NOT NULL, shop_id TEXT NOT NULL, category_id TEXT NOT NULL,
                     template_id TEXT NOT NULL, template_source TEXT NOT NULL,
@@ -66,6 +69,8 @@ class Store:
                 db.execute("ALTER TABLE generated_results ADD COLUMN attribute_review_json TEXT")
             if "price_bases_json" not in result_columns:
                 db.execute("ALTER TABLE generated_results ADD COLUMN price_bases_json TEXT")
+            if "template_choice_json" not in result_columns:
+                db.execute("ALTER TABLE generated_results ADD COLUMN template_choice_json TEXT")
             db.execute("""CREATE TABLE IF NOT EXISTS manual_writebacks (
                 product_id TEXT PRIMARY KEY REFERENCES products(id), generation_id TEXT NOT NULL,
                 attempt_id TEXT NOT NULL, status TEXT NOT NULL, message TEXT NOT NULL, updated_at TEXT NOT NULL,
@@ -105,6 +110,37 @@ class Store:
         finally:
             db.close()
 
+    def template_index(self, scope):
+        from .template_audit import empty_index, remember_product
+
+        with self.transaction() as db:
+            cached = db.execute("SELECT data_json FROM template_indexes WHERE scope=?", (scope,)).fetchone()
+            if cached:
+                return json.loads(cached[0])
+            # One-time upgrade. Never replay old generations over a newer manual check.
+            index = empty_index()
+            for row in db.execute("""
+                SELECT category_id,template_id,template_source FROM size_template_preferences WHERE scope=?
+            """, (scope,)):
+                index["templates"].setdefault(row["category_id"], []).append(
+                    dict(id=row["template_id"], source=row["template_source"], name=""))
+            for row in db.execute("""
+                SELECT p.shop_id,p.draft_id,coalesce(p.before_json,g.before_json) AS draft,p.input_json
+                FROM products p LEFT JOIN generated_results g ON g.product_id=p.id
+                WHERE p.scope=? AND p.listed=1 ORDER BY p.last_run_at
+            """, (scope,)):
+                payload = json.loads(row["input_json"] or "null") or {}
+                detail = json.loads(row["draft"] or "null") or payload.get("detail") or {}
+                same_category = str((payload.get("detail") or {}).get("cid")) == str(detail.get("cid"))
+                rules = payload.get("rules") if same_category else {}
+                remember_product(index, row["shop_id"], row["draft_id"], detail, rules or {})
+            db.execute("INSERT INTO template_indexes VALUES (?,?)", (scope, encode(index)))
+            return index
+
+    def save_template_index(self, scope, index):
+        with self.transaction() as db:
+            db.execute("INSERT OR REPLACE INTO template_indexes VALUES (?,?)", (scope, encode(index)))
+
     def synchronize(self, scope, rows):
         with self.transaction() as db:
             db.execute("UPDATE products SET listed=0 WHERE scope=?", (scope,))
@@ -130,21 +166,25 @@ class Store:
         fields = ("id", "shop_id", "draft_id", "shop_name", "title", "image_url",
                   "stage", "error", "last_run_at", "action", "generated_at")
         generated = bool(row["has_generation"])
-        status = "completed" if generated else "running" if row["status"] == "running" else "pending"
+        running = row["status"] == "running"
+        status = "completed" if generated else "running" if running else "pending"
+        phase = (row["phase"] or "") if running else ""
+        run_state = ("queued" if phase == "queued" else "generating") if running else None
         return {**{k: row[k] for k in fields}, "listed": bool(row["listed"]),
-                "status": status, "job_status": row["status"], "has_generation": generated,
+                "status": status, "job_status": row["status"], "phase": phase,
+                "run_state": run_state, "queue_position": None, "has_generation": generated,
                 "has_result": generated or bool(row["has_result"]), "can_rerun": Store.can_rerun(row)}
 
     def listing(self, scope):
         with self.transaction() as db:
             rows = db.execute("""
                 SELECT id,shop_id,draft_id,shop_name,title,image_url,status,stage,error,last_run_at,
-                       listed,action,view_json IS NOT NULL AS has_result,
+                       listed,action,phase,view_json IS NOT NULL AS has_result,
                        g.product_id IS NOT NULL AS has_generation,g.returned_at AS generated_at,
                        EXISTS(SELECT 1 FROM manual_writebacks WHERE product_id=p.id AND status='running') AS write_in_progress
                 FROM products p LEFT JOIN generated_results g ON g.product_id=p.id
-                WHERE scope=? AND (listed=1 OR status='running' OR g.product_id IS NOT NULL)
-                ORDER BY listed DESC,list_order,id
+                WHERE p.scope=? AND p.listed=1
+                ORDER BY p.list_order,p.id
             """, (scope,)).fetchall()
             sync = db.execute("SELECT synced_at FROM syncs WHERE scope=?", (scope,)).fetchone()
         return [self.public(row) for row in rows], sync[0] if sync else None
@@ -156,7 +196,7 @@ class Store:
                    g.product_id IS NOT NULL AS has_generation,g.returned_at AS generated_at,
                    g.raw_json AS generated_raw,g.before_json AS generated_before,
                    g.verification_json AS generated_verification,g.generation_id,g.attribute_review_json,
-                   g.price_bases_json,w.approved_attributes_json,
+                   g.price_bases_json,g.template_choice_json,w.approved_attributes_json,
                    w.status AS write_status,w.message AS write_message,w.updated_at AS write_time,
                    EXISTS(SELECT 1 FROM manual_writebacks WHERE product_id=p.id AND status='running') AS write_in_progress
             FROM products p LEFT JOIN generated_results g ON g.product_id=p.id
@@ -231,7 +271,8 @@ class Store:
             db.execute("UPDATE products SET raw_json=? WHERE id=? AND raw_json=?",
                        (updated, uid, row["raw_json"]))
 
-    def finish_writeback(self, uid, attempt, status, message, *, applied_prices=None, saved_template=None):
+    def finish_writeback(self, uid, attempt, status, message, *, applied_prices=None, saved_template=None,
+                         template_index=None):
         if status not in ("success", "failed", "unknown"):
             raise ValueError("无效的回传状态")
         updated_at = now()
@@ -252,9 +293,15 @@ class Store:
                     ON CONFLICT (scope, shop_id, category_id) DO UPDATE SET
                         template_id=excluded.template_id, template_source=excluded.template_source
                 """, (category, template_id, source, uid))
+            if template_index is not None:
+                db.execute("""
+                    INSERT OR REPLACE INTO template_indexes (scope, data_json)
+                    SELECT scope, ? FROM products WHERE id=?
+                """, (encode(template_index), uid))
         return dict(status=status, message=message, updated_at=updated_at)
 
-    def received(self, uid, job, raw, before, shop, draft, *, attribute_review=None, price_bases=None):
+    def received(self, uid, job, raw, before, shop, draft, *, attribute_review=None, price_bases=None,
+                 template_choice=None):
         """Commit the worker response and its preview together before any read-back."""
         response = encode(raw)
         with self.transaction() as db:
@@ -265,11 +312,13 @@ class Store:
             if updated.rowcount and matches_product(raw, before, shop, draft):
                 db.execute("""
                     INSERT OR REPLACE INTO generated_results
-                        (product_id,returned_at,raw_json,before_json,verification_json,generation_id,attribute_review_json,price_bases_json)
-                    VALUES(?,?,?,?,NULL,?,?,?)
+                        (product_id,returned_at,raw_json,before_json,verification_json,generation_id,
+                         attribute_review_json,price_bases_json,template_choice_json)
+                    VALUES(?,?,?,?,NULL,?,?,?,?)
                 """, (uid, now(), response, encode(before), job,
                       encode(attribute_review) if attribute_review is not None else None,
-                      encode(price_bases) if price_bases else None))
+                      encode(price_bases) if price_bases else None,
+                      encode(template_choice) if template_choice is not None else None))
 
     def claim(self, uid, scope, job, expected_action=None):
         with self.transaction() as db:

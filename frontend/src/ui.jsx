@@ -1,6 +1,8 @@
 import React from 'react'
 
 const paths = {
+  template: ['M13 3H5v18h14V9z M13 3v6h6 M9 14h6 M12 11v6'],
+  external: ['M14 4h6v6 M20 4 10 14 M10 5H5v14h14v-5'],
   layers: ['M4 8.5 12 4l8 4.5-8 4.5z', 'm4 12 8 4.5 8-4.5', 'm4 15.5 8 4.5 8-4.5'],
   grid: ['M3.5 3.5h6.8v6.8H3.5z M13.7 3.5h6.8v6.8h-6.8z M3.5 13.7h6.8v6.8H3.5z M13.7 13.7h6.8v6.8h-6.8z'],
   box: ['m3 7.4 9-5 9 5v9.2l-9 5-9-5z', 'm3 7.4 9 5 9-5 M12 12.4v9 M7.6 4.9l9 5'],
@@ -32,15 +34,35 @@ export const statuses = {
   completed: { label: 'AI 已完成', icon: 'circled' },
 }
 
-export function Status({ status }) {
-  return <span className={'status ' + status}><i />{statuses[status]?.label || '未生成'}</span>
+const statusBadges = {
+  ...statuses,
+  queued: { label: '排队中', icon: 'clock' },
+}
+
+const queuedStages = new Set(['等候处理', '等候重新生成', '排队等待扣子空闲'])
+
+export const isRunning = product => product?.job_status === 'running'
+export const isQueued = product => isRunning(product) && (
+  product.run_state === 'queued'
+  || (product.run_state == null && (product.phase === 'queued' || queuedStages.has(product.stage)))
+)
+export const isGenerating = product => isRunning(product) && !isQueued(product)
+export const displayStatus = product => isRunning(product)
+  ? (isQueued(product) ? 'queued' : 'running')
+  : product?.status
+
+export function Status({ status, queuePosition }) {
+  const key = status || 'pending'
+  const badge = <span className={'status ' + key}><i />{statusBadges[key]?.label || '未生成'}</span>
+  if (key !== 'queued' || queuePosition == null) return badge
+  return <span className="status-group">{badge}<span className="queue-order">第 {queuePosition} 位</span></span>
 }
 
 export function RerunButton({ product, pendingAction, onSubmit }) {
   if (!product.can_rerun) return null
   return <button type="button" className="run-btn" disabled={Boolean(pendingAction)}
     aria-label={'重新执行，' + (product.title || product.draft_id)} onClick={() => onSubmit(product, 'rerun')}>
-    <Icon name="sync" size={13} />{pendingAction === 'rerun' ? '提交中' : '重新执行'}
+    <Icon name="sync" size={13} />{pendingAction === 'rerun' ? '检查中' : '重新执行'}
   </button>
 }
 
@@ -70,16 +92,17 @@ export function ProductImage({ url, title }) {
   </span>
 }
 
-export async function api(path, method = 'GET', signal, payload = {}) {
-  const response = await fetch(path, method === 'GET' ? { signal, cache: 'no-store' } : {
-    method, signal, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload),
-  })
-  const body = await response.json().catch(() => ({}))
-  if (!response.ok) {
-    const error = new Error(body.error || body.detail || '请求未成功，请稍后再试。')
-    error.status = response.status
-    error.responseBody = body
-    throw error
-  }
-  return body
+// Conflicts describe a transient state in another request or tab. Do not let
+// those notices hide its eventual result or remain after the operation ends.
+export function useRequestError(serverError) {
+  const [error, setError] = React.useState(null)
+  React.useEffect(() => {
+    if (error?.status !== 409) return
+    const timer = setTimeout(() => setError(null), 5000)
+    return () => clearTimeout(timer)
+  }, [error])
+  const message = error?.status === 409 ? serverError || error.message : error?.message || serverError
+  return [message, setError]
 }
+
+export { api } from './api'

@@ -2,7 +2,8 @@ from copy import deepcopy
 import unittest
 from unittest.mock import Mock, patch
 
-from backend.miaoshou import Miaoshou, MiaoshouError, SAVE, SIZE_TEMPLATES, SIZE_TEMPLATE_DETAIL
+from backend.miaoshou import (Miaoshou, MiaoshouError, MiaoshouMissingTemplate, MiaoshouWriteUncertain,
+                              SAVE, SIZE_TEMPLATES, SIZE_TEMPLATE_DETAIL)
 from backend.results import generation_preview
 
 
@@ -33,7 +34,7 @@ class SizeChartReturnTests(unittest.TestCase):
         self.calls = []
         self.saved = None
 
-    def save(self, prepare_only=False):
+    def save(self, prepare_only=False, *, receipt=None, save_error=None):
         def call(endpoint, body):
             self.calls.append(endpoint)
             if endpoint == SIZE_TEMPLATES:
@@ -50,13 +51,43 @@ class SizeChartReturnTests(unittest.TestCase):
                     definition["sizeCharts"].update(elementIds=[29], elementIdAndIsRangeMap={"29": False})
                 return definition
             self.assertEqual(endpoint, SAVE)
+            if save_error:
+                raise save_error
             self.saved = body["shopCollectItemInfo"]
 
         with patch.object(self.client, "unpublished"), patch.object(self.client, "detail", return_value=self.current), \
                 patch.object(self.client, "_call", side_effect=call):
             if prepare_only:
                 return self.client.prepare_return("1", "2", self.before, self.report)
-            self.client.return_generated("1", "2", self.before, self.report)
+            self.client.return_generated("1", "2", self.before, self.report, template_receipt=receipt)
+
+    def test_receipt_only_records_server_verified_template_after_a_confirmed_save(self):
+        self.catalog["sizeTemplateList"][0]["name"] = "胸围表"
+        self.report["size_chart"]["name"] = "模型给出的名称"
+        receipt = {}
+        with self.assertRaises(MiaoshouWriteUncertain):
+            self.save(receipt=receipt, save_error=MiaoshouWriteUncertain("回执未知"))
+        self.assertEqual(receipt, {})
+        self.save(receipt=receipt)
+        self.assertEqual(receipt, {"cid": "3", "requiredSizeTemplate": None,
+                                   "sizeChartTemplate": {"status": "selected", "sizeTemplateId": "5",
+                                                         "sizeTemplateSource": "erp", "name": "胸围表"}})
+        self.report = {"size_chart": {"rows": [], "sizeTemplateId": "99", "catalogEmpty": True}}
+        receipt = {}
+        self.calls.clear()
+        self.save(receipt=receipt)
+        self.assertEqual(self.calls, [SAVE])
+        self.assertEqual(receipt, {})
+
+    def test_malformed_catalog_cannot_skip_optional_templates_or_save(self):
+        self.client.category_rules.return_value = {"requiredSizeChart": True, "requiredSizeTemplate": False}
+        for self.catalog in (None, {}, {"sizeTemplateList": None}, {"sizeTemplateList": "[]"}):
+            receipt = {}
+            with self.subTest(catalog=self.catalog), self.assertRaisesRegex(MiaoshouError, "列表格式异常") as caught:
+                self.save(receipt=receipt)
+            self.assertNotIsInstance(caught.exception, MiaoshouMissingTemplate)
+            self.assertEqual(receipt, {})
+        self.assertNotIn(SAVE, self.calls)
 
     def test_prepare_returns_the_actual_post_body_without_saving(self):
         body = self.save(prepare_only=True)

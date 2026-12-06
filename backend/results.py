@@ -211,8 +211,9 @@ def native_size_charts(result):
 def populated_native_chart(charts, *, template=None):
     """Miaoshou can return an empty template shell before the first size row is filled."""
     tables = _list(charts)
-    required_ids = {str(col["id"]) for col in _list(_mapping(template).get("columns"))
-                    if isinstance(col, dict) and col.get("necessary") and col.get("id")}
+    template_cols = [col for col in _list(_mapping(template).get("columns"))
+                     if isinstance(col, dict) and col.get("id")]
+    required_ids = {str(col["id"]) for col in template_cols if col.get("necessary")}
     for chart in tables:
         chart = _mapping(chart)
         if template and any(chart.get(key) and str(chart[key]) != str(template[key])
@@ -253,14 +254,17 @@ def required_chart_error(result, before, rules=None):
     chart = _mapping(_mapping(result).get("size_chart"))
     if rules.get("requiredSizeChart") is not True and chart.get("required") is not True:
         return ""
+    snapshot = _mapping(rules.get("sizeChartTemplate"))
+    selected = snapshot if snapshot.get("status") == "selected" else None
+    native = native_size_charts(result)
+    if (rules.get("requiredSizeTemplate") is False and snapshot.get("status") == "unsupported"
+            and not native and not _mapping(before).get("sizeCharts") and not _mapping(before).get("sizeTemplateId")):
+        return ""
     if "generation_complete" in chart and chart["generation_complete"] is not True:
         issues = [item for item in _list(chart.get("issues")) if isinstance(item, str) and item.strip()]
         if issues:
             return "必填尺码表尚未补齐。" + "；".join(issues[:3])
         return "扣子返回的必填尺码表尚未生成完整，请重新生成。"
-    snapshot = _mapping(rules.get("sizeChartTemplate"))
-    selected = snapshot if snapshot.get("status") == "selected" else None
-    native = native_size_charts(result)
     if native:
         return "" if populated_native_chart(native, template=selected) else "扣子拟回传的妙手尺码表缺少尺码行或模板必填值，请重新生成。"
     if chart.get("status") == "沿用妙手已有尺码表":
@@ -288,9 +292,12 @@ def required_chart_error(result, before, rules=None):
                for key in ("sizeTemplateId", "sizeTemplateSource")):
             return "扣子返回的尺码模板与本次妙手所选模板不一致，请重新执行。"
         rows = chart.get("rows")
+        size_rows = chart.get("size_rows")
+        autofill_active = _mapping(rules.get("saleSizeAutofill")).get("status") == "autofill"
+        product_level = (not rows) or (autofill_active and bool(size_rows))
         try:
-            mapped_size_items(rows or chart.get("size_rows"), _mapping(before), selected,
-                              selected["columns"], product_level=not rows)
+            mapped_size_items(size_rows if product_level and size_rows else rows, _mapping(before), selected,
+                              selected["columns"], product_level=product_level)
         except ValueError as exc:
             return str(exc)
         except (AttributeError, KeyError, TypeError):
@@ -303,6 +310,29 @@ def required_chart_error(result, before, rules=None):
                     all(valid_size_cell(cell) for cell in row["cells"]) for row in rows):
         return ""
     return "妙手要求填写尺码表，扣子未返回完整的尺码行和测量值，请重新生成。"
+
+
+def _size_reference_images(result, main_images):
+    main_urls = {url for entry in _list(main_images) for url in (entry.get("url"), entry.get("original")) if url}
+    urls = []
+    seen = set()
+
+    def add(value):
+        url = _original_url(value)
+        if url and url not in seen:
+            seen.add(url)
+            urls.append({"url": url, "in_main_images": url in main_urls})
+
+    for task in _list(_mapping(result).get("image_tasks")):
+        task = _mapping(task)
+        report = _mapping(task.get("image_report"))
+        if report.get("kind") == "size_chart":
+            add(task.get("source_url") or report.get("source_image"))
+    for obs in _list(_at(result, ("size_chart", "observations"))):
+        obs = _mapping(obs)
+        if obs.get("source") == "image":
+            add(obs.get("url"))
+    return urls
 
 
 def generation_preview(result, before):
@@ -333,16 +363,19 @@ def generation_preview(result, before):
             chart_status = "沿用妙手已有尺码表"
             chart_rows = [item for table in before["sizeCharts"] for item in table["sizeItems"]]
     images = _image_previews(result, sku_names)
+    main_images = result_image_gallery(result, before, previews=images)
     return {
         "outcome": "review", "message": "已生成建议，需复核", "changes": [], "titles": titles,
-        "reviews": reviews, "images": images, "main_images": result_image_gallery(result, before, previews=images),
+        "reviews": reviews, "images": images, "main_images": main_images,
         "measurements": _measurements(result, sku_names, before),
         "size_chart": {"status": chart_status, "rows": chart_rows, "size_rows": size_rows,
                        "issues": _list(chart.get("issues")),
                        "required": chart.get("required"),
+                       "template_required": chart.get("template_required"),
                        "generation_complete": chart.get("generation_complete"),
                        "writeback_issues": _list(chart.get("writeback_issues")),
-                       "ready_for_writeback": chart.get("ready_for_writeback")} if chart or chart_status else None,
+                       "ready_for_writeback": chart.get("ready_for_writeback"),
+                       "reference_images": _size_reference_images(result, main_images)} if chart or chart_status else None,
     }
 
 

@@ -139,7 +139,11 @@ test('required chart uses actual variant names, associates their images and retr
   assert.equal(final.template_required,false); assert.deepEqual(final.issues,[]); assert.equal(final.estimation.mode,'text');
   assert.equal(final.estimation.without_photos,true); assert.equal(final.estimation.visual_evidence,undefined);
   assert.equal(final.size_rows[1].cells[1].mm,60);
-  await assert.rejects(finish({params:{context:r.ctx,size_chart:first,retry:{},estimate:'{}'}}), /必填尺码表生成失败/);
+  const degraded = JSON.parse((await finish({params:{context:r.ctx,size_chart:first,retry:{},estimate:'{}'}})).size_chart);
+  assert.equal(degraded.generation_complete,false);
+  assert.equal(degraded.ready_for_writeback,false);
+  assert.equal(degraded.status,'待核实');
+  assert.match(degraded.issues.join(' '),/仍缺尺码数据/);
 });
 
 test('ambiguous triplets are provided to the model as hints; verified height next to a size-specific footprint retains its source',async()=>{
@@ -200,4 +204,114 @@ test('net weight uses grams and active dimensions use mm; gross weight and recom
   assert.equal((await blocked.final({values_mm:mm,size_rows:[{size:'M',cells:[{field:'净重',g:500,reason:'猜测'}]}],reason:'猫窝长度'})).ready_for_writeback,false);
   const proven=await load(p,{observations:[{...o,value:'1.5',quote:'M 商品净重 1.5 kg'}]});
   assert.equal(proven.ctx.anchors.find(c=>c.size==='M').g,1500);
+});
+
+test('pet carrier bags and accessories are never misclassified as garments and standalone OCR measurements are excluded from sizes', async () => {
+  const obs = (size, field, value, unit='cm') => ({size, field, value, unit, scope:'商品', source:'image', path:'detail.img.2', quote:`${size} ${field} ${value}${unit}`});
+  const p = {
+    category: '狗狗包、箱',
+    detail: {
+      title: 'PetBag创意动物款宠物手提袋带猫咪外出装小狗单肩包小型犬斜挎包',
+      skuMap: {';g1;':{},';g2;':{}},
+      saleAttributes: [{name:'颜色',values:[{skuKey:'g1',name:'浅灰色小号'},{skuKey:'g2',name:'浅灰色大号'}]}],
+    },
+    rules: {requiredSizeChart:true,requiredSizeTemplate:false},
+  };
+  const observations = [
+    obs('小号','长度','35'), obs('小号','宽度','12'), obs('小号','高度','24'),
+    obs('大号','长度','45'), obs('大号','宽度','12.5'), obs('大号','高度','29'),
+    obs('8cm','肩带宽度','8'), obs('10斤','建议体重','10','斤'),
+  ];
+  const r = await load(p, {observations});
+  assert.equal(r.route, 'complete');
+  assert.deepEqual(r.ctx.sizes, ['小号','大号']);
+  assert.deepEqual(r.ctx.fields, ['长度','宽度','高度']);
+  assert.deepEqual(r.ctx.missing, []);
+  const chart = await r.final();
+  assert.equal(chart.generation_complete, true);
+  assert.deepEqual(chart.size_rows.map(row => row.size), ['小号','大号']);
+  assert.deepEqual(chart.size_rows[0].cells.map(c => [c.field, c.mm, c.basis]),
+    [['长度',350,'reported'],['宽度',120,'reported'],['高度',240,'reported']]);
+  assert.equal(chart.estimation.estimated_cells, 0);
+
+  for (const [category, title] of [
+    ['宠物项圈', '宠物珍珠项链新年项圈猫咪狗狗红色蝴蝶结婚礼装饰品'],
+    ['', '圣诞复古格纹宠物围兜猫咪小狗节日拍照装扮口水巾'],
+    ['', '宠物跨境殡葬用品猫狗去世寒衣头七烧纸衣服祭奠'],
+  ]) {
+    const item = {category, detail:{title, imgUrls:['https://img.example/a.jpg'], skuMap:{';a;':{}},
+      saleAttributes:[{name:'颜色',values:[{skuKey:'a',name:'默认'}]}]}, rules:{requiredSizeChart:true,requiredSizeTemplate:false}};
+    const res = await load(item, {observations:[]});
+    assert.deepEqual(res.ctx.fields, ['长度','宽度','高度']);
+  }
+});
+
+test('unsupported size-template categories short-circuit estimation without calling LLM or throwing', async () => {
+  const p = {
+    category: '狗狗食具',
+    detail: {
+      title: '304不锈钢狗碗狗盆卡通猫狗食具喂食器防打翻',
+      imgUrls: ['https://img.example/bowl.jpg'],
+      skuMap: {';a;':{},';b;':{}},
+      saleAttributes: [{name:'颜色',values:[{skuKey:'a',name:'22cm银'},{skuKey:'b',name:'18cm银'}]}],
+    },
+    rules: {
+      requiredSizeChart: true,
+      requiredSizeTemplate: false,
+      sizeChartTemplate: {status: 'unsupported', reason: '该类目在妙手不支持尺码表模板，回传将跳过尺码表；发布前请确认轮播图包含尺寸图。'},
+    },
+  };
+  const r = await load(p, {observations: [], issues: ['已读取的资料中没有可确认的尺码数值']});
+  assert.equal(r.route, 'complete');
+  assert.equal(r.ctx.template_unsupported, true);
+  const ch = await r.final({});
+  assert.equal(ch.status, '类目不支持尺码模板');
+  assert.equal(ch.generation_complete, true);
+  assert.equal(ch.ready_for_writeback, false);
+  assert.equal(ch.template_required, false);
+  assert.deepEqual(ch.rows, []);
+  assert.deepEqual(ch.size_rows, []);
+  assert.deepEqual(ch.issues, []);
+  assert.match(ch.writeback_issues[0], /不支持尺码表模板/);
+  const retry = await code('retry')({params:{context:JSON.stringify(r.ctx),size_chart:JSON.stringify(ch)}});
+  assert.equal(retry.route, 'done');
+});
+
+test('autofilled single-size axis without migrated skuMap keys builds one size row and reads gross weight bounds', async () => {
+  const p = {
+    category: '猫项链',
+    detail: {
+      title: '宠物珍珠项链新年项圈猫咪狗狗金色项链红色蝴蝶结',
+      imgUrls: ['https://img.example/collar.jpg'],
+      skuMap: {';1db64b40;': {weight: 45}, ';b88deeae;': {weight: 38}},
+      saleAttributes: [
+        {name: '颜色', values: [{skuKey: '1db64b40', name: '金线蝴蝶结'}, {skuKey: 'b88deeae', name: '爱心蝴蝶结'}]},
+        {name: '尺码', values: [{vid: 29161, skuKey: 'a61c64d5', name: 'one-size'}]},
+      ],
+    },
+    rules: {
+      requiredSizeChart: true,
+      requiredSizeTemplate: true,
+      allowEstimatedNetWeight: true,
+      sizeChartTemplate: {
+        status: 'selected', name: '猫项链', sizeTemplateId: '999', sizeTemplateSource: 'erp',
+        columns: [
+          {id: 1, name: '颈围', unit: 'cm', necessary: true, isRange: false},
+          {id: 2, name: '净重', unit: 'g', necessary: true, isRange: false},
+        ],
+      },
+    },
+  };
+  const r = await load(p, {observations: [], issues: []});
+  assert.deepEqual(r.ctx.sizes, ['one-size']);
+  assert.equal(r.ctx.grossWeightBounds['one-size'], 38);
+  const ch = await r.final({
+    visual_evidence: '珍珠项链配蝴蝶结',
+    size_rows: [{size: 'one-size', cells: [{field: '颈围', mm: 220, reason: '估算'}, {field: '净重', g: 25, reason: '低于毛重38g'}]}],
+  });
+  assert.equal(ch.generation_complete, true);
+  assert.equal(ch.ready_for_writeback, true);
+  assert.deepEqual(ch.rows, []);
+  assert.equal(ch.size_rows.length, 1);
+  assert.equal(ch.size_rows[0].size, 'one-size');
 });

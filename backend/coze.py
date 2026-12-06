@@ -1,6 +1,8 @@
 """Single-product calls to the published Coze workflow."""
 
 import json
+import logging
+import math
 import os
 import re
 import socket
@@ -12,10 +14,26 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 class CozeError(RuntimeError):
     """The request could not start or cannot be configured as requested."""
+    def __init__(self, message, *, coze_code=None):
+        super().__init__(message)
+        self.coze_code = coze_code
 
 
 class CozeUncertain(CozeError):
     """The workflow could have changed the remote draft. Do not replay it."""
+
+
+def _retry_transient_enabled():
+    return os.getenv("COZE_RETRY_5000", "1").strip().lower() not in ("0", "false", "no", "off")
+
+
+def _retry_delay_seconds():
+    raw = os.getenv("COZE_RETRY_DELAY", "8").strip()
+    try:
+        delay = float(raw)
+        return delay if math.isfinite(delay) and 0 <= delay <= 120 else 8.0
+    except ValueError:
+        return 8.0
 
 
 class _NoRedirect(HTTPRedirectHandler):
@@ -67,7 +85,8 @@ class Coze:
 
     def generate(self, product_input, on_started=None):
         asynchronous = os.getenv("COZE_ASYNC", "").strip() == "1"
-        return self._run(self.workflow_id, product_input, asynchronous, on_started)
+        return self._run(self.workflow_id, product_input, asynchronous, on_started,
+                         retry_on_5000=not asynchronous)
 
     def estimate_size_cells(self, context):
         """Run only the independent text model for the selected template's missing cells."""
@@ -77,14 +96,15 @@ class Coze:
                 or self.size_chart_id in (self.workflow_id, self.writeback_id)):
             raise CozeError("尺码表自动补齐需要独立的已发布工作流，请检查 COZE_SIZE_CHART_WORKFLOW_ID。")
         try:
-            output = self._run(self.size_chart_id, context, standalone=True)
+            output = self._run(self.size_chart_id, context, standalone=True, retry_on_5000=True)
         except CozeUncertain as exc:
             # This workflow only produces estimates. A lost response cannot change a draft.
             raise CozeError(f"独立尺码表补齐未取得可用结果。{exc}") from exc
         cells = output.get("cells")
         return {"cells": cells if isinstance(cells, list) else []}
 
-    def _run(self, workflow_id, product_input, asynchronous=False, on_started=None, *, standalone=False):
+    def _run(self, workflow_id, product_input, asynchronous=False, on_started=None, *,
+             standalone=False, retry_on_5000=False):
         if not self.token:
             raise CozeError("尚未配置扣子令牌 COZE_API_TOKEN。")
         if not workflow_id:
@@ -100,14 +120,29 @@ class Coze:
             value = os.getenv("COZE_" + name.upper(), "").strip()
             if value:
                 body[name] = value
-        request = Request(
-            "https://api.coze.cn/v1/workflow/run",
-            data=json.dumps(body, ensure_ascii=False).encode("utf-8"),
-            headers={"Authorization": "Bearer " + self.token, "Content-Type": "application/json"},
-            method="POST",
-        )
+        encoded = json.dumps(body, ensure_ascii=False).encode("utf-8")
+        headers = {"Authorization": "Bearer " + self.token, "Content-Type": "application/json"}
+        timeout = 95 if asynchronous or standalone else 660
+        allow_retry = retry_on_5000 and _retry_transient_enabled()
         # A synchronous response includes the result of every image batch and retry.
-        api = self._fetch(request, allow_execute_id=asynchronous, timeout=95 if asynchronous or standalone else 660)
+        attempt = 0
+        while True:
+            request = Request("https://api.coze.cn/v1/workflow/run", data=encoded, headers=headers, method="POST")
+            try:
+                api = self._fetch(request, allow_execute_id=asynchronous, timeout=timeout)
+                break
+            except CozeError as exc:
+                code = exc.coze_code
+                max_retries = (2 if code == "4013" else 1 if code == "5000" else 0) if allow_retry else 0
+                if attempt < max_retries:
+                    attempt += 1
+                    base = _retry_delay_seconds()
+                    delay = base * (1.5 * attempt) if code == "4013" else base
+                    logging.warning("Coze workflow %s returned %s; retrying (%d/%d) after %.1fs",
+                                    workflow_id, code, attempt, max_retries, delay)
+                    time.sleep(delay)
+                    continue
+                raise
         if asynchronous:
             execute_id = str(api.get("execute_id") or "")
             if not execute_id.isascii() or not execute_id.isdecimal():
@@ -145,7 +180,13 @@ class Coze:
             # Known preflight failures. Other node errors may follow a write.
             rejected = {"4000", "4006", "4008", "4009", "4015", "4026", "4100", "4101", "4102", "4200", "6003", "700012006"}
             cls = CozeError if code in rejected else CozeUncertain
-            raise cls(f"扣子返回 {code}，{message}")
+            if code == "5000":
+                hint = "（常见原因为扣子模型并发超限导致工作流节点异常，请稍候重跑或查看扣子日志）"
+            elif code == "4013":
+                hint = "（扣子模型并发或每分钟调用次数超限，已自动等待重试仍受限，请稍候重跑或升级套餐）"
+            else:
+                hint = ""
+            raise cls(f"扣子返回 {code}，{message}{hint}", coze_code=code)
         return api
 
     def resume(self, execute_id):

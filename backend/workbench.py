@@ -1,36 +1,49 @@
 """Generate product suggestions and submit selected results to shop drafts."""
-import hashlib
 import json
 import logging
+import math
+import os
 import threading
+import time
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from copy import deepcopy
 from uuid import uuid4
 
 from .attributes import attribute_approval_key, draft_required_attributes, review_attributes
 from .chart_repair import repair_required_chart
-from .coze import CozeError, CozeUncertain
-from .miaoshou import MiaoshouError, MiaoshouWriteUncertain, SizeChartRepairNeeded, inventory_consent_for
+from .coze import Coze, CozeError, CozeUncertain
+from .miaoshou import (MiaoshouError, MiaoshouGlobalError, MiaoshouMissingTemplate, MiaoshouWriteUncertain,
+                       SizeChartRepairNeeded)
 from .results import (_sku_names, generation_preview, matches_product, populated_native_chart, preview_result,
                       required_chart_error, verify_result)
+from .sale_attributes import apply_autofilled_size_to_draft, public_autofill_notice
 from .sku_return import applied_price_record, apply_sku_reports, input_price_bases, pricing_input, reusable_price_bases
 from .storage import encode, now
+from .template_audit import audit_templates, category_path, remember_product
+from .template_editor import open_template_editor
 
 
 class RequestError(Exception):
-    def __init__(self, message, status=400, writeback=None):
+    def __init__(self, message, status=400, writeback=None, *, code=None, template=None):
         super().__init__(message)
         self.status = status
         self.writeback = writeback
+        self.code = code
+        self.template = template
 
 
-def inventory_warning(consent):
-    if not consent:
+def _template_choice(body):
+    if "template_choice" not in body:
         return None
-    return {
-        "sku_count": sum(value is not None for value in consent["stock"].values()),
-        "signature": hashlib.sha256(encode(consent).encode("utf-8")).hexdigest(),
-    }
+    choice = body["template_choice"]
+    if (not isinstance(choice, dict) or set(choice) != {"cid", "sizeTemplateId", "sizeTemplateSource"}
+            or choice["sizeTemplateSource"] not in ("erp", "api")
+            or any(not isinstance(v, str) or not v.isascii() or not v.isdigit() or v.startswith("0") or len(v) > 100
+                   for v in (choice["cid"], choice["sizeTemplateId"]))):
+        raise RequestError("请选择当前类目的有效尺码模板。")
+    return choice
 
 
 def _sku_submission_preview(result, before, price_bases=None):
@@ -54,6 +67,30 @@ def _sku_submission_preview(result, before, price_bases=None):
     return {"rows": rows}
 
 
+def _coze_max_concurrency():
+    raw = os.getenv("COZE_MAX_CONCURRENCY", "1").strip()
+    try:
+        limit = int(raw)
+        return limit if limit >= 1 else 1
+    except ValueError:
+        return 1
+
+
+def _coze_cooldown_seconds(workflow):
+    raw = os.getenv("COZE_COOLDOWN_SECONDS")
+    if raw is None or not raw.strip():
+        return 8.0 if isinstance(workflow, Coze) else 0.0
+    try:
+        delay = float(raw.strip())
+        return delay if math.isfinite(delay) and 0 <= delay <= 120 else 8.0
+    except ValueError:
+        return 8.0 if isinstance(workflow, Coze) else 0.0
+
+
+def _needs_generation_slot(row):
+    return row["raw_json"] is None and row["action"] != "check"
+
+
 class Workbench:
     def __init__(self, store, catalog, workflow, mode):
         self.store = store
@@ -61,25 +98,159 @@ class Workbench:
         self.workflow = workflow
         self.scope = catalog.scope()
         self.mode = mode
-        self.pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="workbench")
+        self._gen_limit = _coze_max_concurrency()
+        self.pool = ThreadPoolExecutor(max_workers=max(4, self._gen_limit + 2), thread_name_prefix="workbench")
+        self._coze_slots = threading.Semaphore(self._gen_limit)
+        self._coze_cooldown_lock = threading.Lock()
+        self._last_coze_finished = 0.0
+        self._gen_lock = threading.Lock()
+        self._gen_queue = deque()
+        self._gen_active = set()
+        self._gen_starting = set()
+        self._preflighting = set()
         self.sync_lock = threading.Lock()
-        self.sync_started = False
+        rows, synced_at = store.listing(self.scope)
+        self.sync_started = bool(synced_at)
         self.syncing = False
         self.sync_error = ""
+        self._index = store.template_index(self.scope)
+        self._audit_rows = rows
+        self._audit = self._local_audit()
+        self._recent_evidence = []
+        self._editor_lock = threading.Lock()
         self.store.recover(self.scope)
+
+    def _queue_snapshot(self):
+        with self._gen_lock:
+            positions = {row["id"]: index for index, (row, _job) in enumerate(self._gen_queue, 1)}
+            starting = set(self._gen_starting)
+        return positions, starting
+
+    def _apply_queue_state(self, items):
+        positions, starting = self._queue_snapshot()
+        for item in items:
+            if item["job_status"] != "running":
+                item["run_state"] = None
+                item["queue_position"] = None
+                continue
+            uid = item["id"]
+            if uid in positions:
+                item["run_state"] = "queued"
+                item["queue_position"] = positions[uid]
+            elif uid in starting:
+                item["run_state"] = "generating"
+                item["queue_position"] = None
+            elif item.get("phase") == "queued":
+                item["run_state"] = "queued"
+                item["queue_position"] = None
+            else:
+                item["run_state"] = "generating"
+                item["queue_position"] = None
+        return items
+
+    def _submit_work(self, row, job):
+        uid = row["id"]
+        if _needs_generation_slot(row):
+            start_now = False
+            with self._gen_lock:
+                if len(self._gen_active) < self._gen_limit:
+                    self._gen_active.add(uid)
+                    self._gen_starting.add(uid)
+                    start_now = True
+                else:
+                    row["_waited_in_queue"] = True
+                    self._gen_queue.append((row, job))
+            if start_now:
+                try:
+                    self.pool.submit(self._run_generation, row, job)
+                except RuntimeError:
+                    with self._gen_lock:
+                        self._gen_active.discard(uid)
+                        self._gen_starting.discard(uid)
+        else:
+            with self._gen_lock:
+                self._gen_starting.add(uid)
+            try:
+                self.pool.submit(self._run_direct, row, job)
+            except RuntimeError:
+                with self._gen_lock:
+                    self._gen_starting.discard(uid)
+
+    def _run_generation(self, row, job):
+        try:
+            self._work(row, job)
+        finally:
+            self._finish_generation(row["id"])
+
+    def _finish_generation(self, uid):
+        next_item = None
+        with self._gen_lock:
+            self._gen_active.discard(uid)
+            self._gen_starting.discard(uid)
+            if self._gen_queue and len(self._gen_active) < self._gen_limit:
+                next_item = self._gen_queue.popleft()
+                next_uid = next_item[0]["id"]
+                self._gen_active.add(next_uid)
+                self._gen_starting.add(next_uid)
+        if next_item is not None:
+            next_row, next_job = next_item
+            try:
+                self.pool.submit(self._run_generation, next_row, next_job)
+            except RuntimeError:
+                with self._gen_lock:
+                    self._gen_active.discard(next_row["id"])
+                    self._gen_starting.discard(next_row["id"])
+
+    def _run_direct(self, row, job):
+        try:
+            self._work(row, job)
+        finally:
+            with self._gen_lock:
+                self._gen_starting.discard(row["id"])
+
+    @contextmanager
+    def _coze_slot(self, on_cooldown=None, on_wait=None):
+        acquired = self._coze_slots.acquire(blocking=False)
+        if not acquired:
+            if on_wait is not None:
+                on_wait()
+            self._coze_slots.acquire()
+        try:
+            cooldown = _coze_cooldown_seconds(self.workflow)
+            if cooldown > 0:
+                with self._coze_cooldown_lock:
+                    last = self._last_coze_finished
+                wait = (last + cooldown - time.monotonic()) if last > 0 else 0.0
+                if wait > 0:
+                    if on_cooldown is not None:
+                        on_cooldown()
+                    time.sleep(wait)
+            try:
+                yield
+            finally:
+                with self._coze_cooldown_lock:
+                    self._last_coze_finished = time.monotonic()
+        finally:
+            self._coze_slots.release()
 
     def sync(self, initial=False):
         with self.sync_lock:
-            if self.syncing or (initial and self.sync_started):
+            if initial and self.sync_started:
                 return
+            if self.syncing:
+                raise RequestError("正在刷新商品，请稍后再试。", 409)
+            if self._audit["status"] == "running":
+                raise RequestError("正在检查模板，请完成后再刷新商品。", 409)
             self.syncing = self.sync_started = True
             self.sync_error = ""
             self.pool.submit(self._sync)
 
     def _sync(self):
+        rows = None
         try:
-            rows = self.catalog.list_products()
-            self.store.synchronize(self.scope, rows)
+            products = self.catalog.list_products()
+            self.store.synchronize(self.scope, products)
+            rows = products
         except MiaoshouError as exc:
             self.sync_error = str(exc)
         except Exception as exc:
@@ -88,13 +259,128 @@ class Workbench:
         finally:
             with self.sync_lock:
                 self.syncing = False
+                if rows is not None:
+                    self._audit_rows = rows
+                    self._audit = self._local_audit()
+
+    def _local_audit(self):
+        result = audit_templates(None, self._audit_rows, index=self._index)
+        idle = result["pending_count"] and result["pending_count"] == result["product_count"]
+        return dict(result, status="idle" if idle else "done", checked_at=self._index["checked_at"])
+
+    def _publish_evidence(self, evidence):
+        # Called under sync_lock. A background check works on its own snapshot.
+        if self._audit["status"] == "running":
+            self._recent_evidence.append(evidence)
+        else:
+            self._audit = self._local_audit()
+
+    def _remember_template(self, shop, draft, detail, rules, *, path=()):
+        if not detail.get("cid"):
+            return
+        # Keep only compact fields from reads already made by the workbench.
+        name = detail.get("categoryName") or detail.get("category_name") or detail.get("category")
+        evidence = (shop, draft, {"cid": detail["cid"], "category_name": name if isinstance(name, str) else "",
+                                  "category_path": path},
+                    {k: rules[k] for k in ("requiredSizeTemplate", "sizeChartTemplate") if k in rules})
+        with self.sync_lock:
+            remember_product(self._index, *evidence)
+            # A new live read can finish an interrupted refresh for this
+            # category. Keep pending category reads for the other drafts.
+            template = rules.get("sizeChartTemplate") or {}
+            if self._audit["status"] != "running" and (template.get("catalogEmpty") is True
+                    or template.get("choices") or template.get("status") == "selected"):
+                refresh = self._index.get("refresh", {})
+                for key, reread in list(refresh.items()):
+                    if key == f"{shop}:{draft}" or (not reread and self._index["drafts"].get(key) == str(detail["cid"])):
+                        del refresh[key]
+            self._publish_evidence(evidence)
+            try:
+                self.store.save_template_index(self.scope, self._index)
+            except Exception as exc:
+                # An optional index write must not interrupt generation or an original preview.
+                logging.warning("Cannot cache product template (%s)", type(exc).__name__)
+
+    def recheck_templates(self, *, refresh_all=False, refresh_categories=False):
+        with self.sync_lock:
+            if self.syncing:
+                raise RequestError("正在刷新商品，请完成后再检查模板。", 409)
+            if self._audit["status"] == "running":
+                raise RequestError("已有模板检查正在进行，请完成后再试。", 409)
+            if not self._audit_rows:
+                raise RequestError("请先刷新商品，获取当前采集箱列表。", 409)
+            if not refresh_all and not any(self._audit[k] for k in ("pending_count", "issues", "items")):
+                return False
+            self._recent_evidence = []
+            self._audit = dict(self._audit, status="running", error="", checked_products=0,
+                               total_products=len(self._audit_rows), checked_categories=0, total_categories=0)
+            self.pool.submit(self._check_templates, self._audit_rows, self._audit, deepcopy(self._index),
+                             refresh_all, refresh_categories)
+            return True
+
+    def _check_templates(self, rows, audit, index, refresh_all, refresh_categories):
+        def merge_recent():
+            # Drain between lookups so a later explicit refresh can supersede
+            # earlier evidence, and an incremental check can reuse it.
+            for evidence in self._recent_evidence:
+                remember_product(index, *evidence)
+            self._recent_evidence.clear()
+
+        def progress(checked, total, categories, category_total):
+            with self.sync_lock:
+                merge_recent()
+                audit.update(checked_products=checked, total_products=total,
+                             checked_categories=categories, total_categories=category_total)
+
+        try:
+            failure = None
+            try:
+                result = audit_templates(self.catalog, rows, index=index, refresh_all=refresh_all,
+                                         refresh_categories=refresh_categories, progress=progress)
+            except MiaoshouGlobalError as exc:
+                # Stop at the first account-wide error, retaining completed lookups for retry.
+                failure = str(exc)
+            with self.sync_lock:
+                merge_recent()
+                if failure is None and not result["issues"]:
+                    index["checked_at"] = now()
+                self.store.save_template_index(self.scope, index)
+                self._index = index
+                self._audit = self._local_audit()
+                if failure is not None:
+                    self._audit.update(status="error", error=failure)
+        except Exception as exc:
+            logging.error("Size template audit failed (%s)", type(exc).__name__)
+            with self.sync_lock:
+                audit.update(status="error", error="检测尺码模板失败，请重新检查。")
+
+    def open_editor(self, body):
+        if not isinstance(body, dict) or set(body) != {"cid"} or not isinstance(body["cid"], str):
+            raise RequestError("请选择要创建尺码模板的类目。")
+        with self.sync_lock:
+            if self.mode != "live" or self.syncing or self._audit["status"] not in ("done", "error"):
+                raise RequestError("请先完成实盘类目检测。", 409)
+            item = next((i for i in self._audit["items"] if i["cid"] == body["cid"]), None)
+            if not item:
+                raise RequestError("该类目不在当前缺少模板的列表中，请重新检测。", 409)
+        if not self._editor_lock.acquire(blocking=False):
+            raise RequestError("正在打开妙手，请稍后再试。", 409)
+        try:
+            return open_template_editor(item["category_path"])
+        except OSError:
+            raise RequestError("无法自动打开妙手创建窗口，请手动前往尺码表模板页。", 502,
+                               code="template_editor_unavailable") from None
+        finally:
+            self._editor_lock.release()
 
     def listing(self):
         self.sync(initial=True)
         with self.sync_lock:
             items, when = self.store.listing(self.scope)
-            return dict(items=items, synced_at=when, syncing=self.syncing,
-                        sync_error=self.sync_error, mode=self.mode, coze_ready=self.workflow.ready)
+            result = dict(items=items, synced_at=when, syncing=self.syncing, template_audit=self._audit.copy(),
+                          sync_error=self.sync_error, mode=self.mode, coze_ready=self.workflow.ready)
+        self._apply_queue_state(result["items"])
+        return result
 
     def detail(self, uid):
         row = self.store.get(uid, self.scope)
@@ -110,16 +396,26 @@ class Workbench:
                 result["attribute_review"] = json.loads(row["attribute_review_json"])
             if matches_product(raw, before, row["shop_id"], row["draft_id"]):
                 result["sku_submission"] = _sku_submission_preview(raw, before, json.loads(row["price_bases_json"] or "{}"))
+            chart_view = result.get("size_chart")
+            saved_rules = {}
+            if row.get("input_json") and row.get("raw_json") == row.get("generated_raw"):
+                saved_rules = (json.loads(row["input_json"]) or {}).get("rules") or {}
+            if (isinstance(chart_view, dict) and chart_view.get("template_required") is None
+                    and "requiredSizeTemplate" in saved_rules):
+                chart_view["template_required"] = saved_rules["requiredSizeTemplate"]
+            autofill_notice = public_autofill_notice(saved_rules.get("saleSizeAutofill"), raw, before)
+            if autofill_notice:
+                result["sale_size_autofill"] = autofill_notice
         detail = {**self.store.public(row), "result": result, "raw_result": raw,
-                  "generation_id": row["generation_id"], "writeback": row["writeback"],
-                  "inventory_warning": inventory_warning(inventory_consent_for(before))}
+                  "generation_id": row["generation_id"], "writeback": row["writeback"]}
         options = self._recovery_options(row, job_view)
         if options:
             detail["recovery_options"] = options
+        self._apply_queue_state([detail])
         return detail
 
     def writeback(self, uid, body):
-        if not isinstance(body, dict) or set(body) - {"generation_id", "inventory_signature", "approved_attribute_pids"}:
+        if not isinstance(body, dict) or set(body) - {"generation_id", "approved_attribute_pids"}:
             raise RequestError("回传参数有误，请从当前商品的生成结果提交。")
         generation = body.get("generation_id")
         if not isinstance(generation, str) or not generation:
@@ -134,12 +430,6 @@ class Workbench:
                 or len(approvals) != len(set(approvals))):
             raise RequestError("只能勾选这次生成中需要纠正的属性。")
         before = json.loads(row["generated_before"] or "{}")
-        consent = inventory_consent_for(before)
-        warning = inventory_warning(consent)
-        previous = row["writeback"]
-        completed = previous and previous["status"] == "success"
-        if not completed and warning and warning["signature"] != body.get("inventory_signature"):
-            raise RequestError("请先确认本件商品的草稿库存可能被清空，再提交回传。", 409)
         try:
             attempt, row = self.store.claim_writeback(uid, self.scope, generation_id=generation, approved_attribute_pids=approvals)
         except ValueError as exc:
@@ -152,6 +442,7 @@ class Workbench:
         status = "success"
         applied_prices = None
         saved_template = None
+        template_receipt = {}
         try:
             result = json.loads(row["generated_raw"])
             # Model-produced review rows cannot authorize changes. Use only the
@@ -160,13 +451,19 @@ class Workbench:
             if attribute_review is not None:
                 result["attribute_review"] = attribute_review
             bases = json.loads(row["price_bases_json"] or "{}")
-            options = self._template_options(row["shop_id"], before)
+            # A later attempt can replace products.input_json, and other drafts can
+            # change shop preferences. Both submission passes must use this generation's choice.
+            if row["template_choice_json"] is not None:
+                options = {"template_choice": json.loads(row["template_choice_json"])}
+            else:
+                options = self._template_options(row["shop_id"], before)
+            if self.mode == "live":
+                options["template_receipt"] = template_receipt
             if bases:
                 options["price_bases"] = bases
             def submit(proposal):
                 return self.catalog.return_generated(row["shop_id"], row["draft_id"], before, proposal,
-                                                     inventory_consent=consent, approved_attribute_pids=approvals,
-                                                     **options)
+                                                     approved_attribute_pids=approvals, **options)
 
             try:
                 message = submit(result)
@@ -176,13 +473,15 @@ class Workbench:
                 if problem:
                     raise MiaoshouError(problem) from gap
                 self.store.record_repaired_chart(uid, generation, attempt, result["size_chart"])
-                message = submit(result)  # Fetch current inventory, rules and template again before saving.
-            applied_prices = applied_price_record(before, result)
-            chart = result.get("size_chart") or {}
-            if (self.mode == "live" and before.get("cid") and isinstance(chart, dict) and
-                    chart.get("size_rows") and str(chart.get("sizeTemplateId", "")).isdigit() and
-                    chart.get("sizeTemplateSource") in ("erp", "api") and not result.get("writeback")):
-                saved_template = (str(before["cid"]), str(chart["sizeTemplateId"]), chart["sizeTemplateSource"])
+                message = submit(result)  # Fetch current rules and template again before saving.
+            applied_prices = applied_price_record(before, result, sku_key_map=template_receipt.get("skuKeyMap"))
+            chart = template_receipt.get("sizeChartTemplate") or {}
+            if chart.get("status") == "selected" and template_receipt.get("cid"):
+                saved_template = (template_receipt["cid"], str(chart["sizeTemplateId"]), chart["sizeTemplateSource"])
+        except MiaoshouMissingTemplate as exc:
+            status, message = "failed", str(exc)
+            template_receipt = {"cid": exc.cid, "requiredSizeTemplate": exc.required_template,
+                                "sizeChartTemplate": {"status": "unavailable", "catalogEmpty": True}}
         except MiaoshouWriteUncertain as exc:
             status, message = "unknown", str(exc)
         except MiaoshouError as exc:
@@ -190,8 +489,18 @@ class Workbench:
         except Exception as exc:
             logging.error("Manual draft submission raised %s", type(exc).__name__)
             status, message = "unknown", "未能确认妙手回传结果，请先核对妙手草稿。"
-        receipt = self.store.finish_writeback(uid, attempt, status, message, applied_prices=applied_prices,
-                                              saved_template=saved_template)
+        with self.sync_lock:
+            updated = None
+            if (template_receipt and template_receipt.get("cid")
+                    and (status == "success" or (template_receipt.get("sizeChartTemplate") or {}).get("catalogEmpty"))):
+                evidence = (row["shop_id"], row["draft_id"], {"cid": template_receipt["cid"]}, template_receipt)
+                updated = deepcopy(self._index)
+                remember_product(updated, *evidence)
+            receipt = self.store.finish_writeback(uid, attempt, status, message, applied_prices=applied_prices,
+                                                  saved_template=saved_template, template_index=updated)
+            if updated is not None:
+                self._index = updated
+                self._publish_evidence(evidence)
         if status != "success":
             raise RequestError(message, 502, receipt)
         return {"writeback": receipt}
@@ -203,15 +512,90 @@ class Workbench:
                 return {"preferred_template": preferred}
         return {}
 
+    @contextmanager
+    def _before_generation(self, row, choice):
+        """Validate live template data before claiming a job or changing a prior result."""
+        if self.mode != "live":
+            if choice:
+                raise RequestError("演示模式不支持选用妙手模板。")
+            yield None
+            return
+        uid, shop, draft = row["id"], row["shop_id"], row["draft_id"]
+        if not row["listed"] or row["write_in_progress"]:
+            raise RequestError("商品已移出采集箱或正在回传，请刷新后再试。", 409)
+        with self._gen_lock:
+            if uid in self._preflighting:
+                raise RequestError("该商品正在检查尺码模板，请稍候。", 409)
+            self._preflighting.add(uid)
+        try:
+            try:
+                before = self.catalog.detail(shop, draft)
+                rules = self.catalog.generation_rules(shop, before, template_choice=choice,
+                                                      **self._template_options(shop, before))
+            except MiaoshouError as exc:
+                raise RequestError(str(exc), 502) from exc
+            template = rules.get("sizeChartTemplate") or {}
+            required = rules.get("requiredSizeTemplate") is True and not populated_native_chart(before.get("sizeCharts"))
+            missing = required and template.get("catalogEmpty") is True
+            cid = str(before["cid"])
+            with self.sync_lock:
+                path = self._index["paths"].get(cid)
+                name = self._index["names"].get(cid, "")
+            if missing and not path:
+                path = category_path(self.catalog, cid)
+            self._remember_template(shop, draft, before, rules, path=path)
+            if (required or choice) and template.get("status") != "selected":
+                name = path[-1] if path else before.get("categoryName") or before.get("category") or name
+                info = dict(cid=cid, category_name=name if isinstance(name, str) else "",
+                            category_path=" > ".join(path or ()))
+                if missing:
+                    raise RequestError("该类目缺少必填尺码表模板，尚未开始生成。", 409,
+                                       code="size_template_missing", template=info)
+                if template.get("choices"):
+                    raise RequestError("该类目有多个可用模板，请选择本次使用的尺码模板。", 409,
+                                       code="size_template_choice", template=dict(info, choices=template["choices"]))
+                raise RequestError("未能确认尺码模板，尚未开始生成。" + str(template.get("reason") or "请核对类目规则。"), 409)
+            yield before, rules
+        finally:
+            with self._gen_lock:
+                self._preflighting.discard(uid)
+
     def _complete_chart(self, result, before, rules):
         problem = required_chart_error(result, before, rules)
         if not problem:
             return result, ""
+        candidate = result
+        plan = (rules or {}).get("saleSizeAutofill") or {}
+        if plan.get("status") == "autofill" and isinstance(result, dict):
+            # A legacy generation predating one-size autofill may hold purely estimated multi-size
+            # preview rows (e.g. XS~XL) with no reported measurements. Drop only those stale
+            # estimated rows so Temu_Size_Chart_Repair can build the single autofilled size row.
+            chart = result.get("size_chart") or {}
+            option_name = str((plan.get("option") or {}).get("name") or "").strip().casefold()
+            existing_rows = (chart.get("size_rows") or []) if isinstance(chart, dict) else []
+            has_matching_row = any(
+                isinstance(r, dict) and str(r.get("size") or "").strip().casefold() == option_name
+                for r in existing_rows
+            )
+            all_estimated = bool(existing_rows) and all(
+                isinstance(r, dict) and all(
+                    isinstance(c, dict) and c.get("basis") == "estimated"
+                    for c in (r.get("cells") or [])
+                )
+                for r in existing_rows
+            )
+            if all_estimated and not has_matching_row and not chart.get("rows"):
+                candidate = {**result, "size_chart": {**chart, "size_rows": []}}
+        estimator = getattr(self.workflow, "estimate_size_cells", None)
         try:
-            repaired = repair_required_chart(result, before, rules, getattr(self.workflow, "estimate_size_cells", None))
+            if estimator:
+                with self._coze_slot():
+                    repaired = repair_required_chart(candidate, before, rules, estimator)
+            else:
+                repaired = repair_required_chart(candidate, before, rules, None)
         except CozeError as exc:
             return result, f"尺码表自动补齐未完成。{exc}"
-        if repaired is not result:
+        if repaired is not candidate or candidate is not result:
             repaired.setdefault("size_chart_before_repair", result.get("size_chart"))
         return repaired, required_chart_error(repaired, before, rules)
 
@@ -221,6 +605,7 @@ class Workbench:
             draft = self.catalog.detail(row["shop_id"], row["draft_id"])
         except MiaoshouError as exc:
             raise RequestError(str(exc), 502) from exc
+        self._remember_template(row["shop_id"], row["draft_id"], draft, {})
         return {"draft": draft}
 
     def attributes(self, uid):
@@ -261,6 +646,8 @@ class Workbench:
         if resolution not in ("receipt", "no_write", "regenerate"):
             raise RequestError("不支持此核对方式")
         expected_keys = {"resolution", "result"} if resolution == "receipt" else {"resolution"}
+        if resolution == "regenerate" and "template_choice" in body:
+            expected_keys.add("template_choice")
         if set(body) != expected_keys:
             raise RequestError("核对参数有误")
         row = self.store.get(uid, self.scope)
@@ -269,7 +656,7 @@ class Workbench:
             raise RequestError("当前商品状态不支持此操作，请刷新详情", 409)
 
         if resolution == "regenerate":
-            return self._start_regeneration(row, review_view=row["view_json"])
+            return self._start_regeneration(row, review_view=row["view_json"], choice=_template_choice(body))
         fields = dict(error="", execute_id=None)
         if resolution == "no_write":
             fields.update(action="run", phase="", stage="已人工确认上次未写入，可重新执行",
@@ -291,46 +678,63 @@ class Workbench:
         return self._resolve_attempt(row, **fields)
 
     def rerun(self, uid, body):
-        if (not isinstance(body, dict) or set(body) != {"last_run_at"}
+        if (not isinstance(body, dict) or "last_run_at" not in body or set(body) - {"last_run_at", "template_choice"}
                 or (body["last_run_at"] is not None and not isinstance(body["last_run_at"], str))):
             raise RequestError("请从商品当前的执行记录重新执行。")
         row = self.store.get(uid, self.scope)
         if body["last_run_at"] != row["last_run_at"] or not self.store.can_rerun(row):
             raise RequestError("商品状态已更新或正在执行，请刷新后再试。", 409)
-        return self._start_regeneration(row)
+        return self._start_regeneration(row, choice=_template_choice(body))
 
-    def _start_regeneration(self, row, *, review_view=None):
+    def _start_regeneration(self, row, *, review_view=None, choice=None):
         if not self.workflow.ready:
             raise RequestError("请先配置扣子令牌，再重新执行", 409)
-        return self._resolve_attempt(row, error="", execute_id=None, job=uuid4().hex, status="running",
-                                     action="run", phase="queued", stage="等候重新生成",
-                                     last_run_at=now(timespec="microseconds"), before_json=None,
-                                     input_json=None, raw_json=None, manual_receipt=0, view_json=review_view)
+        with self._before_generation(row, choice) as prepared:
+            return self._resolve_attempt(row, prepared=prepared, error="", execute_id=None, job=uuid4().hex,
+                                         status="running", action="run", phase="queued", stage="等候重新生成",
+                                         last_run_at=now(timespec="microseconds"), before_json=None,
+                                         input_json=None, raw_json=None, manual_receipt=0, view_json=review_view)
 
-    def _resolve_attempt(self, row, **fields):
+    def _resolve_attempt(self, row, *, prepared=None, **fields):
         updated = self.store.resolve(row, **fields)
         if updated is None:
             raise RequestError("商品状态已更新，请刷新详情", 409)
         if updated["job"]:
-            self.pool.submit(self._work, updated, updated["job"])
+            updated["_prepared"] = prepared
+            self._submit_work(updated, updated["job"])
         return self.detail(row["id"])
 
-    def run(self, uid):
+    def run(self, uid, body=None):
+        if body is None:
+            body = {}
+        if not isinstance(body, dict) or set(body) - {"template_choice"}:
+            raise RequestError("执行参数有误。")
+        choice = _template_choice(body)
         state = self.store.get(uid, self.scope)
         if state["status"] in ("running", "completed") or state["action"] == "review":
             return self.detail(uid)
         if not self.workflow.ready and not state["raw_json"] and (state["action"] != "check" or state["execute_id"]):
             raise RequestError("请先在服务端配置 COZE_API_TOKEN，再执行商品工作流", 409)
         job = uuid4().hex
+        if _needs_generation_slot(state) and self.mode == "live":
+            with self._before_generation(state, choice) as prepared:
+                # Compare the original attempt again after the remote reads.
+                return self._resolve_attempt(state, prepared=prepared, job=job, status="running", error="",
+                                             phase="queued", stage="等候处理", last_run_at=now(timespec="microseconds"))
+        if choice:
+            raise RequestError("该操作不需要选择尺码模板。", 409)
         row = self.store.claim(uid, self.scope, job, expected_action=state["action"])
         if row:
-            self.pool.submit(self._work, row, job)
+            self._submit_work(row, job)
         return self.detail(uid)
 
     def _work(self, row, job):
         uid, shop, draft = row["id"], row["shop_id"], row["draft_id"]
         def save(**fields):
             self.store.update(uid, job, **fields)
+            if "phase" in fields and fields["phase"] != "queued":
+                with self._gen_lock:
+                    self._gen_starting.discard(uid)
 
         def end(action, message, error="", view=None):
             fields = dict(status="completed" if action == "details" else "pending", action=action,
@@ -351,15 +755,34 @@ class Workbench:
                     save(stage="查询扣子运行结果", phase="dispatch")
                     raw = self.workflow.resume(row["execute_id"])
                 elif row["action"] == "check":
-                    save(stage="核对上次执行")
+                    save(stage="核对上次执行", phase="verify")
                     self.catalog.detail(shop, draft)
                     end("check", "缺少扣子执行回执", "上次调用的结果未知，请在扣子运行记录核对。为避免重复写入，本次只回读妙手。")
                     return
                 else:
                     save(stage="读取妙手商品资料", phase="preparing", execute_id=None)
-                    before = self.catalog.detail(shop, draft)
-                    payload = self.catalog.workflow_input(shop, draft, before, **self._template_options(shop, before))
+                    prepared = row.pop("_prepared", None)
+                    if prepared is not None:
+                        before, checked_rules = prepared
+                        if row.get("_waited_in_queue"):
+                            current = self.catalog.detail(shop, draft)
+                            # These fields determine the category rules, template
+                            # selection and sales-size plan checked on click.
+                            relevant = ("cid", "title", "category", "categoryName", "sizeTemplateId",
+                                        "sizeTemplateSource", "sizeCharts", "saleAttributes", "skuMap")
+                            if any(current.get(k) != before.get(k) for k in relevant):
+                                raise MiaoshouError("排队期间商品资料已变化，尚未调用扣子。请重新执行以检查当前类目和尺码模板。")
+                            before = current
+                        payload = self.catalog.workflow_input(shop, draft, before, prepared_rules=checked_rules)
+                    else:
+                        before = self.catalog.detail(shop, draft)
+                        payload = self.catalog.workflow_input(shop, draft, before, **self._template_options(shop, before))
                     rules = payload.get("rules") or {}
+                    if prepared is None:
+                        self._remember_template(shop, draft, before, rules)
+                    sale_plan = rules.get("saleSizeAutofill") or {}
+                    if sale_plan.get("status") == "blocked":
+                        raise MiaoshouError(str(sale_plan.get("reason") or "草稿缺少必填销售规格，请先在妙手补选后再执行。"))
                     template = rules.get("sizeChartTemplate") or {}
                     if (rules.get("requiredSizeTemplate") is True and template.get("status") == "unavailable"
                             and not populated_native_chart(before.get("sizeCharts"))):
@@ -367,12 +790,20 @@ class Workbench:
                     bases = reusable_price_bases(before, json.loads(row["applied_prices_json"] or "null"))
                     if bases:
                         payload["detail"] = pricing_input(payload["detail"], bases)
-                    save(stage="扣子正在处理商品", phase="dispatch", before_json=encode(before),
-                         input_json=encode(payload))
-                    raw = self.workflow.generate(payload, on_started=lambda eid: save(execute_id=eid))
+                    save(before_json=encode(before), input_json=encode(payload))
+                    with self._coze_slot(
+                        on_wait=lambda: save(stage="排队等待扣子空闲", phase="queued"),
+                        on_cooldown=lambda: save(stage="等待扣子频率冷却", phase="preparing"),
+                    ):
+                        save(stage="扣子正在处理商品", phase="dispatch")
+                        raw = self.workflow.generate(payload, on_started=lambda eid: save(execute_id=eid))
             if not row["manual_receipt"] and matches_product(raw, before, shop, draft):
                 original = raw
-                raw, problem = self._complete_chart(raw, before, (payload or {}).get("rules") or {})
+                rules = (payload or {}).get("rules") or {}
+                chart_before = apply_autofilled_size_to_draft(before, rules.get("saleSizeAutofill"))
+                if required_chart_error(raw, chart_before, rules):
+                    save(stage="正在补齐必填尺码表", phase="dispatch")
+                raw, problem = self._complete_chart(raw, chart_before, rules)
                 if problem:
                     # Keep the failed attempt available without replacing a previous complete generation.
                     preview = generation_preview(raw, before)
@@ -389,8 +820,13 @@ class Workbench:
                     attributes = review_attributes(payload, raw.get("attribute_suggestions"),
                                                    policy=raw.get("attribute_selection_policy"),
                                                    image_evidence=raw.get("attribute_image_evidence"))
+                template = ((payload or {}).get("rules") or {}).get("sizeChartTemplate") or {}
+                choice = None
+                if template.get("_userSelected") is True:
+                    choice = {"cid": str(before["cid"]), "sizeTemplateId": str(template["sizeTemplateId"]),
+                              "sizeTemplateSource": template["sizeTemplateSource"]}
                 self.store.received(uid, job, raw, before, shop, draft, attribute_review=attributes,
-                                    price_bases=input_price_bases(payload, before))
+                                    price_bases=input_price_bases(payload, before), template_choice=choice)
 
             def read_result():
                 save(stage="核对妙手草稿", phase="verify")

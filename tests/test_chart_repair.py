@@ -224,3 +224,13 @@ class RequiredChartRepairTests(TestCase):
         self.result["size_chart"].pop("sizeTemplateId")
         self.result["writeback"] = {"changes": [{"path": ["sizeCharts"], "value": [{"sizeItems": []}]}]}
         self.assertIs(self.result, self.repair(never))
+
+    def test_completed_repair_clears_stale_chart_review_question(self):
+        self.result["size_chart"]["issues"] = ["仍缺尺码数据：S 净重、M 长"]
+        self.result["review_questions"] = ["保留提醒", "尺码表：仍缺尺码数据：S 净重、M 长"]
+        fixed = self.repair(lambda ctx: {"cells": [
+            {"id": m["id"], m["unit"]: 520, "reason": "按猫窝估算"} for m in ctx["missing"]
+        ]})
+        self.assertTrue(fixed["size_chart"]["ready_for_writeback"])
+        self.assertEqual(fixed["review_questions"], ["保留提醒"])
+        self.assertIn("仍缺尺码数据：S 净重、M 长", fixed["size_chart"]["discovery_issues"])

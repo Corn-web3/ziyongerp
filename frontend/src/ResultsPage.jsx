@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react'
 import ResultContent from './ResultContent'
-import { api, formatTime, Icon, ProductImage, RerunButton } from './ui'
+import { watchProductDetail } from './api'
+import { formatTime, Icon, isQueued, isRunning, ProductImage, RerunButton } from './ui'
 import './results-page.css'
 
 function ResultPreview({ product, onOpenDetails, pendingAction, submissionError, onRun }) {
@@ -10,12 +11,11 @@ function ResultPreview({ product, onOpenDetails, pendingAction, submissionError,
   const { id, generated_at, job_status, last_run_at, stage } = product
 
   useEffect(() => {
-    const controller = new AbortController()
     setError('')
-    api('/api/products/' + encodeURIComponent(id), 'GET', controller.signal)
-      .then(data => { if (!controller.signal.aborted) setDetail(data) })
-      .catch(e => { if (!controller.signal.aborted) setError(e.message) })
-    return () => controller.abort()
+    return watchProductDetail(id, {
+      onData(data) { setDetail(data); setError('') },
+      onError: setError,
+    })
   }, [id, generated_at, job_status, last_run_at, stage, retry])
 
   const displayedGenerationTime = detail ? detail.generated_at : generated_at
@@ -35,7 +35,14 @@ function ResultPreview({ product, onOpenDetails, pendingAction, submissionError,
         {time && <span><Icon name="clock" size={14} />{displayedGenerationTime ? '生成时间' : '执行时间'} <time dateTime={time}>{formatTime(time, true)}</time></span>}
       </div>
     </header>
-    {job_status === 'running' && <p className="results-pending" role="status"><Icon name="active" size={15} />正在执行，当前展示最近一次成功返回的结果。</p>}
+    {isRunning(product) && <p className={'results-pending' + (isQueued(product) ? ' queued' : '')} role="status">
+      <Icon name={isQueued(product) ? 'clock' : 'active'} size={15} />
+      {isQueued(product)
+        ? (product.queue_position != null
+          ? `排队重新生成中（第 ${product.queue_position} 位），当前展示最近一次成功返回的结果。`
+          : '排队重新生成中，当前展示最近一次成功返回的结果。')
+        : `正在执行${stage ? `（${stage}）` : ''}，当前展示最近一次成功返回的结果。`}
+    </p>}
     {submissionError && <p className="notice warn" role="alert">{submissionError}</p>}
     {error && <div className="notice warn" role="alert"><Icon name="info" size={17} /><span>读取生成结果失败。{error}</span>
       <button className="text-btn" onClick={() => setRetry(n => n + 1)}>重新读取</button></div>}

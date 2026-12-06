@@ -41,13 +41,15 @@ def input_price_bases(payload, before):
             and _number(sent[key]["price"]) != _number(sku.get("price"))}
 
 
-def applied_price_record(before, result):
+def applied_price_record(before, result, *, sku_key_map=None):
     """The save adapter has already validated the entire price report."""
     report = result.get("sku_pricing")
     if report is None:
         return None
-    rows = {r["sku_key"]: {"original_price": r["original_price"], "saved_price": r["adjusted_price"],
-                           "itemNum": SAVED_PLATFORM_SKU}
+    key_map = sku_key_map if isinstance(sku_key_map, dict) else {}
+    rows = {key_map.get(r["sku_key"], r["sku_key"]): {"original_price": r["original_price"],
+                                                       "saved_price": r["adjusted_price"],
+                                                       "itemNum": SAVED_PLATFORM_SKU}
             for r in report["rows"]}
     return {"currency": _currency(before), "rows": rows}
 

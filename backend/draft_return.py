@@ -31,17 +31,6 @@ OUTER_PACKAGE_IMAGE = (
 )
 
 
-def inventory_consent_for(draft):
-    if (not isinstance(draft, dict) or not draft.get("shopId") or not draft.get("detailId")
-            or not isinstance(draft.get("skuMap"), dict)):
-        return None
-    stocks = {k: v.get("stock") for k, v in draft["skuMap"].items() if isinstance(v, dict)}
-    if not any(value is not None for value in stocks.values()):
-        return None
-    return {"accept_clear": True, "shop_id": str(draft["shopId"]), "detail_id": str(draft["detailId"]),
-            "stock": stocks}
-
-
 def return_main_images(before, current, result):
     urls = [image["url"] for image in result_image_gallery(result, before)]
     if len(urls) != MAIN_IMAGE_COUNT:

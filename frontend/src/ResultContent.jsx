@@ -37,7 +37,7 @@ const previewSections = [
   { key: 'reviews', label: '复核事项' },
   { key: 'other', label: '其他结果' },
 ]
-const generatedSections = [...previewSections, { key: 'writeback', label: '回传妙手' }]
+const generatedSections = [{ key: 'writeback', label: '回传妙手' }, ...previewSections]
 
 function Empty({ children }) {
   return <p className="result-type-empty">{children}</p>
@@ -126,7 +126,9 @@ export default function ResultContent({ result, raw, product, onReload }) {
     attributes: required?.length,
     reviews: reviews.length,
   }
-  const [selected, setSelected] = useState(() => sections.find(({ key }) => counts[key] > 0)?.key || 'other')
+  const [selected, setSelected] = useState(() => product?.has_generation
+    ? 'writeback'
+    : previewSections.find(({ key }) => counts[key] > 0)?.key || 'other')
   const productId = product?.id
   const generation = product?.generation_id
   useEffect(() => {

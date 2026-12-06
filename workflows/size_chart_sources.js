@@ -182,11 +182,14 @@ async function main({ params }) {
       });
   });
   const rule = product.rules?.requiredSizeChart ?? product.size_chart_required;
+  const unsupportedTemplate = (template.status === "unsupported" && product.rules?.requiredSizeTemplate === false
+    && !charts.length && !draft.sizeTemplateId);
   const required = (typeof rule === "boolean") ? rule : null;
   const images = [...found.values()].sort((a,b) => a.rank - b.rank);
   const context = {title: draft.title || source.title || product.source_title || "", sizes, template, required,
-    existing, texts, image_paths: images.map(item => item.path)};
-  const textRoute = !existing && texts.some(item => /\d/.test(item.text)) ? "read" : "skip";
+    existing, unsupported_template: unsupportedTemplate, texts, image_paths: images.map(item => item.path)};
+  const skipSearch = existing || unsupportedTemplate;
+  const textRoute = !skipSearch && texts.some(item => /\d/.test(item.text)) ? "read" : "skip";
   return {context: JSON.stringify(context), text_route: textRoute,
-    image_tasks: existing ? [] : images.map(({url,path}) => JSON.stringify({url,path}))};
+    image_tasks: skipSearch ? [] : images.map(({url,path}) => JSON.stringify({url,path}))};
 }

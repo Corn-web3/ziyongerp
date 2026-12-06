@@ -2,8 +2,8 @@ import unittest
 from copy import deepcopy
 from unittest.mock import Mock, patch
 
-from backend.miaoshou import Miaoshou, MiaoshouError, allow_estimated_net_weight
-from backend.size_templates import resolve_size_template
+from backend.miaoshou import SAVE, Miaoshou, MiaoshouError, MiaoshouMissingTemplate, allow_estimated_net_weight
+from backend.size_templates import AmbiguousSizeTemplateError, NoSizeTemplateError, resolve_size_template
 
 
 class TemplateSelectionTests(unittest.TestCase):
@@ -28,8 +28,45 @@ class TemplateSelectionTests(unittest.TestCase):
                                              "elementIdAndIsRangeMap": {str(k): False for k in (2, 3, 4, 5)}}}
         self.load = Mock(side_effect=lambda t: self.defs[t["sizeTemplateId"]])
 
-    def resolve(self, report=None, preferred=None):
-        return resolve_size_template(self.catalog, self.draft, report or {}, self.load, preferred_template=preferred)
+    def resolve(self, report=None, preferred=None, choice=None):
+        return resolve_size_template(self.catalog, self.draft, report or {}, self.load, preferred_template=preferred,
+                                     template_choice=choice)
+
+    def test_ambiguity_only_offers_valid_tied_matches_and_choice_overrides_soft_preference(self):
+        self.draft["title"] = "可拆卸猫窝内部尺寸和猫窝外部尺寸"
+        for entry, name in zip(self.catalog["sizeTemplateList"], ["猫窝内部尺寸", "猫窝外部尺寸", "可拆卸", "其他"]):
+            entry["name"] = name
+            entry["sample"] = "not public"
+        self.defs["3"]["sizeCharts"]["elementIdAndIsRangeMap"]["2"] = True
+        with self.assertRaises(AmbiguousSizeTemplateError) as caught:
+            self.resolve()
+        self.assertEqual(caught.exception.choices, [
+            {"sizeTemplateId": "1", "sizeTemplateSource": "erp", "name": "猫窝内部尺寸"},
+            {"sizeTemplateId": "2", "sizeTemplateSource": "erp", "name": "猫窝外部尺寸"}])
+        self.load.reset_mock()
+        chosen = {"cid": "1495", "sizeTemplateId": "2", "sizeTemplateSource": "erp"}
+        template, _, _ = self.resolve(preferred=caught.exception.choices[0], choice=chosen)
+        self.assertEqual(template["sizeTemplateId"], "2")
+        self.load.assert_called_once_with(template)
+
+    def test_manual_choice_cannot_change_binding_category_species_or_fall_back(self):
+        choice = {"cid": "1495", "sizeTemplateId": "1", "sizeTemplateSource": "erp"}
+        for change in ({"cid": "900"}, {"sizeTemplateId": "999"}, {"sizeTemplateSource": "api"}):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                self.resolve(choice={**choice, **change})
+        self.draft["sizeCharts"] = [{"sizeTemplateId": "2", "sizeTemplateSource": "erp"}]
+        with self.assertRaisesRegex(ValueError, "绑定"):
+            self.resolve(choice=choice)
+        del self.draft["sizeCharts"]
+        self.catalog["sizeTemplateList"][0]["name"] = "狗窝"
+        with self.assertRaisesRegex(ValueError, "物种"):
+            self.resolve(choice=choice)
+        self.load.assert_not_called()
+        self.catalog["sizeTemplateList"][0]["name"] = "宠物用品"
+        self.defs["1"]["sizeCharts"]["elementIdAndIsRangeMap"]["2"] = True
+        with self.assertRaisesRegex(ValueError, "范围"):
+            self.resolve(choice=choice)
+        self.assertEqual(self.load.call_count, 1)
 
     def test_old_four_rows_and_new_input_select_same_template(self):
         for report in ({}, {"size_rows": [{"scope": "商品", "cells": [{"field": f, "mm": 30}
@@ -113,8 +150,16 @@ class TemplateSelectionTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "净重"):
             self.resolve()
         self.catalog["sizeTemplateList"] = []
-        with self.assertRaisesRegex(ValueError, "未提供.*尺码模板"):
+        with self.assertRaisesRegex(NoSizeTemplateError, "未提供.*尺码模板"):
             self.resolve()
+
+    def test_only_an_explicit_empty_list_means_missing(self):
+        for response in (None, {}, [], {"sizeTemplateList": None}, {"sizeTemplateList": {}},
+                         {"sizeTemplateList": ""}, {**self.catalog, "sizeTemplateList": [None]}):
+            with self.subTest(response=response), self.assertRaises(ValueError) as caught:
+                resolve_size_template(response, self.draft, {}, self.load)
+            self.assertNotIsInstance(caught.exception, NoSizeTemplateError)
+        self.load.assert_not_called()
 
     def test_required_chart_is_checked_even_when_no_attribute_review(self):
         client = Miaoshou.__new__(Miaoshou)
@@ -167,3 +212,105 @@ class TemplateSelectionTests(unittest.TestCase):
             with self.assertRaisesRegex(MiaoshouError, "关闭净重推断"):
                 client.return_generated("5", "2", self.draft, result)
             submit.assert_not_called()
+
+    def test_template_unsupported_category_skips_size_chart_and_saves_other_fields(self):
+        client = Miaoshou.__new__(Miaoshou)
+        empty_catalog = {"classType": 0, "minSizeChartNum": 1, "sizeTemplateList": []}
+        cat_rules = {"requiredSizeChart": True, "requiredSizeTemplate": False}
+        draft = {**self.draft, "cid": "1682"}
+        for proposal in (
+            {"size_chart": {"required": True, "generation_complete": True, "ready_for_writeback": False,
+                            "template_required": False, "size_rows": [{"size": "小号", "scope": "商品",
+                            "cells": [{"field": "长度", "mm": 350}]}]}},
+            {"size_chart": {"status": "待补齐", "rows": []}},
+            {},
+        ):
+            calls = []
+            def fake_call(path, payload):
+                calls.append((path, payload))
+                if path.endswith("get_size_template_list"):
+                    return empty_catalog
+                return {}
+            with (patch.object(client, "unpublished"), patch.object(client, "detail", return_value=draft),
+                  patch.object(client, "category_rules", return_value=cat_rules),
+                  patch("backend.miaoshou.build_return_draft", return_value={"title": "PetBag"}),
+                  patch.object(client, "_call", side_effect=fake_call)):
+                receipt = {}
+                msg = client.return_generated("5", "2", draft, proposal, template_receipt=receipt)
+            self.assertEqual(receipt, {"cid": "1682", "requiredSizeTemplate": False,
+                                       "sizeChartTemplate": {"status": "unsupported", "catalogEmpty": True}})
+            self.assertIn("不支持尺码表模板", msg)
+            self.assertIn("尺寸图", msg)
+            self.assertEqual([p.rsplit("/", 1)[-1] for p, _ in calls],
+                             ["get_size_template_list", "save_shop_collect_item_info"])
+            self.assertNotIn("sizeCharts", calls[-1][1]["shopCollectItemInfo"])
+
+    def test_manual_choice_bound_to_generation_is_rechecked_even_without_echo_or_required_chart(self):
+        client = Miaoshou.__new__(Miaoshou)
+        choice = {"cid": "1495", "sizeTemplateId": "3", "sizeTemplateSource": "erp"}
+        preferred = {"sizeTemplateId": "2", "sizeTemplateSource": "erp"}
+        with (patch.object(client, "unpublished"), patch.object(client, "detail", return_value=self.draft),
+              patch.object(client, "category_rules", return_value={"requiredSizeTemplate": False}),
+              patch("backend.miaoshou.build_return_draft", return_value={"title": "猫窝"}),
+              patch.object(client, "_call", side_effect=[self.catalog, self.defs["3"], None]) as request):
+            receipt = {}
+            client.return_generated("5", "2", self.draft, {}, template_choice=choice, preferred_template=preferred,
+                                    template_receipt=receipt)
+            self.assertEqual(receipt["sizeChartTemplate"]["sizeTemplateId"], "3")
+            self.assertEqual(request.call_args_list[1].args[1]["sizeTemplateId"], 3)
+            self.assertEqual(request.call_args.args[0], SAVE)
+
+    def test_deleted_or_conflicting_manual_choice_never_reaches_save(self):
+        client = Miaoshou.__new__(Miaoshou)
+        choice = {"cid": "1495", "sizeTemplateId": "3", "sizeTemplateSource": "erp"}
+        with (patch.object(client, "unpublished"), patch.object(client, "detail", return_value=self.draft) as detail,
+              patch.object(client, "category_rules", return_value={"requiredSizeTemplate": False}),
+              patch.object(client, "_call", return_value={"sizeTemplateList": []}) as request):
+            with self.assertRaises(MiaoshouMissingTemplate):
+                client.return_generated("5", "2", self.draft, {}, template_choice=choice)
+            self.assertEqual(request.call_count, 1)
+            request.reset_mock()
+            for report in ({"size_chart": {"sizeTemplateId": "2"}},
+                           {"writeback": {"changes": [{"path": ["sizeCharts"], "value": [
+                               {"sizeTemplateId": "3", "sizeTemplateSource": "api"}]}]}}):
+                with self.subTest(report=report), self.assertRaisesRegex(MiaoshouError, "手选模板不一致"):
+                    client.return_generated("5", "2", self.draft, report, template_choice=choice)
+            detail.return_value = {**self.draft, "cid": "1665"}
+            with self.assertRaisesRegex(MiaoshouError, "草稿类目"):
+                client.prepare_return("5", "2", self.draft, {}, template_choice=choice)
+            request.assert_not_called()
+
+    def test_required_size_template_true_or_incompatible_templates_still_block_save(self):
+        client = Miaoshou.__new__(Miaoshou)
+        proposal = {"size_chart": {"required": True, "generation_complete": True, "size_rows": [
+            {"size": "M", "scope": "商品", "cells": [{"field": "胸围", "mm": 350}]}]}}
+        # Case 1: requiredSizeTemplate=True with empty list must still fail closed.
+        with (patch.object(client, "unpublished"), patch.object(client, "detail", return_value=self.draft),
+              patch.object(client, "category_rules",
+                           return_value={"requiredSizeChart": True, "requiredSizeTemplate": True}),
+              patch.object(client, "_call", return_value={"sizeTemplateList": []}) as call):
+            with self.assertRaisesRegex(MiaoshouMissingTemplate, "未提供.*尺码模板") as caught:
+                client.return_generated("5", "2", self.draft, proposal)
+            self.assertEqual(caught.exception.cid, "1495")
+            self.assertIs(caught.exception.required_template, True)
+            self.assertTrue(all(not c.args[0].endswith("save_shop_collect_item_info") for c in call.call_args_list))
+
+        # Case 2: requiredSizeTemplate=False but non-empty incompatible template list must NOT be silently skipped.
+        with (patch.object(client, "unpublished"), patch.object(client, "detail", return_value=self.draft),
+              patch.object(client, "category_rules",
+                           return_value={"requiredSizeChart": True, "requiredSizeTemplate": False}),
+              patch.object(client, "_size_template", side_effect=ValueError("妙手模板与当前尺码表不兼容：模板未启用胸围")),
+              patch.object(client, "_call") as submit):
+            with self.assertRaisesRegex(MiaoshouError, "不兼容"):
+                client.return_generated("5", "2", self.draft, proposal)
+            submit.assert_not_called()
+
+        # Case 3: requiredSizeTemplate=False but draft already has sizeTemplateId must NOT skip.
+        bound_draft = {**self.draft, "sizeTemplateId": "99"}
+        with (patch.object(client, "unpublished"), patch.object(client, "detail", return_value=bound_draft),
+              patch.object(client, "category_rules",
+                           return_value={"requiredSizeChart": True, "requiredSizeTemplate": False}),
+              patch.object(client, "_call", return_value={"sizeTemplateList": []}) as call):
+            with self.assertRaisesRegex(MiaoshouError, "未提供.*尺码模板"):
+                client.return_generated("5", "2", bound_draft, proposal)
+            self.assertTrue(all(not c.args[0].endswith("save_shop_collect_item_info") for c in call.call_args_list))

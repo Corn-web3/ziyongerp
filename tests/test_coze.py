@@ -157,12 +157,105 @@ class CozeTests(unittest.TestCase):
             self.client.generate({})
         self.client.opener.open.side_effect = None
         self.client.opener.open.return_value = response({"code": 5000, "msg": "node failed"})
-        with self.assertRaises(CozeUncertain):
+        with patch.dict(os.environ, {"COZE_RETRY_5000": "0"}), self.assertRaises(CozeUncertain):
             self.client.generate({})
         self.client.opener.open.return_value = response({"code": 4200, "msg": "请发布工作流"})
         with self.assertRaises(CozeError) as error:
             self.client.generate({})
         self.assertNotIsInstance(error.exception, CozeUncertain)
+
+    def test_generate_and_repair_retry_5000_once_while_writeback_never_replays(self):
+        ok_data = json.dumps({"output": json.dumps({"titles": {"en_title": "Bowl"}})})
+        self.client.opener.open.side_effect = [
+            response({"code": 5000, "msg": "internal error"}),
+            response({"code": 0, "data": ok_data}),
+        ]
+        with patch("backend.coze.time.sleep") as sleep:
+            self.assertEqual(self.client.generate({}), {"titles": {"en_title": "Bowl"}})
+        self.assertEqual(self.client.opener.open.call_count, 2)
+        sleep.assert_called_once()
+
+        # Two consecutive 5000s still raise CozeUncertain with concurrency hint.
+        self.client.opener.open.reset_mock()
+        self.client.opener.open.side_effect = [
+            response({"code": 5000, "msg": "internal error"}),
+            response({"code": 5000, "msg": "internal error"}),
+        ]
+        with patch("backend.coze.time.sleep") as sleep, self.assertRaisesRegex(CozeUncertain, "并发超限"):
+            self.client.generate({})
+        self.assertEqual(self.client.opener.open.call_count, 2)
+        sleep.assert_called_once()
+
+        # Standalone size repair retries 5000 once.
+        self.client.opener.open.reset_mock()
+        cells = [{"id": "c1", "g": 450, "reason": "估算"}]
+        self.client.opener.open.side_effect = [
+            response({"code": 5000, "msg": "internal error"}),
+            response({"code": 0, "data": json.dumps({"output": json.dumps({"cells": cells})})}),
+        ]
+        with patch("backend.coze.time.sleep") as sleep:
+            self.assertEqual(self.client.estimate_size_cells({"missing": [{"id": "c1"}]}), {"cells": cells})
+        self.assertEqual(self.client.opener.open.call_count, 2)
+        sleep.assert_called_once()
+
+        # Dedicated writeback workflow must NEVER auto-replay on 5000.
+        self.client.opener.open.reset_mock()
+        self.client.writeback_id = "999"
+        output = receipt([TITLE_CHANGE])
+        pending = verify_result(output, DRAFT, DRAFT, "40", "500")["changes"]
+        self.client.opener.open.side_effect = [response({"code": 5000, "msg": "after write"})]
+        with patch("backend.coze.time.sleep") as sleep, self.assertRaises(CozeUncertain):
+            self.client.retry_write({}, output, pending)
+        self.client.opener.open.assert_called_once()
+        sleep.assert_not_called()
+
+        # Non-finite or out-of-range retry delays fall back to 8s safely.
+        from backend.coze import _retry_delay_seconds
+        for bad in ("inf", "nan", "-3", "999", "abc"):
+            with patch.dict(os.environ, {"COZE_RETRY_DELAY": bad}):
+                self.assertEqual(_retry_delay_seconds(), 8.0)
+
+    def test_4013_concurrency_limit_retries_twice_with_backoff_only_on_readonly(self):
+        cells = [{"id": "c1", "g": 450, "reason": "估算"}]
+        ok_repair = response({"code": 0, "data": json.dumps({"output": json.dumps({"cells": cells})})})
+        self.client.opener.open.side_effect = [
+            response({"code": 4013, "msg": "Model concurrency limit has been reached."}),
+            response({"code": 4013, "msg": "Model concurrency limit has been reached."}),
+            ok_repair,
+        ]
+        with patch("backend.coze.time.sleep") as sleep:
+            self.assertEqual(self.client.estimate_size_cells({"missing": [{"id": "c1"}]}), {"cells": cells})
+        self.assertEqual(self.client.opener.open.call_count, 3)
+        self.assertEqual([c.args[0] for c in sleep.call_args_list], [12.0, 24.0])
+
+        # Three consecutive 4013s on generate raise CozeUncertain with concurrency hint.
+        self.client.opener.open.reset_mock()
+        self.client.opener.open.side_effect = [
+            response({"code": 4013, "msg": "Model concurrency limit has been reached."}) for _ in range(3)
+        ]
+        with patch("backend.coze.time.sleep") as sleep, self.assertRaisesRegex(CozeUncertain, "每分钟调用次数超限"):
+            self.client.generate({})
+        self.assertEqual(self.client.opener.open.call_count, 3)
+        self.assertEqual([c.args[0] for c in sleep.call_args_list], [12.0, 24.0])
+
+        # COZE_RETRY_5000=0 disables 4013 retries too, and retry_write never replays on 4013.
+        self.client.opener.open.reset_mock()
+        self.client.opener.open.side_effect = [response({"code": 4013, "msg": "busy"})]
+        with patch.dict(os.environ, {"COZE_RETRY_5000": "0"}), patch("backend.coze.time.sleep") as sleep, \
+                self.assertRaises(CozeUncertain):
+            self.client.generate({})
+        self.client.opener.open.assert_called_once()
+        sleep.assert_not_called()
+
+        self.client.opener.open.reset_mock()
+        self.client.writeback_id = "999"
+        output = receipt([TITLE_CHANGE])
+        pending = verify_result(output, DRAFT, DRAFT, "40", "500")["changes"]
+        self.client.opener.open.side_effect = [response({"code": 4013, "msg": "busy"})]
+        with patch("backend.coze.time.sleep") as sleep, self.assertRaises(CozeUncertain):
+            self.client.retry_write({}, output, pending)
+        self.client.opener.open.assert_called_once()
+        sleep.assert_not_called()
 
     def test_async_plan_rejection_does_not_dispatch_or_replay(self):
         self.client.opener.open.return_value = response({"code": 4026, "msg": "is_async requires Coze Professional"})
