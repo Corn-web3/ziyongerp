@@ -40,17 +40,25 @@ function Preflight({ report, pending, disabled, onCheck, error, stale, onReview 
         </button>}
       </div>
       {status === 'stale' ? <p role="alert">{stale}</p>
-        : !status || running ? <p>预检会尝试补齐缺失项，逐款核对材积重量。包装尺寸或毛重异常时，只重估 AI 填写的数据，保留妙手原值。预检不会保存到妙手。</p>
+        : !status || running ? <p>缺少售卖件数时，AI 会逐款重新识图。预检会核对材积重量，对不合规的包装尺寸或毛重（含妙手原值）重新估算，修复后自动复检。预检不会保存到妙手。</p>
         : <>
           {report.message && report.message !== preflightLabels[status] && <p>{report.message}</p>}
           {issues.length > 0 && <ul>{issues.map((issue, i) => <li key={i}>{issue}</li>)}</ul>}
+          {report.package_attempts?.length > 0 && <details>
+            <summary>包装重估记录（{report.package_attempts.length} 轮）</summary>
+            <ul>{report.package_attempts.map(item => <li key={item.attempt}>
+              第 {item.attempt} 轮 · {item.image_count ? `参考 ${item.image_count} 张原图` : '仅参考文字资料'}
+              {' · '}通过包装校验 {item.accepted}/{item.requested} 款{item.reason && ' · ' + item.reason}
+            </li>)}</ul>
+          </details>}
           {onReview && <p role="alert">预检记录已更新，请核对最新结果后再回传。</p>}
           {patches.length > 0 && <details key={report.preflight_id} open={onReview || hasPackagingRepair ? true : undefined}>
             <summary>查看修复记录（{patches.length} 项）</summary>
             <ul>{patches.map((patch, i) => <li key={i}>
               {patch.label || [patch.target, patch.field_label].filter(Boolean).join(' · ')}
               {patch.kind === 'packaging' ? '　' : ' → '}<strong>{patch.value_label ?? patch.value}</strong>
-              <div>{patch.kind === 'packaging' ? 'AI 重新估算' : ({ ai: 'AI 判断', default: '默认值', rule: '规则补填' })[patch.source] || '自动补填'}
+              <div>{({ packaging: 'AI 重新估算', quantity: 'AI 重新识图' })[patch.kind] ||
+                ({ ai: 'AI 判断', default: '默认值', rule: '规则补填' })[patch.source] || '自动补填'}
                 {patch.reason && ' · ' + patch.reason}</div>
             </li>)}</ul>
           </details>}

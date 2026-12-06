@@ -3,8 +3,8 @@ from copy import deepcopy
 from decimal import Decimal
 
 from .attributes import _entry, apply_attribute_review, resolve_parent_ids
-from .package_volume import apply_package_repairs
-from .sku_return import apply_sku_reports, sku_repair_targets
+from .package_volume import apply_package_repairs, authorize_package_estimates
+from .sku_return import apply_sku_reports, sku_repair_targets, with_quantity_repairs
 from .results import (MAIN_IMAGE_COUNT, TITLE_FIELDS, _equal, _field_label, _number, _original_url, image_selection,
                       matches_product, result_image_gallery, sku_packaging_values)
 from .writeback_repair import _find_attr_rule, apply_post_draft_patches, apply_pre_sku_patches, packaging_fact, validate_patch
@@ -44,8 +44,13 @@ CATEGORY_GUIDES = {
 }
 
 
-def return_main_images(before, current, result):
-    urls = [image["url"] for image in result_image_gallery(result, before)]
+def return_main_images(before, current, result, *, live_fingerprints=None):
+    if "image_plan" in result:
+        from .image_pipeline import selected_gallery
+        gallery = selected_gallery(result["image_plan"], check_live=True, live_fingerprints=live_fingerprints)
+        urls = [image["url"] for image in gallery]
+    else:
+        urls = [image["url"] for image in result_image_gallery(result, before)]
     if len(urls) != MAIN_IMAGE_COUNT:
         raise ValueError(f"当前只有 {len(urls)} 张不重复的商品图片，还缺 {MAIN_IMAGE_COUNT - len(urls)} 张，"
                          f"请补足 {MAIN_IMAGE_COUNT} 张主图后再回传。")
@@ -78,7 +83,9 @@ def _generated_fields(before, result):
             propose(tuple(path), title)
 
     replacements = {}
-    for task in result.get("image_tasks") or []:
+    # The independent plan only manages the main gallery. Legacy task candidates
+    # must not leak into SKU/variant slots when reprocessing an older product.
+    for task in ([] if "image_plan" in result else result.get("image_tasks") or []):
         source, candidate, _ = image_selection(task)
         if source and candidate and source != candidate:
             if source in replacements and replacements[source] != candidate:
@@ -158,7 +165,7 @@ def _apply_attribute_repairs(patches, payload, result, rules):
 
 
 def build_return_draft(shop, draft_id, before, current, result, *, attribute_rules=None, approved_attribute_pids=(),
-                       price_bases=None, repair_patches=(), package_estimates=None):
+                       price_bases=None, repair_patches=(), package_estimates=None, live_fingerprints=None):
     for draft in (before, current):
         if (not isinstance(draft, dict) or str(draft.get("detailId")) != str(draft_id)
                 or str(draft.get("shopId")) != str(shop)):
@@ -187,12 +194,12 @@ def build_return_draft(shop, draft_id, before, current, result, *, attribute_rul
     if guide:
         payload["productGuideFileName"] = guide["name"]
         payload["productGuideFileUrl"] = guide["url"]
-    payload["imgUrls"] = return_main_images(before, current, result)
+    payload["imgUrls"] = return_main_images(before, current, result, live_fingerprints=live_fingerprints)
     if repair_patches:
+        result = with_quantity_repairs(result, repair_patches)
         _apply_sku_repairs(repair_patches, payload, result)
     apply_sku_reports(result, before, payload, price_bases)
-    # Record only fields we actually fill in this assembly. A seller may have
-    # entered an identical number since generation, making it a protected value.
+    # Track actual fills separately from original values and later shop edits.
     if package_estimates is None:
         package_estimates = {}
     if "sku_packaging" in result:
@@ -202,14 +209,13 @@ def build_return_draft(shop, draft_id, before, current, result, *, attribute_rul
                 continue
             existing = target.get(field)
             # Zero is the empty placeholder used by some imported drafts.
-            # Leave other malformed entries for review instead of overwriting them.
+            # A malformed original is reviewed separately during preflight.
             if existing not in (None, "") and _number(existing) != 0:
                 continue
             if field == "weight" and _number(value).adjusted() > 30:
                 raise ValueError("包装毛重估值无效，请核实后再回传。")
             target[field] = int(_number(value)) if field == "weight" else str(value).strip()
             package_estimates.setdefault(sku, []).append(field)
-        apply_package_repairs(payload, repair_patches, package_estimates)
     fields = _generated_fields(before, result)
     resolve_parent_ids(payload.get("attributes"), attribute_rules)
     apply_attribute_review(payload, before, result.get("attribute_review") or [],
@@ -240,7 +246,10 @@ def build_return_draft(shop, draft_id, before, current, result, *, attribute_rul
         if not _equal(path, old, actual):
             raise ValueError("妙手中的字段已修改，请重新生成后再回传：" + label)
         target[path[-1]] = value
+    # Also check complete packages in older generations without a package report.
+    authorize_package_estimates(payload, before, current, package_estimates)
     if repair_patches:
+        apply_package_repairs(payload, repair_patches, package_estimates)
         # Existing and explicitly approved attributes take precedence over
         # the agent's suggestions. Re-check against the assembled selection.
         _apply_attribute_repairs(repair_patches, payload, result, attribute_rules)

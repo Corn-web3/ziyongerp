@@ -68,6 +68,9 @@ class Store:
                 CREATE TABLE IF NOT EXISTS template_indexes (
                     scope TEXT PRIMARY KEY, data_json TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS image_settings (
+                    scope TEXT PRIMARY KEY, settings_json TEXT NOT NULL
+                );
                 CREATE TABLE IF NOT EXISTS size_template_preferences (
                     scope TEXT NOT NULL, shop_id TEXT NOT NULL, category_id TEXT NOT NULL,
                     template_id TEXT NOT NULL, template_source TEXT NOT NULL,
@@ -185,6 +188,15 @@ class Store:
         with self.transaction() as db:
             db.execute("INSERT OR REPLACE INTO template_indexes VALUES (?,?)", (scope, encode(index)))
 
+    def image_settings(self, scope):
+        with self.transaction() as db:
+            row = db.execute("SELECT settings_json FROM image_settings WHERE scope=?", (scope,)).fetchone()
+            return json.loads(row[0]) if row else {}
+
+    def save_image_settings(self, scope, settings):
+        with self.transaction() as db:
+            db.execute("INSERT OR REPLACE INTO image_settings VALUES (?,?)", (scope, encode(settings)))
+
     def synchronize(self, scope, rows):
         with self.transaction() as db:
             db.execute("UPDATE products SET listed=0 WHERE scope=?", (scope,))
@@ -213,9 +225,11 @@ class Store:
         running = row["status"] == "running"
         status = "completed" if generated else "running" if running else "pending"
         phase = (row["phase"] or "") if running else ""
+        image_action = phase.startswith("images:")
         run_state = ("queued" if phase == "queued" else "generating") if running else None
         return {**{k: row[k] for k in fields}, "listed": bool(row["listed"]),
-                "status": status, "job_status": row["status"], "phase": phase,
+                "status": status, "job_status": row["status"], "phase": "images" if image_action else phase,
+                "stage": "正在处理商品图片" if image_action else row["stage"],
                 "preflight_status": row["preflight_status"] or "", "preflight_id": row["preflight_id"],
                 "run_state": run_state, "queue_position": None, "has_generation": generated,
                 "has_result": generated or bool(row["has_result"]), "can_rerun": Store.can_rerun(row)}
@@ -310,6 +324,57 @@ class Store:
             """, (attempt, encode(report), uid, generation_id))
             row.update(preflight=report, preflight_status="running", preflight_id=attempt)
             return attempt, row
+
+    def claim_image_action(self, uid, scope, generation, job):
+        """Reserve the product without changing the previous proposal or its evidence."""
+        with self.transaction() as db:
+            db.execute("BEGIN IMMEDIATE")
+            self._recover_preflights(db, scope, uid)
+            row = self._product(db, uid, scope)
+            if not row["listed"] or not row["has_generation"] or row["generation_id"] != generation:
+                raise ValueError("生成结果已更新或草稿不在列表中，请刷新后再处理图片。")
+            if row["status"] == "running" or row["write_in_progress"] or row["preflight_status"] == "running":
+                raise ValueError("商品正在执行、预检或回传，请稍后再处理图片。")
+            if (row["writeback"] or {}).get("status") in ("success", "unknown"):
+                raise ValueError("这份结果已回传或回传状态未确认，请核对妙手后重新生成。")
+            db.execute("""
+                UPDATE products SET phase='images:' || status,status='running',job=? WHERE id=?
+            """, (job, uid))
+            return row
+
+    def finish_image_action(self, row, job, raw=None):
+        """Atomically replace only the reserved revision. Never reuse an old preflight."""
+        uid = row["id"]
+        with self.transaction() as db:
+            db.execute("BEGIN IMMEDIATE")
+            current = self._product(db, uid, row["scope"])
+            if current["job"] != job or current["generation_id"] != row["generation_id"]:
+                return False
+            if raw is not None:
+                response = encode(raw)
+                db.execute("""
+                    UPDATE generated_results SET raw_json=?,generation_id=?,preflight_status=NULL,
+                        preflight_attempt=NULL,preflight_json=NULL,preflight_started_at=NULL
+                    WHERE product_id=?
+                """, (response, job, uid))
+                # A failed subsequent generation may have left different execution evidence.
+                db.execute("UPDATE products SET raw_json=? WHERE id=? AND raw_json=?",
+                           (response, uid, row["generated_raw"]))
+            db.execute("UPDATE products SET status=?,job=NULL,phase=? WHERE id=?",
+                       (row["status"], row["phase"], uid))
+            return True
+
+    def finish_generation_images(self, uid, job, raw):
+        """Publish image results to both snapshots only while this job still owns them."""
+        response = encode(raw)
+        with self.transaction() as db:
+            db.execute("BEGIN IMMEDIATE")
+            updated = db.execute("""
+                UPDATE generated_results SET raw_json=? WHERE product_id=? AND generation_id=?
+                    AND EXISTS (SELECT 1 FROM products WHERE id=? AND job=?)
+            """, (response, uid, job, uid, job))
+            if updated.rowcount:
+                db.execute("UPDATE products SET raw_json=? WHERE id=?", (response, uid))
 
     def start_preflight(self, uid, generation_id, attempt_id):
         """Start the timeout only when this exact worker leaves the queue."""
@@ -522,6 +587,12 @@ class Store:
     def recover(self, scope):
         with self.transaction() as db:
             self._recover_preflights(db, scope, restart=True)
+            # A single-image request never writes to Miaoshou. Its previous generation
+            # and preflight are intact unless both were atomically replaced.
+            db.execute("""
+                UPDATE products SET status=substr(phase,8),phase='',job=NULL
+                WHERE scope=? AND status='running' AND phase IN ('images:pending','images:completed')
+            """, (scope,))
             db.execute("""
                 UPDATE manual_writebacks SET status='unknown',message=?,updated_at=?
                 WHERE status='running' AND product_id IN (SELECT id FROM products WHERE scope=?)

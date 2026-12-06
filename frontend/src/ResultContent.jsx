@@ -2,6 +2,8 @@ import React, { useEffect, useId, useRef, useState } from 'react'
 import { api, displayValue } from './ui'
 import ResultGallery, { FailedEdits } from './ResultGallery'
 import WritebackPanel from './WritebackPanel'
+import ImageManager from './ImageManager'
+import { needsSceneReview, target } from './imagePlan'
 import AttributeReview from './AttributeReview'
 import './result-content.css'
 
@@ -109,7 +111,22 @@ function OtherResults({ result, raw }) {
   </>
 }
 
-export default function ResultContent({ result, raw, product, onReload }) {
+// A saved image changes the generation ID and invalidates every old approval.
+// Keep just the tab location on that transition, never the old preflight state.
+export default function ResultContent(props) {
+  const [updated, setUpdated] = useState(null)
+  const generation = props.product?.generation_id
+  return <ResultRevision key={generation} {...props} feedback={updated?.generation === generation ? updated?.message : null}
+    onSaved={(detail, message) => {
+      setUpdated({ generation: detail.generation_id, message })
+      props.onDetail(detail)
+      props.onReload()
+    }} />
+}
+
+function ResultRevision({ result, raw, product, onReload, onSaved, feedback }) {
+  const [imageDraft, setImageDraft] = useState(null)
+  const [imageBusy, setImageBusy] = useState('')
   const sections = product?.has_generation ? generatedSections : previewSections
   const { titles = [], images = [], main_images: previewImages = [], measurements = [], size_chart: chart, reviews = [], attribute_review: attributes } = result
   const [historical, setHistorical] = useState(null)
@@ -118,8 +135,10 @@ export default function ResultContent({ result, raw, product, onReload }) {
   const required = attributes?.filter(row => row.required && row.status !== 'inactive') ?? historical?.rows
   const failedEdits = images.filter(image => image.erase_failure)
   const originalCount = previewImages.filter(image => image.kind === '补充原图').length
-  const imageShortfall = previewImages.length < 5 && product?.has_generation
-    ? `回传需要 5 张主图，当前有 ${previewImages.length} 张，还缺 ${5 - previewImages.length} 张。` : ''
+  const waitingScenes = Array.isArray(result.image_plan?.items) ? result.image_plan.items.filter(needsSceneReview).length : 0
+  const imageShortfall = previewImages.length < target && product?.has_generation
+    ? `回传需要 ${target} 张主图，当前有 ${previewImages.length} 张，还缺 ${target - previewImages.length} 张。` +
+      (waitingScenes ? `请前往「图片」核对 ${waitingScenes} 张待确认的 AI 场景图。` : '') : ''
   const counts = {
     titles: titles.length,
     images: previewImages.length,
@@ -127,7 +146,7 @@ export default function ResultContent({ result, raw, product, onReload }) {
     attributes: required?.length,
     reviews: reviews.length,
   }
-  const [selected, setSelected] = useState(() => product?.has_generation
+  const [selected, setSelected] = useState(() => feedback ? 'images' : product?.has_generation
     ? 'writeback'
     : previewSections.find(({ key }) => counts[key] > 0)?.key || 'other')
   const productId = product?.id
@@ -179,15 +198,16 @@ export default function ResultContent({ result, raw, product, onReload }) {
     </div>
     {sections.map(({ key }) => <div key={key} id={id + '-panel-' + key} role="tabpanel"
       aria-labelledby={id + '-tab-' + key} tabIndex={0} className="result-type-panel" hidden={selected !== key}>
-      {selected === key && <>
+      {(selected === key || (key === 'images' && (imageDraft || imageBusy))) && <>
         {key === 'titles' && <Titles items={titles} />}
-        {key === 'images' && <>
+        {key === 'images' && <ImageManager plan={result.image_plan} product={product || {}} onSaved={onSaved} onReload={onReload}
+          feedback={feedback} draft={imageDraft} setDraft={setImageDraft} busy={imageBusy} setBusy={setImageBusy}>
           {previewImages.length > 0 && <ResultGallery entries={previewImages} title="回传主图"
             summary={`AI 候选图 ${previewImages.length - originalCount} 张 · 补充原图 ${originalCount} 张`} />}
           {imageShortfall && <p className="result-type-empty">{imageShortfall}</p>}
           {failedEdits.length > 0 && <FailedEdits images={failedEdits} />}
           {!previewImages.length && !failedEdits.length && !imageShortfall && <Empty>暂无可预览的候选图或商品原图。</Empty>}
-        </>}
+        </ImageManager>}
         {key === 'specs' && <Specifications measurements={measurements} chart={chart}
           hasPackagingRepair={product?.preflight_available && product.preflight?.patches?.some(patch => patch.kind === 'packaging')} />}
         {key === 'attributes' && (required != null || !generation
@@ -200,7 +220,8 @@ export default function ResultContent({ result, raw, product, onReload }) {
           ? <ul className="review-list">{reviews.map((text, i) => <li key={i}>{displayValue(text)}</li>)}</ul>
           : <Empty>本次返回没有待复核事项。</Empty>)}
         {key === 'other' && <OtherResults result={result} raw={raw} />}
-        {key === 'writeback' && <WritebackPanel product={product} onReload={onReload} imageShortfall={imageShortfall}
+        {key === 'writeback' && <WritebackPanel product={product} onReload={onReload} imageShortfall={imageBusy ? '图片正在处理，请稍后回传。'
+          : imageDraft ? '图片选图尚未保存，请先到「图片」保存或撤销调整。' : imageShortfall}
           viewedId={viewedId} setViewedId={setViewedId}
           approvedPids={approvedPids} onToggleCorrection={toggleCorrection} />}
       </>}

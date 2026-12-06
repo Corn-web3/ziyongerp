@@ -50,7 +50,7 @@ function ResultPreview({ product, onOpenDetails, pendingAction, submissionError,
     {submissionError && <p className="notice warn" role="alert">{submissionError}</p>}
     {error && <div className="notice warn" role="alert"><Icon name="info" size={17} /><span>读取生成结果失败。{error}</span>
       <button className="text-btn" onClick={() => setRetry(n => n + 1)}>重新读取</button></div>}
-    {detail?.result ? <ResultContent key={detail.generation_id} result={detail.result} raw={detail.raw_result} product={detail}
+    {detail?.result ? <ResultContent onDetail={setDetail} result={detail.result} raw={detail.raw_result} product={detail}
       onReload={() => { setRetry(n => n + 1); onChanged() }} />
       : !error && <div className="results-preview-state" role="status">
         <Icon name={detail ? 'info' : 'sync'} className={detail ? '' : 'spin'} size={19} />

@@ -108,10 +108,9 @@ def return_gaps(draft, rules, result, *, assembled=True, package_estimates=None)
                 problem, exceeded = package_problem(sku, required="sku_packaging" in result)
                 if problem:
                     issues.append(f"SKU {_sku_label(key, draft, result)} {problem}")
-                    if exceeded and (package_estimates or {}).get(key):
+                    if (package_estimates or {}).get(key):
                         targets[("reestimate_package", key)] = issues[-1]
-                        issues[-1] += "请复核 AI 估算的包装数据。"
-                    elif exceeded:
+                    if exceeded:
                         issues[-1] += "请在妙手核实实际包装尺寸和毛重。"
     if assembled:
         if not isinstance(rules, dict):

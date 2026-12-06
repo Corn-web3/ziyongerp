@@ -149,7 +149,7 @@ export default function ProductDrawer({ id, row, onClose, onChanged, pendingActi
       </>}
       {error ? <div className="notice warn" role="alert"><span>{error}</span><button className="text-btn" onClick={() => setReload(v => v + 1)}>重试</button></div>
         : !detail ? <p className="muted">正在读取详情…</p>
-        : detail.result ? <ResultContent key={detail.generation_id} result={detail.result} raw={detail.raw_result} product={detail}
+        : detail.result ? <ResultContent onDetail={setDetail} result={detail.result} raw={detail.raw_result} product={detail}
           onReload={() => { setReload(n => n + 1); onChanged() }} />
         : isQueued(detail) ? <p className="muted">{detail.queue_position != null
             ? `当前排在第 ${detail.queue_position} 位，前序商品完成后将自动开始生成。`

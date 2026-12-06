@@ -154,6 +154,13 @@ def _draft_image_sources(draft):
 
 def result_image_gallery(result, before, *, previews=None):
     """Select the same five main images for the gallery and the Miaoshou draft."""
+    if "image_plan" in result:
+        from .image_pipeline import selected_gallery
+        try:
+            return selected_gallery(result["image_plan"])
+        except ValueError:
+            # A broken smart plan must never fall back to unreviewed originals.
+            return []
     if previews is None:
         previews = _image_previews(result, _sku_names(result))
     selected = []
@@ -337,6 +344,7 @@ def _size_reference_images(result, main_images):
 
 def generation_preview(result, before):
     """Build display fields from a Coze output, without implying a remote write."""
+    from .image_pipeline import reviewable_plan
     sku_names = _sku_names(result)
     generated = _mapping(result.get("titles"))
     titles = [
@@ -367,6 +375,7 @@ def generation_preview(result, before):
     return {
         "outcome": "review", "message": "已生成建议，需复核", "changes": [], "titles": titles,
         "reviews": reviews, "images": images, "main_images": main_images,
+        **({"image_plan": reviewable_plan(_mapping(result["image_plan"]))} if "image_plan" in result else {}),
         "measurements": _measurements(result, sku_names, before),
         "size_chart": {"status": chart_status, "rows": chart_rows, "size_rows": size_rows,
                        "issues": _list(chart.get("issues")),

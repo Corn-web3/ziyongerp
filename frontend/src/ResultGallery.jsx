@@ -1,7 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react'
 import { Icon } from './ui'
 
-function Picture({ item, fullSize = false }) {
+export function Picture({ item, fullSize = false }) {
   const [failed, setFailed] = useState(false)
   if (failed) {
     return <span className="picture-error" role="img" aria-label={item.label + '加载失败'}>
@@ -12,7 +12,7 @@ function Picture({ item, fullSize = false }) {
     loading={fullSize ? 'eager' : 'lazy'} onError={() => setFailed(true)} />
 }
 
-function ImageViewer({ entries, initialIndex, onClose }) {
+export function ImageViewer({ entries, initialIndex, onClose, compare = false }) {
   const dialog = useRef(null)
   const [position, setPosition] = useState(initialIndex)
   const index = Math.min(position, entries.length - 1)
@@ -27,28 +27,33 @@ function ImageViewer({ entries, initialIndex, onClose }) {
     setPosition((index + offset + entries.length) % entries.length)
   }
 
-  return <dialog ref={dialog} className="image-viewer" aria-label="大图预览"
+  return <dialog ref={dialog} className={'image-viewer' + (compare ? ' image-compare' : '')} aria-label={compare ? '图片对比' : '大图预览'}
     onCancel={e => { e.preventDefault(); e.stopPropagation(); onClose() }}
     onClick={e => { e.stopPropagation(); if (e.target === dialog.current) onClose() }}
     onKeyDown={e => {
-      if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
+      if (!compare && (e.key === 'ArrowLeft' || e.key === 'ArrowRight')) {
         e.preventDefault()
         move(e.key === 'ArrowLeft' ? -1 : 1)
       }
     }}>
     <div className="viewer-body">
-      <header className="viewer-head"><div><strong>{item.label}</strong><small>{[item.sku, item.status].filter(Boolean).join(' · ')}</small></div>
+      <header className="viewer-head"><div><strong>{compare ? '图片对比' : item.label}</strong><small>{[item.sku, item.status].filter(Boolean).join(' · ')}</small></div>
         <button className="icon-btn" type="button" aria-label="关闭大图" autoFocus onClick={onClose}><Icon name="close" /></button>
       </header>
-      <div className="viewer-canvas"><Picture key={item.url} item={item} fullSize /></div>
-      <footer className="viewer-footer">
+      {compare ? <div className="compare-columns">{entries.map(entry => <figure key={entry.url}>
+        <figcaption>{entry.label}</figcaption>
+        <a className="viewer-canvas" href={entry.url} target="_blank" rel="noopener noreferrer">
+          <Picture item={entry} fullSize />
+        </a>
+      </figure>)}</div> : <div className="viewer-canvas"><Picture key={item.url} item={item} fullSize /></div>}
+      {compare ? <footer className="viewer-footer">点按图片可打开大图</footer> : <footer className="viewer-footer">
         <a href={item.url} target="_blank" rel="noopener noreferrer">打开图片源文件</a>
         <div className="viewer-controls">
           {entries.length > 1 && <button type="button" className="icon-btn prev-image" aria-label="上一张图片" onClick={() => move(-1)}><Icon name="next" /></button>}
           <span aria-live="polite">{index + 1} / {entries.length}</span>
           {entries.length > 1 && <button type="button" className="icon-btn" aria-label="下一张图片" onClick={() => move(1)}><Icon name="next" /></button>}
         </div>
-      </footer>
+      </footer>}
     </div>
   </dialog>
 }

@@ -1,4 +1,4 @@
-"""Validate the outgoing SKU package and constrain re-estimates to generated fields."""
+"""Validate SKU packages and bind re-estimates to unchanged draft data."""
 from decimal import Decimal, localcontext
 
 from .results import PACKAGING_FIELDS, positive_number
@@ -38,6 +38,9 @@ def package_problem(sku, *, required=True):
     length, width, height, weight = (fields[k] for k in ("length", "width", "height", "weight"))
     if weight != weight.to_integral_value():
         return "包装毛重须为整数克，无法校验材积重量，请在妙手核实。", False
+    net = _amount(sku.get("netWeight"))
+    if net is not None and weight <= net:
+        return f"包装毛重 {weight} g 须高于净重 {net} g。", False
     with localcontext() as ctx:
         ctx.prec = 96
         volume = length * width * height
@@ -52,12 +55,34 @@ def package_snapshot(sku):
     return {k: sku.get(k) for k in (*PACKAGING_FIELDS, "netWeight")}
 
 
+def authorize_package_estimates(payload, before, current, estimates):
+    """Extend actual AI fills to unchanged originals only for a failing package."""
+    originals = before.get("skuMap") or {}
+    live = current.get("skuMap") or {}
+    for key, sku in (payload.get("skuMap") or {}).items():
+        original = originals.get(key)
+        if not isinstance(original, dict) or not isinstance(sku, dict) or not isinstance(live.get(key), dict):
+            continue
+        problem, oversized = package_problem(sku)
+        if not problem or any(sku.get(k) in (None, "") for k in PACKAGING_FIELDS):
+            estimates.pop(key, None)
+            continue
+        # Never reinterpret a newer seller edit as an original, even when it
+        # happens to match a generated estimate. Keep the old volume-only
+        # fallback for fields actually filled alongside such an edit.
+        if package_snapshot(live[key]) != package_snapshot(original):
+            if not oversized:
+                estimates.pop(key, None)
+            continue
+        estimates[key] = list(PACKAGING_FIELDS)
+
+
 def checked_estimate(candidate, sku, allowed):
     """Validate one atomic proposal. No rounding or calculated replacement values."""
     values = candidate.get("values")
     if not allowed or not isinstance(values, dict) or not values or not set(values) <= set(allowed):
         return None
-    if not package_problem(sku)[1]:
+    if not package_problem(sku)[0]:
         return None
     clean = {}
     for field, value in values.items():

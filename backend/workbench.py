@@ -14,14 +14,19 @@ from uuid import uuid4
 from .attributes import attribute_approval_key, draft_required_attributes, review_attributes
 from .chart_repair import repair_required_chart
 from .coze import Coze, CozeError, CozeUncertain
+from .image_actions import image_action
+from .image_dispatch import ImageDispatch
+from .image_pipeline import process_images, validate_settings
 from .miaoshou import (MiaoshouError, MiaoshouGlobalError, MiaoshouMissingTemplate, MiaoshouWriteUncertain,
                        ReturnValidationError, SizeChartRepairNeeded)
+from .package_evidence import collect_package_evidence
 from .preflight import public_preflight, simulate
 from .writeback_repair import apply_pre_sku_patches
-from .results import (_sku_names, generation_preview, matches_product, populated_native_chart, preview_result,
+from .results import (_original_url, _sku_names, generation_preview, matches_product, populated_native_chart, preview_result,
                       required_chart_error, verify_result)
 from .sale_attributes import apply_autofilled_size_to_draft, public_autofill_notice
-from .sku_return import applied_price_record, apply_sku_reports, input_price_bases, pricing_input, reusable_price_bases
+from .sku_return import (applied_price_record, apply_sku_reports, input_price_bases, pricing_input,
+                         reusable_price_bases, with_quantity_repairs)
 from .storage import encode, now
 from .template_audit import audit_templates, category_path, remember_product
 from .template_editor import open_template_editor
@@ -58,6 +63,19 @@ def _template_choice(body):
     return choice
 
 
+def _package_evidence(row, before, result):
+    # A failed regeneration can leave newer supplier input beside an older successful result.
+    payload = {}
+    if row.get("input_json") and row.get("raw_json") == row.get("generated_raw"):
+        payload = json.loads(row["input_json"])
+    facts, candidates = collect_package_evidence(before, result, payload)
+    for key, sku in (before.get("skuMap") or {}).items():
+        url = _original_url(sku.get("imgUrl")) if isinstance(sku, dict) else None
+        if url:
+            candidates.append(dict(url=url, label="规格原图", sku_key=key))
+    return facts, candidates
+
+
 def _sku_submission_preview(result, before, price_bases=None, preflight=None):
     if not ("sku_pricing" in result or "sku_quantities" in result):
         return None
@@ -67,6 +85,7 @@ def _sku_submission_preview(result, before, price_bases=None, preflight=None):
             draft["skuMap"][key]["individuallyPacked"] = flag
     apply_pre_sku_patches(draft, (preflight or {}).get("patches"))
     try:
+        result = with_quantity_repairs(result, (preflight or {}).get("patches"))
         apply_sku_reports(result, before, draft, price_bases)
     except ValueError as exc:
         return {"error": str(exc)}
@@ -172,6 +191,8 @@ class Workbench:
     def _submit_work(self, row, job):
         uid = row["id"]
         if _needs_generation_slot(row):
+            # Freeze the policy at enqueue time so a later switch cannot change a queued job.
+            row["_image_settings"] = self.image_settings()["settings"]
             start_now = False
             with self._gen_lock:
                 if len(self._gen_active) < self._gen_limit:
@@ -394,6 +415,92 @@ class Workbench:
         finally:
             self._editor_lock.release()
 
+    def image_settings(self):
+        check = getattr(self.workflow, "image_config_error", None)
+        problem = check() if check else "本地演示模式未连接扣子图片工作流。"
+        if not problem:
+            try:
+                from PIL import Image
+                Image.Resampling.LANCZOS
+            except (ImportError, AttributeError):
+                problem = "图片审核依赖 Pillow，请在工作台环境安装 requirements.txt 后重启。"
+        return dict(settings=validate_settings(self.store.image_settings(self.scope)),
+                    ready=not problem, reason=problem)
+
+    def configure_images(self, body):
+        state = self.image_settings()
+        try:
+            settings = validate_settings({**state["settings"], **body} if isinstance(body, dict) else body)
+        except ValueError as exc:
+            raise RequestError(str(exc)) from exc
+        if settings["mode"] == "smart" and not state["ready"]:
+            raise RequestError(state["reason"], 409)
+        self.store.save_image_settings(self.scope, settings)
+        return {**state, "settings": settings}
+
+    def _call_image(self, kind, payload):
+        with self._coze_slot():
+            return self.workflow.process_image(kind, payload)
+
+    def _image_dispatch(self, settings):
+        if not isinstance(self.workflow, Coze):
+            return self._call_image
+
+        def inspect_upload(content, title):
+            with self._coze_slot():
+                return self.workflow.inspect_candidate(content, title)
+
+        return ImageDispatch(self._call_image, inspect_upload, retries=settings.get("retries", 1))
+
+    def change_images(self, uid, body):
+        try:
+            action = image_action(body)
+        except ValueError as exc:
+            raise RequestError(str(exc)) from exc
+        state = self.image_settings()
+        if state["settings"]["mode"] != "smart" or not state["ready"]:
+            raise RequestError(state["reason"] or "请先启用智能图片处理。", 409)
+        job = uuid4().hex
+        try:
+            row = self.store.claim_image_action(uid, self.scope, body["generation_id"], job)
+        except ValueError as exc:
+            raise RequestError(str(exc), 409) from exc
+        committed = False
+        try:
+            raw = json.loads(row["generated_raw"])
+            before = json.loads(row["generated_before"] or "{}")
+            if not matches_product(raw, before, row["shop_id"], row["draft_id"]):
+                raise RequestError("当前生成结果与商品不符，请刷新后重新生成。", 409)
+            if action["action"] != "process" and not isinstance(raw.get("image_plan"), dict):
+                raise RequestError("请先处理这件商品的图片。", 409)
+            if "file" in action:
+                with self._coze_slot():
+                    action["url"] = self.workflow.upload_image(*action.pop("file"))
+            updated = process_images(raw, before, state["settings"], self._image_dispatch(state["settings"]), action=action)
+            committed = self.store.finish_image_action(row, job, updated)
+            if not committed:
+                raise RequestError("图片已更新，请刷新后重试。", 409)
+        except ValueError as exc:
+            raise RequestError(str(exc)) from exc
+        except CozeError as exc:
+            raise RequestError(str(exc), 502) from exc
+        finally:
+            if not committed:
+                self.store.finish_image_action(row, job)
+        if self.repair_pool is not None:
+            approvals = (row["preflight"] or {}).get("approved_attribute_pids", [])
+            self._auto_preflight(uid, job, approvals)
+        return self.detail(uid)
+
+    def _auto_preflight(self, uid, generation, approvals=None):
+        # Scheduling problems must never turn a committed proposal into a paid retry.
+        try:
+            self.preflight(uid, {"generation_id": generation, "approved_attribute_pids": approvals or []})
+        except RequestError as exc:
+            logging.info("Automatic preflight skipped (%s)", exc.status)
+        except Exception as exc:
+            logging.error("Automatic preflight could not start (%s)", type(exc).__name__)
+
     def listing(self):
         self._recover_failed_checks()
         self.sync(initial=True)
@@ -405,6 +512,7 @@ class Workbench:
             for item in result["items"]:
                 item.update(preflight_status="", preflight_id=None)
         self._apply_queue_state(result["items"])
+        result["image_settings"] = self.image_settings()
         return result
 
     def detail(self, uid):
@@ -463,7 +571,10 @@ class Workbench:
         except ValueError as exc:
             raise RequestError(str(exc), 409) from exc
         try:
-            self.repair_pool.submit(self._inspect_return, row, attempt)
+            # A partial recheck can reuse confirmed images only within this same generation.
+            previous = current.get("preflight") or {}
+            confirmed = previous.get("patches", []) if previous.get("status") == "review" else []
+            self.repair_pool.submit(self._inspect_return, row, attempt, confirmed)
         except RuntimeError as exc:
             self._finish_preflight(uid, row["generation_id"], attempt, dict(
                 status="failed", message="预检任务未启动，请重新检查。", issues=[], patches=[], rounds=0))
@@ -518,7 +629,7 @@ class Workbench:
         with self._unfinished_lock:
             self._unfinished_checks.add((uid, generation, attempt))
 
-    def _inspect_return(self, row, attempt):
+    def _inspect_return(self, row, attempt, confirmed=()):
         uid, generation = row["id"], row["generation_id"]
         try:
             if not self.store.start_preflight(uid, generation, attempt):
@@ -546,7 +657,8 @@ class Workbench:
                     return self.catalog.dry_run_return(row["shop_id"], row["draft_id"], before, result,
                                                        **options, **kwargs)
 
-            report = simulate(dry_run, self.repair_agent, result)
+            report = simulate(dry_run, self.repair_agent, result, previous=confirmed,
+                              package_evidence=_package_evidence(row, before, result))
             if repaired_chart and report["status"] == "passed":
                 report["repaired_chart"] = repaired_chart
         except Exception as exc:
@@ -888,23 +1000,23 @@ class Workbench:
             save(**fields)
             if (self.repair_pool is not None and view is not None and not row["manual_receipt"]
                     and new_response and matches_product(raw, before, shop, draft)):
-                # Scheduling problems must never turn an already completed generation into a retry.
-                try:
-                    self.preflight(uid, {"generation_id": job})
-                except RequestError as exc:
-                    logging.info("Automatic preflight skipped (%s)", exc.status)
-                except Exception as exc:
-                    logging.error("Automatic preflight could not start (%s)", type(exc).__name__)
+                self._auto_preflight(uid, job)
 
         raw = json.loads(row["raw_json"] or "null")
         before = json.loads(row["before_json"] or "null")
         payload = json.loads(row["input_json"] or "null")
+        image_settings = row.get("_image_settings") or (payload or {}).get("_image_settings") or {}
+        smart = image_settings.get("mode") == "smart"
         try:
             new_response = raw is None
+            process_new_images = smart and new_response and not row["manual_receipt"]
             if new_response:
                 if row["action"] == "check" and row["execute_id"]:
                     save(stage="查询扣子运行结果", phase="dispatch")
-                    raw = self.workflow.resume(row["execute_id"])
+                    if smart:
+                        raw = self.workflow.resume(row["execute_id"], workflow_id=payload["_smart_id"])
+                    else:
+                        raw = self.workflow.resume(row["execute_id"])
                 elif row["action"] == "check":
                     save(stage="核对上次执行", phase="verify")
                     self.catalog.detail(shop, draft)
@@ -941,13 +1053,24 @@ class Workbench:
                     bases = reusable_price_bases(before, json.loads(row["applied_prices_json"] or "null"))
                     if bases:
                         payload["detail"] = pricing_input(payload["detail"], bases)
-                    save(before_json=encode(before), input_json=encode(payload))
+                    saved_payload = payload
+                    if smart:
+                        problem = self.image_settings()["reason"]
+                        if problem:
+                            raise CozeError(problem)
+                        payload = {**payload, "image_mode": "off", "image_limit": 0}
+                        saved_payload = {**payload, "_image_settings": image_settings, "_smart_id": self.workflow.smart_id}
+                    save(before_json=encode(before), input_json=encode(saved_payload))
                     with self._coze_slot(
                         on_wait=lambda: save(stage="排队等待扣子空闲", phase="queued"),
                         on_cooldown=lambda: save(stage="等待扣子频率冷却", phase="preparing"),
                     ):
                         save(stage="扣子正在处理商品", phase="dispatch")
-                        raw = self.workflow.generate(payload, on_started=lambda eid: save(execute_id=eid))
+                        generate = self.workflow.generate_smart if smart else self.workflow.generate
+                        raw = generate(payload, on_started=lambda eid: save(execute_id=eid))
+                if isinstance(raw, dict) and "image_plan" in raw:
+                    # Only a local review can authorize a new image selection.
+                    raw = {key: value for key, value in raw.items() if key != "image_plan"}
             if not row["manual_receipt"] and matches_product(raw, before, shop, draft):
                 original = raw
                 rules = (payload or {}).get("rules") or {}
@@ -976,8 +1099,23 @@ class Workbench:
                 if template.get("_userSelected") is True:
                     choice = {"cid": str(before["cid"]), "sizeTemplateId": str(template["sizeTemplateId"]),
                               "sizeTemplateSource": template["sizeTemplateSource"]}
+                run_images = process_new_images and matches_product(raw, before, shop, draft)
+                if run_images:
+                    previous = self.store.get(uid, self.scope)["generated_raw"]
+                    previous_plan = json.loads(previous).get("image_plan") if previous else None
+                    # Crash-safe checkpoint: never present unchecked originals as approved images.
+                    raw = {**raw, "image_plan": {"items": [], "selected": [], "stats": {},
+                                                 "error": "图片处理未完成，请重新处理图片。"}}
                 self.store.received(uid, job, raw, before, shop, draft, attribute_review=attributes,
                                     price_bases=input_price_bases(payload, before), template_choice=choice)
+                if run_images:
+                    save(stage="正在审核商品图并补充场景图", phase="images")
+                    try:
+                        raw = process_images(raw, before, image_settings, self._image_dispatch(image_settings),
+                                             previous_plan=previous_plan)
+                    except Exception as exc:
+                        logging.error("Image processing stopped (%s)", type(exc).__name__)
+                    self.store.finish_generation_images(uid, job, raw)
 
             def read_result():
                 save(stage="核对妙手草稿", phase="verify")

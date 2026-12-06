@@ -1,11 +1,14 @@
 """Read-only simulation, bounded proposal loop, and generation-scoped repair reports."""
+from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
+from time import monotonic
 
 from .package_volume import package_problem
 from .return_checks import return_gaps
 from .miaoshou import MiaoshouError, MiaoshouGlobalError, validation_draft
-from .sku_return import MissingPacking
-from .writeback_repair import (RepairAgentError, _patch_identity, apply_pre_sku_patches, packaging_fact,
+from .sku_return import MissingPacking, MissingQuantities, with_quantity_repairs
+from .storage import PREFLIGHT_TIMEOUT
+from .writeback_repair import (RepairAgentError, _patch_identity, _sku_label, apply_pre_sku_patches, packaging_fact,
                                public_repair_patches, validate_patch)
 
 MAX_REPAIRS = 3
@@ -15,7 +18,7 @@ def public_preflight(report):
     if not report:
         return None
     return {**{k: report[k] for k in ("status", "message", "issues", "rounds", "updated_at",
-                                      "preflight_id", "approved_attribute_pids") if k in report},
+                                      "preflight_id", "approved_attribute_pids", "package_attempts") if k in report},
             "patches": public_repair_patches(report.get("patches"))}
 
 
@@ -36,12 +39,67 @@ def _rule_patch(identity, draft, result, *, allow_default=False):
                           draft, result=result, source=source)
 
 
-def simulate(dry_run, agent, result):
+def _identify_missing(tasks, draft, result, agent, deadline, previous):
+    """Keep each image paired with its own variant, even when several share a URL."""
+    prior = {p["sku_key"]: p for p in previous if p.get("op") == "identify_quantity"}
+
+    def identify(task):
+        key = task["sku_key"]
+        name = _sku_label(key, draft, result)
+        image = task["image_url"]
+        if not image:
+            return None, task["reason"]
+        saved = prior.get(key)
+        if saved and saved.get("image_url") == image and saved.get("sku_name") == name:
+            return saved, None
+        if not agent.ready:
+            return None, "未配置可用的识图模型。"
+        if monotonic() >= deadline:
+            return None, "本轮预检时间不足，请重新检查。"
+        try:
+            answer = agent.identify_quantity(title=draft.get("title") or "", name=name, image_url=image)
+        except RepairAgentError:
+            return None, "读取规格图或调用识图模型失败，请重新检查。"
+        count = answer.get("quantity") if isinstance(answer, dict) else None
+        if isinstance(answer, dict) and count is None and isinstance(answer.get("reason"), str) and answer["reason"].strip():
+            return None, "重新识图仍无法确认。" + answer["reason"].strip()[:160]
+        if (type(count) is not int or not 1 <= count <= 10_000_000_000
+                or not isinstance(answer.get("reason"), str) or not answer["reason"].strip()):
+            return None, "重新识图后仍无法确认售卖件数。"
+        return dict(op="identify_quantity", sku_key=key, sku_name=name, image_url=image,
+                    quantity=count, reason=answer["reason"].strip()[:160], source="ai"), None
+
+    patches, issues = [], []
+    with ThreadPoolExecutor(max_workers=2, thread_name_prefix="sku-vision") as pool:
+        for task, (patch, error) in zip(tasks, pool.map(identify, tasks)):
+            if patch:
+                patches.append(patch)
+            else:
+                issues.append(f"SKU {task['name']} 的售卖件数待复核：{error}")
+    return patches, issues
+
+
+def _package_attempt(number, targets, accepted, feedback, cache):
+    """Retry only unresolved packages. Persist counts and safe diagnostics, never image data."""
+    missing = [("reestimate_package", key) for key in targets if ("reestimate_package", key) not in accepted]
+    fallback = cache.get("last_reason") or "未收到该款可用的包装估值或判断依据。"
+    for identity in missing:
+        feedback.setdefault(identity, fallback)
+    reason = feedback[missing[0]][:160] if missing else ""
+    return dict(attempt=number, image_count=cache.get("image_count", 0),
+                requested=len(targets), accepted=len(targets) - len(missing), reason=reason)
+
+
+def simulate(dry_run, agent, result, *, previous=(), package_evidence=None):
     """The caller supplies only a read-only builder. Never dispatch a save or retry one."""
     context, patches, history = {}, [], []
     feedback = {}
     model_note = ""
     rounds = 0
+    deadline = monotonic() + PREFLIGHT_TIMEOUT
+    quantity_issues = []
+    package_cache = {"evidence": package_evidence}
+    package_attempts = []
 
     def report(status, message, issues=(), *, verified=False):
         # The original generation may predate a manual packaging edit. Keep
@@ -50,8 +108,11 @@ def simulate(dry_run, agent, result):
                  (context.get("current", {}).get("skuMap") or {}).items()
                  if isinstance(sku, dict) and type(sku.get("individuallyPacked")) is int
                  and sku["individuallyPacked"] in (0, 1)}
-        return dict(status=status, rounds=rounds, message=message + model_note, issues=list(issues),
-                    observed_flags=flags if verified else {}, patches=patches if verified else [])
+        summary = dict(status=status, rounds=rounds, message=message + model_note, issues=list(issues),
+                       observed_flags=flags if verified else {}, patches=patches if verified else [])
+        if package_attempts:
+            summary["package_attempts"] = package_attempts
+        return summary
 
     for rounds in range(1, MAX_REPAIRS + 2):
         try:
@@ -59,6 +120,19 @@ def simulate(dry_run, agent, result):
             draft = validation_draft(body["shopCollectItemInfo"], context.get("sku_key_map"))
             assembled = True
         except MiaoshouError as exc:
+            if isinstance(exc.__cause__, MissingQuantities) and context.get("current"):
+                if quantity_issues or rounds > MAX_REPAIRS:
+                    return report("review", str(exc) if not quantity_issues else "部分 SKU 的售卖件数仍待核对。",
+                                  quantity_issues, verified=bool(quantity_issues))
+                additions, quantity_issues = _identify_missing(
+                    exc.__cause__.tasks, context["current"], result, agent, deadline, previous)
+                if not additions:
+                    return report("review", "未能确认缺失的售卖件数。", quantity_issues)
+                patches.extend(additions)
+                # The builder replays the patches from the original result. Rules below
+                # also need the new quantities to detect multipacks and estimate packaging.
+                result = with_quantity_repairs(result, additions)
+                continue
             if not isinstance(exc.__cause__, MissingPacking) or not context.get("current"):
                 status = "failed" if isinstance(exc, MiaoshouGlobalError) or "rules" not in context else "review"
                 return report(status, str(exc))
@@ -76,7 +150,10 @@ def simulate(dry_run, agent, result):
             return report("passed", message, verified=True)
         if not targets or rounds > MAX_REPAIRS:
             patches = [p for p in patches if _patch_identity(p) not in targets]
-            return report("review", "仍有项目需要人工核对。", issues, verified=assembled)
+            message = "仍有项目需要人工核对。"
+            if package_attempts and any(key in feedback for key in targets):
+                message = f"已尝试重估包装 {len(package_attempts)} 次，仍需核对。{package_attempts[-1]['reason']}"
+            return report("review", message, issues, verified=assembled)
         # Deterministic evidence has priority. The model never gets to override these keys.
         accepted = {}
         for identity in targets:
@@ -95,13 +172,22 @@ def simulate(dry_run, agent, result):
         feedback = {}
         request = "\n".join(pending.values())
         proposed = []
-        if request and request not in history:
+        package_options = {}
+        # Packaging may get more evidence on a later attempt even for an identical request.
+        if request and (package_targets or request not in history):
             if agent.ready and not model_note:
+                if package_targets:
+                    package_cache.pop("last_reason", None)
+                    package_cache.pop("image_count", None)
+                    package_options = dict(package_attempt=len(package_attempts) + 1, package_cache=package_cache)
                 try:
                     proposed = agent.propose(request, draft, result, rules=rules, previous_errors=history,
-                                             package_estimates=package_targets)
+                                             package_estimates=package_targets, **package_options)
                 except RepairAgentError:
-                    model_note = " 模型调用失败，仅使用可确定的规则和默认值。"
+                    if package_targets:
+                        package_cache["last_reason"] = "包装重估模型调用失败，未取得有效建议。"
+                    else:
+                        model_note = " 模型调用失败，仅使用可确定的规则和默认值。"
             elif not agent.ready:
                 model_note = " 未配置可用模型，仅使用规则和默认值。"
             history.append(request)
@@ -114,6 +200,9 @@ def simulate(dry_run, agent, result):
                         feedback[_patch_identity(patch)] = problem
                         continue
                 accepted[_patch_identity(patch)] = patch
+        if package_options:
+            package_attempts.append(_package_attempt(len(package_attempts) + 1, package_targets, accepted,
+                                                     feedback, package_cache))
         for identity in pending:
             if identity[0] == "set_sku_field" and identity not in accepted:
                 patch = _rule_patch(identity, draft, result, allow_default=True)

@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import ProductDrawer, { OriginalDrawer } from './ProductDrawer'
 import ResultsPage from './ResultsPage'
+import ImageSettingsButton, { ImageSettingsProvider } from './ImageSettings'
 import MissingTemplates, { missingCount } from './MissingTemplates'
 import Pagination, { usePagination } from './Pagination'
 import TemplatePrompt, { submitGeneration } from './TemplatePrompt'
@@ -291,10 +292,14 @@ export function App({ initialData = null }) {
     : isFiltered
     ? '没有符合条件的商品'
     : '还没有商品'
-  return <>
+  return <ImageSettingsProvider config={data?.image_settings} onSaved={image_settings => {
+    setData(current => ({ ...current, image_settings }))
+    refresh()
+  }}>
     <header className="app-bar"><div className="bar-inner">
       <div className="brand"><span className="brand-mark"><Icon name="layers" size={23} /></span>妙手商品工作流</div>
       <div className="header-tools">
+        <ImageSettingsButton />
         {data?.mode === 'live' && data.coze_ready && <CozeSetup configured envManaged={data.coze_env_managed} onSaved={refresh} />}
         <div className="mode">{data && <><span className={'connection-dot ' + (data.mode === 'demo' ? 'demo' : '')} />{data.mode === 'demo' ? '演示数据' : '妙手实盘'}</>}</div>
       </div>
@@ -375,7 +380,7 @@ export function App({ initialData = null }) {
       pendingAction={pendingActions[opened.id]} onRun={run} onClose={() => setOpened(null)} />}
     {opened?.type === 'original' && <OriginalDrawer key={opened.id} row={selected || opened.row} opener={opened.opener} onClose={() => setOpened(null)} />}
     {prompts.length > 0 && <TemplatePrompt key={prompts[0].product.id} prompt={prompts[0]} onClose={closePrompt} onChanged={refresh} />}
-  </>
+  </ImageSettingsProvider>
 }
 
 if (!import.meta.env.SSR) createRoot(document.getElementById('root')).render(<App />)

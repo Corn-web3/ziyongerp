@@ -54,7 +54,7 @@ def applied_price_record(before, result, *, sku_key_map=None):
     return {"currency": _currency(before), "rows": rows}
 
 
-def _report_rows(report, skus, label):
+def _report_rows(report, skus, label, *, collect_quantities=False):
     rows = report.get("rows") if isinstance(report, dict) else None
     if not isinstance(rows, list):
         raise ValueError(f"扣子返回的 SKU {label}缺少明细。")
@@ -64,11 +64,15 @@ def _report_rows(report, skus, label):
         if not isinstance(key, str) or key not in skus or key in seen:
             raise ValueError(f"SKU {label}明细的规格不存在或重复：{key}。")
         seen.add(key)
-        if row.get("status") == "needs_review":
+        if not collect_quantities and row.get("status") == "needs_review":
             raise ValueError(f"SKU {row.get('name') or key} 的{label}待复核：{row.get('reason') or '未取得有效结果'}")
         yield key, row
     missing = skus.keys() - seen
-    if missing:
+    if collect_quantities:
+        for key in skus:
+            if key in missing:
+                yield key, {"sku_key": key, "status": "needs_review"}
+    elif missing:
         raise ValueError(f"扣子返回的{label}缺少 SKU：{'、'.join(sorted(missing))}。")
 
 
@@ -110,6 +114,65 @@ def sku_repair_targets(draft, result, *, include_units):
 
 class MissingPacking(ValueError):
     """A missing flag that can safely be proposed during a read-only preflight."""
+
+
+class MissingQuantities(ValueError):
+    """All incomplete rows in a structurally valid report, bound to the original SKU images."""
+
+    def __init__(self, tasks):
+        self.tasks = tasks
+        first = tasks[0]
+        super().__init__(f"SKU {first['name']} 的售卖件数待复核：{first['reason']}")
+
+
+def _needs_quantity(row):
+    return row.get("status") == "needs_review" or row.get("quantity") in (None, "")
+
+
+def with_quantity_repairs(result, patches):
+    """Overlay only missing rows. Normal SKU checks still validate the image and live fields."""
+    repairs = [p for p in (patches or ()) if p.get("op") == "identify_quantity"]
+    if not repairs:
+        return result
+    report = result.get("sku_quantities")
+    if not isinstance(report, dict) or not isinstance(report.get("rows"), list):
+        raise ValueError("售卖件数报告已变化，请重新预检。")
+    rows = list(report["rows"])
+    positions = {r["sku_key"]: i for i, r in enumerate(rows)}
+    for patch in repairs:
+        key = patch["sku_key"]
+        idx = positions.get(key)
+        row = rows[idx] if idx is not None else {"sku_key": key, "name": patch["sku_name"]}
+        if (not _needs_quantity(row) or not patch.get("reason")
+                or (row.get("image_url") and _original_url(row["image_url"]) != patch["image_url"])):
+            raise ValueError("售卖件数或识别图片已变化，请重新预检。")
+        updated = dict(row, status="identified", image_url=patch["image_url"],
+                       quantity=patch["quantity"], reason=patch["reason"])
+        if idx is None:
+            positions[key] = len(rows)
+            rows.append(updated)
+        else:
+            rows[idx] = updated
+    return {**result, "sku_quantities": {**report, "rows": rows}}
+
+
+def _quantity_rows(report, originals, targets):
+    rows = list(_report_rows(report, originals, "售卖件数", collect_quantities=True))
+    tasks = []
+    for key, row in rows:
+        if not _needs_quantity(row):
+            continue
+        image = _original_url(originals[key].get("imgUrl"))
+        reason = row.get("reason") or "缺少有效的售卖件数。"
+        if not image:
+            reason = "缺少可用的 SKU 规格图。"
+        elif (row.get("image_url") and _original_url(row["image_url"]) != image
+              or _original_url(targets[key].get("imgUrl")) != image):
+            image, reason = "", "规格图与生成时不一致，请重新生成。"
+        tasks.append(dict(sku_key=key, name=row.get("name") or key, image_url=image, reason=reason))
+    if tasks:
+        raise MissingQuantities(tasks)
+    return rows
 
 
 def _apply_quantity(row, original, target, accepted_images, label):
@@ -166,5 +229,5 @@ def apply_sku_reports(result, before, payload, price_bases=None):
                 source, candidate, _ = image_selection(task)
                 if source and candidate:
                     accepted_images.add((source, candidate))
-        for key, row in _report_rows(result["sku_quantities"], originals, "售卖件数"):
+        for key, row in _quantity_rows(result["sku_quantities"], originals, targets):
             _apply_quantity(row, originals[key], targets[key], accepted_images, row.get("name") or key)

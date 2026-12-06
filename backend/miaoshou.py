@@ -360,6 +360,7 @@ class Miaoshou:
             payload = build_return_draft(shop_id, draft_id, before, current, result,
                                          attribute_rules=rules, approved_attribute_pids=approved_attribute_pids,
                                          price_bases=price_bases, repair_patches=repair_patches,
+                                         live_fingerprints=context.setdefault("image_fingerprints", {}),
                                          package_estimates=context["package_estimates"])
             sku_key_map = {}
             if autofilled_size:

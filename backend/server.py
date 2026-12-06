@@ -17,7 +17,7 @@ from .workbench import RequestError, Workbench
 from .writeback_repair import WritebackRepairAgent
 
 ROOT = Path(__file__).resolve().parents[1]
-PRODUCT = re.compile(r"/api/products/([0-9a-f]{32})(/run|/rerun|/resolve|/original|/attributes|/writeback|/preflight)?")
+PRODUCT = re.compile(r"/api/products/([0-9a-f]{32})(/run|/rerun|/resolve|/original|/attributes|/writeback|/preflight|/images)?")
 LOOPBACK = {"localhost", "127.0.0.1", "::1"}
 
 
@@ -100,11 +100,17 @@ def make_handler(app, dist, token_path, env_managed=False):
                     except ValueError:
                         raise RequestError("无效的请求长度")
                     is_resolve = match and match.group(2) == "/resolve"
-                    if not 0 <= size <= (2 * 1024 * 1024 if is_resolve else 4096):
+                    images = match and match.group(2) == "/images"
+                    limit = 7 * 1024 * 1024 if images else 2 * 1024 * 1024 if is_resolve else 4096
+                    if not 0 <= size <= limit:
                         raise RequestError("请求体过大", 413)
                     body = json.loads(self.rfile.read(size)) if size else {}
                     if path == "/api/config/coze":
                         return self.reply(configure(body))
+                    if path == "/api/image-settings":
+                        return self.reply(app.configure_images(body))
+                    if images:
+                        return self.reply(app.change_images(match.group(1), body))
                     if is_resolve:
                         if not isinstance(body, dict):
                             raise RequestError("恢复操作需要 JSON 对象")
@@ -137,6 +143,8 @@ def make_handler(app, dist, token_path, env_managed=False):
                         return self.reply({"accepted": True}, 202)
                 elif path == "/api/products":
                     return self.reply({**app.listing(), "coze_env_managed": env_managed})
+                elif path == "/api/image-settings":
+                    return self.reply(app.image_settings())
                 elif match and match.group(2) == "/original":
                     return self.reply(app.original(match.group(1)))
                 elif match and match.group(2) == "/attributes":

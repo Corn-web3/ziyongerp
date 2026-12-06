@@ -88,6 +88,24 @@ class ServerTests(unittest.TestCase):
         self.app.original.assert_called_once_with(uid)
         self.app.run.assert_not_called()
 
+    def test_image_settings_and_generation_scoped_actions_are_local_only(self):
+        uid = "a" * 32
+        path = f"/api/products/{uid}/images"
+        config = {"settings": {"mode": "stable"}, "ready": True}
+        self.app.image_settings = Mock(return_value=config)
+        self.app.configure_images = Mock(return_value=config)
+        self.app.change_images = Mock(return_value={"generation_id": "new"})
+        self.assertEqual(self.request("GET", "/api/image-settings"), (200, config))
+        self.assertEqual(self.request("POST", "/api/image-settings", config["settings"]), (200, config))
+        self.app.configure_images.assert_called_once_with(config["settings"])
+        body = {"generation_id": "old", "action": "upload", "file": "x" * 6000}
+        self.assertEqual(self.request("GET", path)[0], 404)
+        self.assertEqual(self.request("POST", path, body, origin="https://wrong.example")[0], 403)
+        self.assertEqual(self.request("POST", f"/api/products/{uid}/run", body)[0], 413)
+        self.app.change_images.assert_not_called()
+        self.assertEqual(self.request("POST", path, body), (200, {"generation_id": "new"}))
+        self.app.change_images.assert_called_once_with(uid, body)
+
     def test_conflicting_requests_and_browser_failure_have_distinct_responses(self):
         from backend.workbench import RequestError
         path = "/api/template-audit"
