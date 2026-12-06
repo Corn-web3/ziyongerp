@@ -232,6 +232,15 @@ class MiaoshouAndWorkbenchAutofillTest(unittest.TestCase):
         with patch.object(self.client, "_call", side_effect=self._call_stub):
             def dry(**kwargs):
                 return self.client.dry_run_return("19148391", "3548059480", self.draft, generated, **kwargs)
+            # The two original packages equal/exceed the limit. The preview
+            # must still identify both variants after the one-size key migration.
+            blocked = simulate(dry, WritebackRepairAgent(), generated)
+            self.assertEqual(blocked["status"], "review")
+            self.assertEqual(len(blocked["issues"]), 2)
+            for name in ("金线蝴蝶结", "爱心蝴蝶结"):
+                self.assertTrue(any(name in issue and "材积重量" in issue for issue in blocked["issues"]))
+            for sku in self.draft["skuMap"].values():
+                sku["height"] = "2.5"
             report = simulate(dry, WritebackRepairAgent(), generated)
             self.assertEqual(report["status"], "passed", report)
             self.assertEqual(len(report["patches"]), 4)

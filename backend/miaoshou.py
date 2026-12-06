@@ -356,9 +356,11 @@ class Miaoshou:
                         raise ValueError("生成后类目、销售规格或尺码表发生变化，请重新读取该商品后核对。")
                     raise SizeChartRepairNeeded(chart_error, effective_current, chart_rules)
                 raise ValueError(chart_error)
+            context["package_estimates"] = {}
             payload = build_return_draft(shop_id, draft_id, before, current, result,
                                          attribute_rules=rules, approved_attribute_pids=approved_attribute_pids,
-                                         price_bases=price_bases, repair_patches=repair_patches)
+                                         price_bases=price_bases, repair_patches=repair_patches,
+                                         package_estimates=context["package_estimates"])
             sku_key_map = {}
             if autofilled_size:
                 sku_key_map = migrated_sku_key_map(payload, sale_plan)
@@ -423,7 +425,7 @@ class Miaoshou:
             repair_patches=repair_patches, context=current)
         try:
             draft = validation_draft(body["shopCollectItemInfo"], sku_key_map)
-            _, issues = return_gaps(draft, current["rules"], result)
+            _, issues = return_gaps(draft, current["rules"], result, package_estimates=current["package_estimates"])
         except (ValueError, TypeError, KeyError, AttributeError) as exc:
             raise ReturnValidationError("无法验证最新商品数据，已停止保存，请重新预检。") from exc
         if issues:

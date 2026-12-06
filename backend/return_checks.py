@@ -1,5 +1,6 @@
 """Read-only checks shared by preflight and the final assembled shop draft."""
 from . import rich_values
+from .package_volume import package_problem
 from .attributes import _active, _choices, _entry, _id, _ids, _parent_keys, _parent_values
 from .sku_return import sku_repair_targets
 from .writeback_repair import SAFE_SKU_FIELDS, _find_attr_rule, _sku_label, eligible_attribute
@@ -84,7 +85,7 @@ def _check_attributes(draft, rules, targets, issues):
             issues.append(f"{label}{exc}。")
 
 
-def return_gaps(draft, rules, result, *, assembled=True):
+def return_gaps(draft, rules, result, *, assembled=True, package_estimates=None):
     """Return repairable targets and all blockers without editing the input.
 
     When quantity assembly stops on the first missing flag, only packaging
@@ -104,6 +105,14 @@ def return_gaps(draft, rules, result, *, assembled=True):
             for key, sku in (skus or {}).items():
                 for reason in _sku_problems(sku):
                     issues.append(f"SKU {_sku_label(key, draft, result)} {reason}。")
+                problem, exceeded = package_problem(sku, required="sku_packaging" in result)
+                if problem:
+                    issues.append(f"SKU {_sku_label(key, draft, result)} {problem}")
+                    if exceeded and (package_estimates or {}).get(key):
+                        targets[("reestimate_package", key)] = issues[-1]
+                        issues[-1] += "请复核 AI 估算的包装数据。"
+                    elif exceeded:
+                        issues[-1] += "请在妙手核实实际包装尺寸和毛重。"
     if assembled:
         if not isinstance(rules, dict):
             issues.append("妙手类目规则结构异常，请重新检查。")

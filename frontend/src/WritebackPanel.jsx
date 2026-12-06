@@ -24,6 +24,7 @@ function Preflight({ report, pending, disabled, onCheck, error, stale, onReview 
   const running = status === 'running'
   const warn = status === 'review' || status === 'failed' || status === 'stale' || onReview
   const patches = report?.patches || []
+  const hasPackagingRepair = patches.some(patch => patch.kind === 'packaging')
   const issues = (report?.issues || []).filter(issue => issue !== report.message)
   return <section aria-label="回传预检" className={'notice preflight' + (warn ? ' warn' : status === 'passed' ? '' : ' neutral')}>
     <Icon name={running ? 'sync' : status === 'passed' ? 'circled' : 'info'} size={17} className={running ? 'spin' : ''} />
@@ -39,16 +40,17 @@ function Preflight({ report, pending, disabled, onCheck, error, stale, onReview 
         </button>}
       </div>
       {status === 'stale' ? <p role="alert">{stale}</p>
-        : !status || running ? <p>在本地模拟回传并尝试补填缺失项，预检不会保存到妙手。</p>
+        : !status || running ? <p>预检会尝试补齐缺失项，逐款核对材积重量。包装尺寸或毛重异常时，只重估 AI 填写的数据，保留妙手原值。预检不会保存到妙手。</p>
         : <>
           {report.message && report.message !== preflightLabels[status] && <p>{report.message}</p>}
           {issues.length > 0 && <ul>{issues.map((issue, i) => <li key={i}>{issue}</li>)}</ul>}
           {onReview && <p role="alert">预检记录已更新，请核对最新结果后再回传。</p>}
-          {patches.length > 0 && <details key={report.preflight_id} open={onReview ? true : undefined}>
+          {patches.length > 0 && <details key={report.preflight_id} open={onReview || hasPackagingRepair ? true : undefined}>
             <summary>查看修复记录（{patches.length} 项）</summary>
             <ul>{patches.map((patch, i) => <li key={i}>
-              {patch.label || [patch.target, patch.field_label].filter(Boolean).join(' · ')} → <strong>{patch.value_label ?? patch.value}</strong>
-              <div>{({ ai: 'AI 判断', default: '默认值', rule: '规则补填' })[patch.source] || '自动补填'}
+              {patch.label || [patch.target, patch.field_label].filter(Boolean).join(' · ')}
+              {patch.kind === 'packaging' ? '　' : ' → '}<strong>{patch.value_label ?? patch.value}</strong>
+              <div>{patch.kind === 'packaging' ? 'AI 重新估算' : ({ ai: 'AI 判断', default: '默认值', rule: '规则补填' })[patch.source] || '自动补填'}
                 {patch.reason && ' · ' + patch.reason}</div>
             </li>)}</ul>
           </details>}

@@ -71,11 +71,12 @@ function SizeChartRows({ rows }) {
   </table></div>
 }
 
-function Specifications({ measurements, chart }) {
+function Specifications({ measurements, chart, hasPackagingRepair }) {
   const hasChart = chart && (chart.status || chart.rows?.length || chart.size_rows?.length)
   if (!measurements.length && !hasChart) return <Empty>本次返回未提供规格、尺寸或尺码表。</Empty>
   return <>
     {measurements.length > 0 && <section className="detail-section"><h3>规格与尺寸</h3>
+      {hasPackagingRepair && <p className="result-note">这里显示生成时的包装数据。请到「回传妙手」的「查看修复记录」核对预检重估后的数值和依据。</p>}
       <div className="measurements">{measurements.map((m, i) => <div className="measure-row" key={i}>
         <span>{[m.sku, m.kind, m.label].filter(Boolean).join(' · ')}</span>
         <strong>{displayValue(m.value)} {m.unit}</strong>
@@ -187,7 +188,8 @@ export default function ResultContent({ result, raw, product, onReload }) {
           {failedEdits.length > 0 && <FailedEdits images={failedEdits} />}
           {!previewImages.length && !failedEdits.length && !imageShortfall && <Empty>暂无可预览的候选图或商品原图。</Empty>}
         </>}
-        {key === 'specs' && <Specifications measurements={measurements} chart={chart} />}
+        {key === 'specs' && <Specifications measurements={measurements} chart={chart}
+          hasPackagingRepair={product?.preflight_available && product.preflight?.patches?.some(patch => patch.kind === 'packaging')} />}
         {key === 'attributes' && (required != null || !generation
           ? <AttributeReview rows={required} fromDraft={historical?.source === 'draft'} />
           : attributeError

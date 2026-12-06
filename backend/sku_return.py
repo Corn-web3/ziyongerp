@@ -143,11 +143,12 @@ def _apply_quantity(row, original, target, accepted_images, label):
 
 def apply_sku_reports(result, before, payload, price_bases=None):
     """Apply each available report by store SKU key; fail before SAVE on ambiguous rows."""
-    if "sku_pricing" not in result and "sku_quantities" not in result:
+    if not any(section in result for section in ("sku_pricing", "sku_quantities", "sku_packaging")):
         return
     originals = before.get("skuMap") or {}
     targets = payload.get("skuMap") or {}
     if (not isinstance(originals, dict) or not isinstance(targets, dict) or originals.keys() != targets.keys()
+            or ("sku_packaging" in result and not originals)
             or not all(isinstance(originals[k], dict) and isinstance(targets[k], dict) for k in originals)):
         raise ValueError("妙手 SKU 明细与生成时不一致，请重新生成。")
     if "sku_pricing" in result:

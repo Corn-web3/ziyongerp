@@ -1,6 +1,7 @@
 """Read-only simulation, bounded proposal loop, and generation-scoped repair reports."""
 from copy import deepcopy
 
+from .package_volume import package_problem
 from .return_checks import return_gaps
 from .miaoshou import MiaoshouError, MiaoshouGlobalError, validation_draft
 from .sku_return import MissingPacking
@@ -38,6 +39,7 @@ def _rule_patch(identity, draft, result, *, allow_default=False):
 def simulate(dry_run, agent, result):
     """The caller supplies only a read-only builder. Never dispatch a save or retry one."""
     context, patches, history = {}, [], []
+    feedback = {}
     model_note = ""
     rounds = 0
 
@@ -65,11 +67,12 @@ def simulate(dry_run, agent, result):
             assembled = False
             blocking = str(exc)
         rules = context["rules"]
-        targets, issues = return_gaps(draft, rules, result, assembled=assembled)
+        estimates = context.get("package_estimates", {})
+        targets, issues = return_gaps(draft, rules, result, assembled=assembled, package_estimates=estimates)
         if not assembled and not issues:
             return report("review", blocking)
         if not issues:
-            message = f"已补填 {len(patches)} 项，本地模拟回传通过。" if patches else "本地模拟回传通过，无需补填。"
+            message = f"已修复 {len(patches)} 项，本地模拟回传通过。" if patches else "本地模拟回传通过，无需补填。"
             return report("passed", message, verified=True)
         if not targets or rounds > MAX_REPAIRS:
             patches = [p for p in patches if _patch_identity(p) not in targets]
@@ -85,27 +88,38 @@ def simulate(dry_run, agent, result):
                 if patch:
                     accepted[identity] = patch
         pending = {k: v for k, v in targets.items() if k not in accepted}
+        package_targets = {k[1]: estimates[k[1]] for k in pending if k[0] == "reestimate_package"}
+        for identity, error in feedback.items():
+            if identity in pending:
+                pending[identity] += " 上次重估仍不合格：" + error
+        feedback = {}
         request = "\n".join(pending.values())
         proposed = []
         if request and request not in history:
             if agent.ready and not model_note:
                 try:
-                    proposed = agent.propose(request, draft, result, rules=rules, previous_errors=history)
+                    proposed = agent.propose(request, draft, result, rules=rules, previous_errors=history,
+                                             package_estimates=package_targets)
                 except RepairAgentError:
                     model_note = " 模型调用失败，仅使用可确定的规则和默认值。"
             elif not agent.ready:
                 model_note = " 未配置可用模型，仅使用规则和默认值。"
             history.append(request)
         for candidate in proposed:
-            patch = validate_patch(candidate, draft, rules=rules, result=result)
+            patch = validate_patch(candidate, draft, rules=rules, result=result, package_estimates=package_targets)
             if patch and _patch_identity(patch) in pending:
+                if patch["op"] == "reestimate_package":
+                    problem, _ = package_problem({**patch["previous"], **patch["values"]})
+                    if problem:
+                        feedback[_patch_identity(patch)] = problem
+                        continue
                 accepted[_patch_identity(patch)] = patch
         for identity in pending:
             if identity[0] == "set_sku_field" and identity not in accepted:
                 patch = _rule_patch(identity, draft, result, allow_default=True)
                 if patch:
                     accepted[identity] = patch
-        if not accepted or any(_patch_identity(p) in targets for p in patches):
+        if (not accepted and not feedback) or any(_patch_identity(p) in targets for p in patches):
             patches = [p for p in patches if _patch_identity(p) not in targets]
             return report("review", "未获得可安全应用的修复建议，请核对。", issues, verified=assembled)
         patches.extend(accepted[key] for key in targets if key in accepted)
