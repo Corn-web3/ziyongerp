@@ -3,6 +3,7 @@ import { createRoot } from 'react-dom/client'
 import ProductDrawer, { OriginalDrawer } from './ProductDrawer'
 import ResultsPage from './ResultsPage'
 import MissingTemplates, { missingCount } from './MissingTemplates'
+import Pagination, { usePagination } from './Pagination'
 import TemplatePrompt, { submitGeneration } from './TemplatePrompt'
 import { api, displayStatus, formatTime, Icon, isGenerating, isQueued, isRunning, ProductImage, RerunButton, statuses, Status, useRequestError } from './ui'
 import './styles.css'
@@ -184,7 +185,8 @@ export function App({ initialData = null }) {
       if (!alive.current || key !== request.current) return
       setData(d)
       setLoadError('')
-      if (d.syncing || d.template_audit?.status === 'running' || d.items.some(p => inCollection(p) && isRunning(p))) delay = 1500
+      if (d.syncing || d.template_audit?.status === 'running' ||
+        d.items.some(p => inCollection(p) && (isRunning(p) || p.preflight_status === 'running'))) delay = 1500
     } catch (e) {
       if (alive.current && key === request.current) setLoadError(e.message)
     } finally {
@@ -197,11 +199,12 @@ export function App({ initialData = null }) {
     return () => { alive.current = false; clearTimeout(timer.current) }
   }, [refresh])
   function selectFilter(value, nextRunFilter = 'all') {
+    pagination.onChange(1)
     setSelection(current => ({ ...current, filter: value, runFilter: value === 'running' ? nextRunFilter : 'all' }))
   }
   function previewProduct(id) {
     if (filter !== 'completed') document.getElementById('tab-completed')?.focus()
-    setSelection({ filter: 'completed', runFilter: 'all', productId: String(id) })
+    setSelection({ filter: 'completed', runFilter: 'all', productId: id == null ? null : String(id) })
   }
   function openExecution(id) { setOpened({ type: 'execution', id }) }
   function openOriginal(row, opener) { setOpened({ type: 'original', id: row.id, row, opener }) }
@@ -263,6 +266,7 @@ export function App({ initialData = null }) {
     return matchesTab && (!term || [p.title, p.draft_id, p.shop_name, p.shop_id].some(s => String(s ?? '').toLowerCase().includes(term)))
   })
   const shown = filter === 'running' ? [...filteredItems].sort(compareRunning) : filteredItems
+  const pagination = usePagination(shown)
   const completedItems = items.filter(p => p.has_generation)
     .sort((a, b) => (b.generated_at || b.last_run_at || '').localeCompare(a.generated_at || a.last_run_at || ''))
   const audit = data?.template_audit
@@ -346,12 +350,13 @@ export function App({ initialData = null }) {
                   </button>}
                 </div>}
               </div>
-              <label className="search"><Icon name="search" size={16} /><input value={query} onChange={e => setQuery(e.target.value)} type="search"
+              <Pagination label="商品列表" {...pagination} />
+              <label className="search"><Icon name="search" size={16} /><input value={query} onChange={e => { setQuery(e.target.value); pagination.onChange(1) }} type="search"
                 placeholder="搜索商品名称或 ID" aria-label="搜索商品名称、店铺或草稿 ID" /></label>
             </div>
             {!empty && <table><colgroup><col className="width-product" /><col className="width-shop" /><col className="width-status" /><col className="width-time" /><col className="width-action" /></colgroup>
               <thead><tr><th scope="col">商品信息</th><th scope="col">店铺</th><th scope="col">AI 生成状态</th><th scope="col">最近执行</th><th scope="col" className="right">操作</th></tr></thead>
-              <tbody>{shown.map(p => <ProductRow key={p.id} p={p} pendingAction={pendingActions[p.id]} error={rowErrors[p.id]} onPreview={previewProduct} onOpen={openExecution} onOriginal={openOriginal} onRun={run} />)}</tbody>
+              <tbody>{pagination.rows.map(p => <ProductRow key={p.id} p={p} pendingAction={pendingActions[p.id]} error={rowErrors[p.id]} onPreview={previewProduct} onOpen={openExecution} onOriginal={openOriginal} onRun={run} />)}</tbody>
             </table>}
             {empty && <div className="empty" role="status"><div className="empty-symbol"><Icon name={initialLoading ? 'sync' : isFiltered ? 'search' : 'box'} size={26} className={initialLoading ? 'spin' : ''} /></div>
               <h3>{emptyHeading}</h3>

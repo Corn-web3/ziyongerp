@@ -79,7 +79,14 @@ class SkuReturnTests(unittest.TestCase):
         self.catalog.detail.return_value = draft
         self.assertEqual(self.save(self.result), draft)
 
+    def test_legacy_classification_without_quantity_blocks_save(self):
+        self.assert_rejected({"source_meta": self.result["source_meta"]})
+
     def test_missing_historical_reports_do_not_create_or_erase_sku_values(self):
+        # No classification means an old draft can legitimately have no quantities.
+        for draft in (self.before, self.current):
+            for sku in draft["skuMap"].values():
+                sku.pop("skuClassification")
         for omit in ({"sku_pricing"}, {"sku_quantities"}, {"sku_pricing", "sku_quantities"}):
             with self.subTest(omit=omit):
                 result = {k: v for k, v in self.result.items() if k not in omit}
@@ -96,6 +103,8 @@ class SkuReturnTests(unittest.TestCase):
 
     def test_final_save_clears_every_platform_sku_only_in_outgoing_rows(self):
         for draft in (self.before, self.current):
+            draft["skuMap"][";a;"]["numberOfPieces"] = 1
+            draft["skuMap"][";b;"]["numberOfPieces"] = 3
             draft["itemNum"] = "商品货号"
             draft["skuMap"][";a;"]["itemNum"] = "1033217735845_猫咪拳套玩具"
         draft = self.save({"source_meta": self.result["source_meta"]})

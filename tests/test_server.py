@@ -103,6 +103,19 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(self.request("POST", path + "/open", {"cid": "1"}),
                          (502, {"error": "无法打开", "code": "template_editor_unavailable"}))
 
+    def test_preflight_is_a_separate_local_post_never_a_write(self):
+        uid = "b" * 32
+        path = f"/api/products/{uid}/preflight"
+        body = {"generation_id": "test-generation"}
+        reply = {"preflight": {"status": "running"}}
+        self.app.preflight = Mock(return_value=reply)
+        self.app.writeback = Mock()
+        self.assertEqual(self.request("GET", path)[0], 404)
+        self.assertEqual(self.request("POST", path, body, origin="https://example.org")[0], 403)
+        self.assertEqual(self.request("POST", path, body), (202, reply))
+        self.app.preflight.assert_called_once_with(uid, body)
+        self.app.writeback.assert_not_called()
+
     def test_rerun_submits_the_displayed_attempt_to_a_separate_endpoint(self):
         uid = "a" * 32
         self.app.rerun = Mock(return_value={"job_status": "running"})

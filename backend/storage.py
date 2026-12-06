@@ -4,9 +4,16 @@ import json
 import sqlite3
 from contextlib import contextmanager
 from datetime import datetime, timezone
+from time import time
 from uuid import uuid4
 
 from .results import matches_product, required_chart_error
+
+
+# Queued checks share one worker and may wait behind a whole batch. Only a
+# worker that has actually started a simulation holds a time-limited lease.
+PREFLIGHT_TIMEOUT = 15 * 60
+PREFLIGHT_EXPIRED = "回传预检超时，请重新检查。"
 
 
 def now(*, timespec="seconds"):
@@ -21,6 +28,22 @@ def _verification(view):
     if view is None:
         return None
     return encode({k: view[k] for k in ("outcome", "message", "changes") if k in view})
+
+
+def _preflight_report(status, message):
+    return dict(status=status, message=message, rounds=0, patches=[], issues=[], updated_at=now())
+
+
+def _preflight_json(report, attempt, approvals):
+    """Keep report metadata server-owned and never persist lone Unicode surrogates."""
+    metadata = dict(preflight_id=attempt, approved_attribute_pids=approvals, updated_at=now())
+    try:
+        data = encode({**report, **metadata})
+        data.encode("utf-8")
+        return report["status"], data
+    except UnicodeEncodeError:
+        failure = _preflight_report("failed", "预检报告包含无效文本，请重新检查。")
+        return "failed", encode({**failure, **metadata})
 
 
 class Store:
@@ -71,6 +94,27 @@ class Store:
                 db.execute("ALTER TABLE generated_results ADD COLUMN price_bases_json TEXT")
             if "template_choice_json" not in result_columns:
                 db.execute("ALTER TABLE generated_results ADD COLUMN template_choice_json TEXT")
+            # Replacing a generation atomically discards its report and invalidates its worker.
+            for column in ("preflight_status", "preflight_attempt", "preflight_json"):
+                if column not in result_columns:
+                    db.execute(f"ALTER TABLE generated_results ADD COLUMN {column} TEXT")
+            if "preflight_started_at" not in result_columns:
+                db.execute("ALTER TABLE generated_results ADD COLUMN preflight_started_at REAL")
+                # Earlier versions cleared the attempt on completion, so the
+                # displayed report cannot authorize a save after upgrading.
+                for old in db.execute("""
+                    SELECT product_id,preflight_json FROM generated_results
+                    WHERE preflight_status IN ('passed','review','failed') AND preflight_attempt IS NULL
+                """).fetchall():
+                    previous = json.loads(old["preflight_json"] or "{}")
+                    if previous.get("status") not in ("review", "failed"):
+                        previous.update(status="review", message="旧版预检未记录勾选项，请重新检查。", issues=[])
+                    attempt = uuid4().hex
+                    status, data = _preflight_json(previous, attempt, [])
+                    db.execute("""
+                        UPDATE generated_results SET preflight_status=?,preflight_attempt=?,preflight_json=?
+                        WHERE product_id=?
+                    """, (status, attempt, data, old["product_id"]))
             db.execute("""CREATE TABLE IF NOT EXISTS manual_writebacks (
                 product_id TEXT PRIMARY KEY REFERENCES products(id), generation_id TEXT NOT NULL,
                 attempt_id TEXT NOT NULL, status TEXT NOT NULL, message TEXT NOT NULL, updated_at TEXT NOT NULL,
@@ -172,15 +216,18 @@ class Store:
         run_state = ("queued" if phase == "queued" else "generating") if running else None
         return {**{k: row[k] for k in fields}, "listed": bool(row["listed"]),
                 "status": status, "job_status": row["status"], "phase": phase,
+                "preflight_status": row["preflight_status"] or "", "preflight_id": row["preflight_id"],
                 "run_state": run_state, "queue_position": None, "has_generation": generated,
                 "has_result": generated or bool(row["has_result"]), "can_rerun": Store.can_rerun(row)}
 
     def listing(self, scope):
         with self.transaction() as db:
+            self._recover_preflights(db, scope)
             rows = db.execute("""
                 SELECT id,shop_id,draft_id,shop_name,title,image_url,status,stage,error,last_run_at,
                        listed,action,phase,view_json IS NOT NULL AS has_result,
-                       g.product_id IS NOT NULL AS has_generation,g.returned_at AS generated_at,
+                       g.product_id IS NOT NULL AS has_generation,g.returned_at AS generated_at,g.preflight_status,
+                       g.preflight_attempt AS preflight_id,
                        EXISTS(SELECT 1 FROM manual_writebacks WHERE product_id=p.id AND status='running') AS write_in_progress
                 FROM products p LEFT JOIN generated_results g ON g.product_id=p.id
                 WHERE p.scope=? AND p.listed=1
@@ -197,6 +244,7 @@ class Store:
                    g.raw_json AS generated_raw,g.before_json AS generated_before,
                    g.verification_json AS generated_verification,g.generation_id,g.attribute_review_json,
                    g.price_bases_json,g.template_choice_json,w.approved_attributes_json,
+                   g.preflight_status,g.preflight_attempt AS preflight_id,g.preflight_json,
                    w.status AS write_status,w.message AS write_message,w.updated_at AS write_time,
                    EXISTS(SELECT 1 FROM manual_writebacks WHERE product_id=p.id AND status='running') AS write_in_progress
             FROM products p LEFT JOIN generated_results g ON g.product_id=p.id
@@ -209,13 +257,96 @@ class Store:
         receipt = dict(status=result.pop("write_status"), message=result.pop("write_message"),
                        updated_at=result.pop("write_time"))
         result["writeback"] = receipt if receipt["status"] else None
+        result["preflight"] = json.loads(result.pop("preflight_json") or "null")
         return result
 
     def get(self, uid, scope):
         with self.transaction() as db:
+            self._recover_preflights(db, scope, uid)
             return self._product(db, uid, scope)
 
-    def claim_writeback(self, uid, scope, *, generation_id=None, approved_attribute_pids=()):
+    @staticmethod
+    def _recover_preflights(db, scope, uid=None, *, restart=False):
+        """Expire stalled checks on the next poll, without locking ordinary reads."""
+        message = "服务重启，回传预检已中断，请重新检查。" if restart else PREFLIGHT_EXPIRED
+        rows = db.execute("""
+            SELECT g.product_id,g.generation_id,g.preflight_attempt,g.preflight_json
+            FROM generated_results g JOIN products p ON g.product_id=p.id
+            WHERE p.scope=? AND (? IS NULL OR p.id=?) AND g.preflight_status='running'
+              AND (? OR g.preflight_started_at<=?)
+        """, (scope, uid, uid, restart, time() - PREFLIGHT_TIMEOUT)).fetchall()
+        for row in rows:
+            attempt = row["preflight_attempt"]
+            approvals = json.loads(row["preflight_json"] or "{}").get("approved_attribute_pids", [])
+            status, data = _preflight_json(_preflight_report("failed", message), attempt, approvals)
+            db.execute("""
+                UPDATE generated_results SET preflight_status=?,preflight_json=?,preflight_started_at=NULL
+                WHERE product_id=? AND generation_id=? AND preflight_attempt=? AND preflight_status='running'
+            """, (status, data, row["product_id"], row["generation_id"], attempt))
+
+    def claim_preflight(self, uid, scope, generation_id, *, approved_attribute_pids=()):
+        """Reserve the current generation for a dry run, without claiming a remote write."""
+        with self.transaction() as db:
+            db.execute("BEGIN IMMEDIATE")
+            self._recover_preflights(db, scope, uid)
+            row = self._product(db, uid, scope)
+            if not row["has_generation"] or row["generation_id"] != generation_id:
+                raise ValueError("请刷新后选择当前生成结果进行预检。")
+            if not row["listed"]:
+                raise ValueError("草稿已移出当前商品列表，请刷新商品。")
+            if row["status"] == "running" or row["write_in_progress"]:
+                raise ValueError("商品正在生成或回传，请稍后再检查。")
+            if row["writeback"] and row["writeback"]["status"] == "success":
+                raise ValueError("当前生成结果已回传，无需重新检查。")
+            if row["preflight_status"] == "running":
+                raise ValueError("正在进行回传预检，请稍后查看。")
+            attempt = uuid4().hex
+            report = dict(_preflight_report("running", "正在进行回传预检"), preflight_id=attempt,
+                          approved_attribute_pids=sorted(approved_attribute_pids))
+            db.execute("""
+                UPDATE generated_results SET preflight_status='running',preflight_attempt=?,preflight_json=?,
+                    preflight_started_at=NULL
+                WHERE product_id=? AND generation_id=?
+            """, (attempt, encode(report), uid, generation_id))
+            row.update(preflight=report, preflight_status="running", preflight_id=attempt)
+            return attempt, row
+
+    def start_preflight(self, uid, generation_id, attempt_id):
+        """Start the timeout only when this exact worker leaves the queue."""
+        with self.transaction() as db:
+            changed = db.execute("""
+                UPDATE generated_results SET preflight_started_at=?
+                WHERE product_id=? AND generation_id=? AND preflight_attempt=?
+                    AND preflight_status='running' AND preflight_started_at IS NULL
+            """, (time(), uid, generation_id, attempt_id))
+            return changed.rowcount == 1
+
+    def finish_preflight(self, uid, generation_id, attempt_id, report):
+        """Only the active worker can publish patches for this exact generation."""
+        if report.get("status") not in ("passed", "review", "failed"):
+            raise ValueError("无效的回传预检状态")
+        with self.transaction() as db:
+            db.execute("BEGIN IMMEDIATE")
+            active = db.execute("""
+                SELECT preflight_json,preflight_started_at FROM generated_results
+                WHERE product_id=? AND generation_id=? AND preflight_attempt=? AND preflight_status='running'
+            """, (uid, generation_id, attempt_id)).fetchone()
+            if not active:
+                return False
+            started = active["preflight_started_at"]
+            expired = started is not None and started <= time() - PREFLIGHT_TIMEOUT
+            if expired:
+                report = _preflight_report("failed", PREFLIGHT_EXPIRED)
+            approvals = json.loads(active["preflight_json"])["approved_attribute_pids"]
+            status, data = _preflight_json(report, attempt_id, approvals)
+            changed = db.execute("""
+                UPDATE generated_results SET preflight_status=?,preflight_started_at=NULL,preflight_json=?
+                WHERE product_id=? AND generation_id=? AND preflight_attempt=? AND preflight_status='running'
+            """, (status, data, uid, generation_id, attempt_id))
+            return not expired and changed.rowcount == 1
+
+    def claim_writeback(self, uid, scope, *, generation_id=None, approved_attribute_pids=(),
+                        preflight_id=None, require_preflight=False):
         """Read the exact generation being sent and reserve its product before contacting Miaoshou."""
         with self.transaction() as db:
             db.execute("BEGIN IMMEDIATE")
@@ -233,6 +364,17 @@ class Store:
                 raise ValueError("草稿已移出当前商品列表，请刷新商品")
             if row["status"] == "running":
                 raise ValueError("商品正在执行，请稍后回传")
+            if row["preflight_status"] == "running":
+                raise ValueError("正在进行回传预检，请稍后回传。")
+            if require_preflight:
+                report = row["preflight"] or {}
+                if (not preflight_id or preflight_id != row["preflight_id"]
+                        or preflight_id != report.get("preflight_id")):
+                    raise ValueError("预检结果已更新或尚未生成，请刷新后核对并重新检查。")
+                if row["preflight_status"] != "passed" or report.get("status") != "passed":
+                    raise ValueError("回传预检尚未通过，请处理待确认项后重新检查。")
+                if sorted(approved_attribute_pids) != report.get("approved_attribute_pids"):
+                    raise ValueError("勾选的属性与预检结果不一致，请重新检查。")
             attempt = uuid4().hex
             receipt = dict(status="running", message="正在回传妙手", updated_at=now())
             db.execute("""
@@ -272,7 +414,7 @@ class Store:
                        (updated, uid, row["raw_json"]))
 
     def finish_writeback(self, uid, attempt, status, message, *, applied_prices=None, saved_template=None,
-                         template_index=None):
+                         template_index=None, invalidate_preflight=False):
         if status not in ("success", "failed", "unknown"):
             raise ValueError("无效的回传状态")
         updated_at = now()
@@ -283,6 +425,19 @@ class Store:
             """, (status, message, updated_at, uid, attempt))
             if changed.rowcount != 1:
                 raise ValueError("这次回传状态已更新，请刷新详情")
+            if invalidate_preflight and status == "failed":
+                current = db.execute("""
+                    SELECT g.preflight_json,g.preflight_attempt FROM generated_results g
+                    JOIN manual_writebacks w ON w.product_id=g.product_id AND w.generation_id=g.generation_id
+                    WHERE g.product_id=? AND w.attempt_id=? AND g.preflight_status='passed'
+                """, (uid, attempt)).fetchone()
+                if current:
+                    report = json.loads(current["preflight_json"])
+                    report.update(status="review", message=message, issues=[], updated_at=updated_at)
+                    db.execute("""
+                        UPDATE generated_results SET preflight_status='review',preflight_json=?
+                        WHERE product_id=? AND preflight_attempt=?
+                    """, (encode(report), uid, current["preflight_attempt"]))
             if status == "success" and applied_prices is not None:
                 db.execute("UPDATE products SET applied_prices_json=? WHERE id=?", (encode(applied_prices), uid))
             if status == "success" and saved_template:
@@ -366,6 +521,7 @@ class Store:
 
     def recover(self, scope):
         with self.transaction() as db:
+            self._recover_preflights(db, scope, restart=True)
             db.execute("""
                 UPDATE manual_writebacks SET status='unknown',message=?,updated_at=?
                 WHERE status='running' AND product_id IN (SELECT id FROM products WHERE scope=?)

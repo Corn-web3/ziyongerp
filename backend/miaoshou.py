@@ -11,10 +11,12 @@ import re
 import threading
 import time
 from collections import defaultdict
+from copy import deepcopy
 from pathlib import Path
 
 from .attributes import generation_rules as attribute_generation_rules
 from .draft_return import build_return_draft
+from .return_checks import return_gaps
 from .results import native_size_charts, populated_native_chart, required_chart_error
 from .sale_attributes import (apply_autofilled_size_to_draft, inject_autofilled_size_axis,
                               migrated_sku_key_map, plan_required_sale_size)
@@ -37,6 +39,20 @@ DEFAULT_SETTINGS = Path(__file__).resolve().parents[2] / "自用 ERP" / "data" /
 
 class MiaoshouError(RuntimeError):
     """Message suitable for display in the workbench."""
+
+
+class ReturnValidationError(MiaoshouError):
+    """The current payload failed before SAVE could be dispatched."""
+
+
+def validation_draft(payload, sku_key_map):
+    """Check the final values using original SKU identities, also used by Coze and saved patches."""
+    if not sku_key_map:
+        return payload
+    skus = payload.get("skuMap") or {}
+    if len(sku_key_map) != len(skus) or set(sku_key_map.values()) != set(skus):
+        raise ReturnValidationError("自动补尺码后的 SKU 无法一一对应，请重新预检。")
+    return {**payload, "skuMap": {key: skus[new_key] for key, new_key in sku_key_map.items()}}
 
 
 class MiaoshouGlobalError(MiaoshouError):
@@ -244,15 +260,28 @@ class Miaoshou:
         raise MiaoshouWriteUncertain(f"妙手没有返回明确的保存回执（HTTP {status}）。")
 
     def _prepare_return(self, shop_id, draft_id, before, result, *, approved_attribute_pids=(),
-                        price_bases=None, preferred_template=None, template_choice=None):
+                        price_bases=None, preferred_template=None, template_choice=None, repair_patches=(),
+                        context=None):
         shop_id, draft_id = _id(shop_id, "店铺"), _id(draft_id, "草稿")
-        self.unpublished(shop_id, draft_id)
-        current = self.detail(shop_id, draft_id)
+        # Only dry runs can supply a per-task snapshot. A real save always
+        # re-reads the live draft, rules and template independently.
+        if context is None:
+            context = {}
+        if context.get("identity") != (shop_id, draft_id):
+            context.clear()
+            context["identity"] = (shop_id, draft_id)
+        if "current" not in context:
+            self.unpublished(shop_id, draft_id)
+            context["current"] = self.detail(shop_id, draft_id)
+        current = context["current"]
+        if str(current.get("cid")) != str(before.get("cid")):
+            raise ReturnValidationError("妙手草稿类目已变化，请重新生成后再回传。")
         if template_choice is not None and (not isinstance(template_choice, dict)
-                or template_choice.get("cid") != _id(current.get("cid"), "类目")
-                or template_choice.get("cid") != str(before.get("cid"))):
-            raise MiaoshouError("草稿类目与本次手选尺码模板不一致，请重新生成。")
-        category_rules = self.category_rules(shop_id, current.get("cid"))
+                or template_choice.get("cid") != _id(current.get("cid"), "类目")):
+            raise ReturnValidationError("草稿类目与本次手选尺码模板不一致，请重新生成。")
+        if "rules" not in context:
+            context["rules"] = self.category_rules(shop_id, current.get("cid"))
+        category_rules = context["rules"]
         rules = category_rules.get("productAttributeRules")
         template_unsupported = False
         receipt = {}
@@ -294,18 +323,25 @@ class Miaoshou:
             if (template_choice is not None or chart_rows
                     or (required and (template_required or bound or (chart and not reuse) or allow_template_skip))):
                 cid = int(_id(current.get("cid"), "类目"))
-                try:
-                    template, definition, columns = self._size_template(
-                        cid, effective_current, chart, preferred_template=preferred_template,
-                        template_choice=template_choice)
-                except NoSizeTemplateError as exc:
+                template_key = (cid, chart, preferred_template, template_choice)
+                if context.get("template_key") != template_key:
+                    try:
+                        selected = self._size_template(
+                            cid, effective_current, chart, preferred_template=preferred_template,
+                            template_choice=template_choice)
+                    except NoSizeTemplateError as exc:
+                        selected = None
+                        context["no_template_reason"] = str(exc)
+                    context.update(template_key=deepcopy(template_key), template=selected)
+                if context["template"] is None:
                     if not allow_template_skip:
-                        raise MiaoshouMissingTemplate(str(exc), cid, template_required) from exc
+                        raise MiaoshouMissingTemplate(context["no_template_reason"], cid, template_required)
                     template_unsupported = True
                     chart_rows = []
                     verified = {"status": "unsupported", "catalogEmpty": True}
                     chart_rules = {**chart_rules, "sizeChartTemplate": verified}
                 else:
+                    template, definition, columns = context["template"]
                     verified = _selected_template_info(template)
                     selected_template = {**template, "status": "selected", "columns": columns}
                     chart_rules = {**chart_rules, "sizeChartTemplate": selected_template,
@@ -314,8 +350,7 @@ class Miaoshou:
             chart_error = required_chart_error(result, effective_current, chart_rules)
             if chart_error:
                 if selected_template and not native_charts:
-                    if (str(current.get("cid")) != str(before.get("cid"))
-                            or current.get("saleAttributes") != before.get("saleAttributes")
+                    if (current.get("saleAttributes") != before.get("saleAttributes")
                             or current.get("sizeCharts") != before.get("sizeCharts")
                             or set(current.get("skuMap") or {}) != set(before.get("skuMap") or {})):
                         raise ValueError("生成后类目、销售规格或尺码表发生变化，请重新读取该商品后核对。")
@@ -323,11 +358,12 @@ class Miaoshou:
                 raise ValueError(chart_error)
             payload = build_return_draft(shop_id, draft_id, before, current, result,
                                          attribute_rules=rules, approved_attribute_pids=approved_attribute_pids,
-                                         price_bases=price_bases)
+                                         price_bases=price_bases, repair_patches=repair_patches)
             sku_key_map = {}
             if autofilled_size:
                 sku_key_map = migrated_sku_key_map(payload, sale_plan)
                 payload = apply_autofilled_size_to_draft(payload, sale_plan)
+            context["sku_key_map"] = sku_key_map
             if chart_rows:
                 size_rows = result["size_chart"].get("size_rows")
                 product_level = (not result["size_chart"].get("rows")) or (bool(autofilled_size) and bool(size_rows))
@@ -342,26 +378,56 @@ class Miaoshou:
             for sku in (payload.get("skuMap") or {}).values():
                 sku["itemNum"] = SAVED_PLATFORM_SKU
         except ValueError as exc:
-            raise MiaoshouError(str(exc)) from exc
+            raise ReturnValidationError(str(exc)) from exc
         except (KeyError, TypeError, AttributeError) as exc:
-            raise MiaoshouError("生成结果或妙手草稿的字段格式不完整，无法组装回传数据。") from exc
+            raise ReturnValidationError("生成结果或妙手草稿的字段格式不完整，无法组装回传数据。") from exc
         return ({"detailId": int(draft_id), "shopId": int(shop_id), "shopCollectItemInfo": payload},
                 receipt, category_rules.get("requiredSizeChart") is True, autofilled_size, sku_key_map)
 
     def prepare_return(self, shop_id, draft_id, before, result, *, approved_attribute_pids=(),
-                       price_bases=None, preferred_template=None, template_choice=None):
-        body, _, _, _, _ = self._prepare_return(shop_id, draft_id, before, result,
-                                                approved_attribute_pids=approved_attribute_pids,
-                                                price_bases=price_bases, preferred_template=preferred_template,
-                                                template_choice=template_choice)
+                       price_bases=None, preferred_template=None, template_choice=None, repair_patches=()):
+        return self.dry_run_return(shop_id, draft_id, before, result, approved_attribute_pids=approved_attribute_pids,
+                                   price_bases=price_bases, preferred_template=preferred_template,
+                                   template_choice=template_choice, repair_patches=repair_patches)
+
+    def dry_run_return(self, shop_id, draft_id, before, result, *, approved_attribute_pids=(),
+                       price_bases=None, preferred_template=None, template_choice=None, repair_patches=(),
+                       context=None):
+        """Build the complete outgoing request without dispatching a save.
+
+        Pass the same empty dict across one repair loop to reuse its read-only
+        inputs. The mutable payload itself is rebuilt on every attempt.
+        """
+        if context is None:
+            context = {}
+        try:
+            body, _, _, _, _ = self._prepare_return(
+                shop_id, draft_id, before, result, approved_attribute_pids=approved_attribute_pids,
+                price_bases=price_bases, preferred_template=preferred_template, template_choice=template_choice,
+                repair_patches=repair_patches, context=context)
+        except MiaoshouError as exc:
+            exc.repair_draft = context.get("current")
+            exc.repair_rules = context.get("rules")
+            raise
         return body
 
     def return_generated(self, shop_id, draft_id, before, result, *, approved_attribute_pids=(),
-                         price_bases=None, preferred_template=None, template_receipt=None, template_choice=None):
+                         price_bases=None, preferred_template=None, template_receipt=None, template_choice=None,
+                         repair_patches=()):
+        # Never reuse a preflight snapshot for a real save.
+        current = {}
         body, receipt, chart_required, autofilled_size, sku_key_map = self._prepare_return(
             shop_id, draft_id, before, result,
             approved_attribute_pids=approved_attribute_pids,
-            price_bases=price_bases, preferred_template=preferred_template, template_choice=template_choice)
+            price_bases=price_bases, preferred_template=preferred_template, template_choice=template_choice,
+            repair_patches=repair_patches, context=current)
+        try:
+            draft = validation_draft(body["shopCollectItemInfo"], sku_key_map)
+            _, issues = return_gaps(draft, current["rules"], result)
+        except (ValueError, TypeError, KeyError, AttributeError) as exc:
+            raise ReturnValidationError("无法验证最新商品数据，已停止保存，请重新预检。") from exc
+        if issues:
+            raise ReturnValidationError("最新草稿未通过校验，请重新预检。" + " ".join(issues[:5]))
         self._call(SAVE, body)
         if template_receipt is not None:
             template_receipt.clear()

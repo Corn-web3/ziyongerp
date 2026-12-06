@@ -145,6 +145,8 @@ export default function ResultContent({ result, raw, product, onReload }) {
     return () => controller.abort()
   }, [selected, attributes, historical, productId, generation, attempt])
   const [approvedPids, setApprovedPids] = useState([])
+  // Keep acknowledgement across tab switches while inspecting the chart.
+  const [viewedId, setViewedId] = useState(product?.preflight?.preflight_id)
   function toggleCorrection(pid) {
     setApprovedPids(current => current.includes(pid) ? current.filter(value => value !== pid) : [...current, pid])
   }
@@ -197,6 +199,7 @@ export default function ResultContent({ result, raw, product, onReload }) {
           : <Empty>本次返回没有待复核事项。</Empty>)}
         {key === 'other' && <OtherResults result={result} raw={raw} />}
         {key === 'writeback' && <WritebackPanel product={product} onReload={onReload} imageShortfall={imageShortfall}
+          viewedId={viewedId} setViewedId={setViewedId}
           approvedPids={approvedPids} onToggleCorrection={toggleCorrection} />}
       </>}
     </div>)}

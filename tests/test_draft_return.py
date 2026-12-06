@@ -100,6 +100,34 @@ class DraftReturnTests(unittest.TestCase):
                 self.assertEqual(current, latest)
                 self.assertEqual(self.before, original)
 
+    def test_cat_tree_uses_fixed_guide_for_numeric_and_string_category_ids(self):
+        guide_url = ("https://earth-rt.chengji-inc.com/app_attach_file/15235074/pddkj/2026-11-18/"
+                     "391543b6-b261-44fa-a1bc-307c7677a708.pdf")
+        before = {**self.before, "cid": "1497"}
+        old = {"productGuideFileName": "old.pdf", "productGuideFileUrl": "https://supplier.example/old.pdf"}
+        for cid, previous in ((1497, {}), ("1497", old)):
+            with self.subTest(cid=cid):
+                current = {**self.current, "cid": cid, **previous}
+                with (patch.object(self.client, "unpublished"), patch.object(self.client, "detail", return_value=current),
+                      patch.object(self.client, "_call") as send):
+                    preview = self.client.dry_run_return("23", "45", before, self.result)
+                    send.assert_not_called()
+                    self.client.return_generated("23", "45", before, self.result)
+                send.assert_called_once_with(SAVE, preview)
+                draft = preview["shopCollectItemInfo"]
+                self.assertEqual(draft["productGuideFileName"], "猫爬架.PDF")
+                self.assertEqual(draft["productGuideFileUrl"], guide_url)
+                self.assertEqual({k: current[k] for k in old if k in current}, previous)
+
+    def test_cat_tree_in_title_does_not_change_another_category_guide(self):
+        before = {**self.before, "cid": "1496", "title": "猫爬架配件"}
+        self.result["titles"]["zh_title"] = "猫爬架替换抓柱"
+        old = {"productGuideFileName": "post.pdf", "productGuideFileUrl": "https://supplier.example/post.pdf"}
+        for previous in ({}, old):
+            with self.subTest(previous=previous):
+                draft = build_return_draft("23", "45", before, {**before, **previous}, self.result)
+                self.assertEqual({k: draft[k] for k in old if k in draft}, previous)
+
     def test_every_save_uses_the_fixed_outer_packaging(self):
         package_photo = ("https://earth-rt.chengji-inc.com/picture/14984419/2026-11-09/"
                          "1b785e63-df18-4378-85b1-81c6a8d12af6.jpeg")

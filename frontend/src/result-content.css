@@ -27,6 +27,20 @@
 .writeback-panel > .notice { width: 100%; margin: 0; overflow-wrap: anywhere; }
 .writeback-panel .notice p { margin: 4px 0 0; white-space: pre-wrap; }
 .writeback-panel .notice small { font-variant-numeric: tabular-nums; }
+.preflight.neutral { background: #f5f8fa; border-color: #dae4eb; color: #405c71; }
+.preflight > svg { flex: none; margin-top: 5px; }
+.preflight-body { flex: 1; min-width: 0; }
+.preflight-head { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 2px 16px; min-height: 26px; }
+.preflight-head strong { font-size: 13px; }
+.preflight-head time { display: inline-block; margin-left: 10px; font-size: 11px; font-variant-numeric: tabular-nums; }
+.preflight-head .text-btn { padding: 2px 0; }
+.preflight-head .text-btn svg { margin: 0; }
+.preflight ul { margin: 5px 0 0; padding-left: 18px; }
+.preflight li + li { margin-top: 5px; }
+.preflight details { margin-top: 7px; }
+.preflight summary { width: fit-content; cursor: pointer; font-weight: 600; }
+.preflight details ul { max-height: 18rem; overflow-y: auto; padding-right: 6px; }
+.preflight [role=alert] { color: #943b25; }
 .size-ref-images { margin-top: 6px; }
 .size-ref-images ul { display: flex; flex-wrap: wrap; gap: 8px; list-style: none; margin: 6px 0 0; padding: 0; }
 .size-ref-images a { display: inline-flex; align-items: center; gap: 6px; padding: 4px 8px 4px 4px; border: 1px solid var(--line); border-radius: 6px; background: #fff; color: var(--green); font-size: 12px; text-decoration: none; }

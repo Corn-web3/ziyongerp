@@ -107,6 +107,22 @@ class ChartRepairWritebackTests(unittest.TestCase):
         self.assertEqual((audit["product_count"], audit["pending_count"], audit["issues"]), (1, 0, []))
         self.assertEqual([item["cid"] for item in audit["items"]], expected)
 
+    def test_agent_previews_legacy_chart_and_saves_the_same_estimate(self):
+        from backend.writeback_repair import WritebackRepairAgent
+        app = Workbench(self.store, self.catalog, self.model, "live", repair_agent=WritebackRepairAgent())
+        self.addCleanup(app.pool.shutdown)
+        self.addCleanup(app.repair_pool.shutdown)
+        app.preflight(self.uid, self.body)
+        app.repair_pool.shutdown(wait=True)
+        detail = app.detail(self.uid)
+        self.assertEqual(detail["preflight"]["status"], "passed", detail["preflight"])
+        self.assertTrue(detail["result"]["size_chart"]["ready_for_writeback"])
+        self.assertEqual(detail["raw_result"], self.raw)
+        self.assertEqual(self.saved, [])
+        app.writeback(self.uid, {**self.body, "preflight_id": detail["preflight_id"]})
+        self.model.estimate_size_cells.assert_called_once()
+        self.assertEqual(len(self.saved), 1)
+
     def test_generation_observes_deleted_template_and_persists_gap_before_dispatch(self):
         self.assert_gaps([], check=True)
         self.templates = []

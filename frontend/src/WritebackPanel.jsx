@@ -2,12 +2,61 @@ import React, { useEffect, useRef, useState } from 'react'
 import { api, watchProductDetail } from './api'
 import { formatTime, Icon } from './ui'
 import { AttributeWriteback } from './AttributeReview'
+import { preflightRequest, preflightSnapshot, writebackPlan } from './preflight'
 
 const statusLabels = {
   success: '回传成功',
   failed: '回传失败',
   unknown: '回传结果待核实',
   running: '正在回传',
+}
+
+const preflightLabels = {
+  running: '正在预检并尝试修复',
+  passed: '回传预检通过',
+  review: '预检发现待确认项',
+  failed: '预检未完成',
+  stale: '请重新预检',
+}
+
+function Preflight({ report, pending, disabled, onCheck, error, stale, onReview }) {
+  const status = pending ? 'running' : stale ? 'stale' : report?.status
+  const running = status === 'running'
+  const warn = status === 'review' || status === 'failed' || status === 'stale' || onReview
+  const patches = report?.patches || []
+  const issues = (report?.issues || []).filter(issue => issue !== report.message)
+  return <section aria-label="回传预检" className={'notice preflight' + (warn ? ' warn' : status === 'passed' ? '' : ' neutral')}>
+    <Icon name={running ? 'sync' : status === 'passed' ? 'circled' : 'info'} size={17} className={running ? 'spin' : ''} />
+    <div className="preflight-body">
+      <div className="preflight-head">
+        <div role="status">
+          <strong>{preflightLabels[status] || '尚未进行回传预检'}</strong>
+          {!running && report?.rounds > 0 && <span> · {report.rounds} 轮检查</span>}
+          {!running && report?.updated_at && <time dateTime={report.updated_at}>{formatTime(report.updated_at)}</time>}
+        </div>
+        {!running && onCheck && <button type="button" className="text-btn" disabled={disabled} onClick={onCheck}>
+          <Icon name="sync" size={13} />{report ? '重新检查' : '开始预检'}
+        </button>}
+      </div>
+      {status === 'stale' ? <p role="alert">{stale}</p>
+        : !status || running ? <p>在本地模拟回传并尝试补填缺失项，预检不会保存到妙手。</p>
+        : <>
+          {report.message && report.message !== preflightLabels[status] && <p>{report.message}</p>}
+          {issues.length > 0 && <ul>{issues.map((issue, i) => <li key={i}>{issue}</li>)}</ul>}
+          {onReview && <p role="alert">预检记录已更新，请核对最新结果后再回传。</p>}
+          {patches.length > 0 && <details key={report.preflight_id} open={onReview ? true : undefined}>
+            <summary>查看修复记录（{patches.length} 项）</summary>
+            <ul>{patches.map((patch, i) => <li key={i}>
+              {patch.label || [patch.target, patch.field_label].filter(Boolean).join(' · ')} → <strong>{patch.value_label ?? patch.value}</strong>
+              <div>{({ ai: 'AI 判断', default: '默认值', rule: '规则补填' })[patch.source] || '自动补填'}
+                {patch.reason && ' · ' + patch.reason}</div>
+            </li>)}</ul>
+          </details>}
+          {onReview && <button type="button" className="text-btn" disabled={disabled} onClick={onReview}>已核对最新结果</button>}
+        </>}
+      {error && <p role="alert">{error}</p>}
+    </div>
+  </section>
 }
 
 function SkuSubmission({ preview }) {
@@ -22,11 +71,17 @@ function SkuSubmission({ preview }) {
   </section>
 }
 
-export default function WritebackPanel({ product, onReload, approvedPids, onToggleCorrection, imageShortfall }) {
+export default function WritebackPanel({ product, onReload, approvedPids, onToggleCorrection, imageShortfall,
+                                        viewedId, setViewedId }) {
   const endpoint = '/api/products/' + encodeURIComponent(product.id)
   const generation = product.generation_id
   const [record, setRecord] = useState(product.writeback)
-  const [skuPreview, setSkuPreview] = useState(product.result?.sku_submission)
+  const preflight = product.preflight
+  const snapshot = preflightSnapshot(product)
+  const [observed, setObserved] = useState(null)
+  const [starting, setStarting] = useState(false)
+  const [preflightError, setPreflightError] = useState('')
+  const skuPreview = product.result?.sku_submission
   const [outdated, setOutdated] = useState(false)
   const [checking, setChecking] = useState(true)
   const [readError, setReadError] = useState('')
@@ -34,13 +89,17 @@ export default function WritebackPanel({ product, onReload, approvedPids, onTogg
   const [sending, setSending] = useState(false)
   const sendingRef = useRef(false)
 
-  // A user can leave this panel while the server is still saving the draft.
+  // Keep the report and previews in the parent's single detail snapshot.
+  // A newer receipt read must not unlock submission with an old size chart.
   useEffect(() => watchProductDetail(product.id, {
     onData(detail) {
       const currentGeneration = generation && detail.generation_id === generation
       setOutdated(!currentGeneration)
-      setSkuPreview(currentGeneration ? detail.result?.sku_submission : null)
       setRecord(currentGeneration ? detail.writeback : null)
+      const latest = preflightSnapshot(detail)
+      setObserved(latest)
+      if (currentGeneration && latest !== snapshot) onReload()
+      if (currentGeneration) setViewedId(previous => previous || detail.preflight?.preflight_id)
       setChecking(false)
       setReadError('')
     },
@@ -48,28 +107,53 @@ export default function WritebackPanel({ product, onReload, approvedPids, onTogg
       setReadError(message)
       setChecking(false)
     },
-    pollAfter: detail => generation && detail.generation_id === generation && detail.writeback?.status === 'running' ? 2000 : 0,
-  }), [product.id, generation, revision])
+    pollAfter: detail => detail.writeback?.status === 'running' && preflightSnapshot(detail) === snapshot ? 2000 : 0,
+  }), [snapshot, revision])
 
   function refreshReceipt() {
     setChecking(true)
     setRevision(n => n + 1)
   }
 
+  async function startPreflight() {
+    if (sendingRef.current || busy || outdated || !generation || readError || product.job_status === 'running') return
+    sendingRef.current = true
+    setStarting(true)
+    setPreflightError('')
+    try {
+      const reply = await api(endpoint + '/preflight', 'POST', undefined, preflightRequest(generation, approvedPids))
+      if (!preflightLabels[reply.preflight?.status]) throw new Error('未能确认预检状态，请查看最新结果。')
+      setViewedId(reply.preflight.preflight_id)
+      setObserved(null)
+      onReload()
+    } catch (e) {
+      setPreflightError(e.message)
+      refreshReceipt()
+    } finally {
+      sendingRef.current = false
+      setStarting(false)
+    }
+  }
+
   async function submit() {
-    if (sendingRef.current || checking || outdated || !generation || imageShortfall) return
+    if (sendingRef.current || !canSubmit) return
     sendingRef.current = true
     setSending(true)
     try {
-      const payload = { generation_id: generation }
-      if (approvedPids.length) payload.approved_attribute_pids = approvedPids
-      const { writeback } = await api(endpoint + '/writeback', 'POST', undefined, payload)
+      setPreflightError('')
+      const { writeback } = await api(endpoint + '/writeback', 'POST', undefined, plan.payload)
       if (!statusLabels[writeback?.status]) throw new Error('服务端尚未返回可确认的回传结果。')
       setRecord(writeback)
       if (writeback.status === 'running') refreshReceipt()
       else onReload()
     } catch (e) {
       const saved = e.responseBody?.writeback
+      if (e.status === 409 && !saved) {
+        setPreflightError(e.message)
+        refreshReceipt()
+        onReload()
+        return
+      }
       const rejected = e.status >= 400 && e.status < 500 && e.responseBody?.error
       setRecord(saved || { status: rejected ? 'failed' : 'unknown', message: e.message })
       if (saved?.status === 'running') refreshReceipt()
@@ -81,7 +165,12 @@ export default function WritebackPanel({ product, onReload, approvedPids, onTogg
   }
 
   const status = sending ? 'running' : record?.status
-  const busy = checking || status === 'running'
+  const inspecting = starting || preflight?.status === 'running'
+  const syncing = !outdated && !readError && observed !== snapshot
+  const busy = checking || syncing || status === 'running' || inspecting
+  const plan = writebackPlan(generation, approvedPids, product.preflight_available, preflight, viewedId)
+  const canSubmit = generation && !outdated && !busy && !readError && !imageShortfall &&
+    status !== 'success' && product.job_status !== 'running' && product.listed !== false && !!plan.payload
   const unsuccessful = status === 'failed' || status === 'unknown'
   const chart = product.result?.size_chart
   const saleSizeAutofill = product.result?.sale_size_autofill
@@ -108,7 +197,14 @@ export default function WritebackPanel({ product, onReload, approvedPids, onTogg
     </div>}
     {readError && <p role="alert">读取回传记录失败。{readError}</p>}
     {outdated && <p role="alert">请重新读取这件商品的生成结果后再回传。</p>}
-    {!outdated && status !== 'success' && skuPreview?.error && <p className="notice warn" role="status">{skuPreview.error}</p>}
+    {!outdated && generation && product.preflight_available && (status !== 'success' || preflight?.patches?.length > 0) &&
+      <Preflight report={preflight} pending={starting} disabled={busy || !!readError || product.job_status === 'running'}
+        onCheck={status === 'success' || product.listed === false ? null : startPreflight} error={preflightError}
+        stale={status !== 'success' && plan.stale}
+        onReview={status !== 'success' && plan.replaced ? () => { setViewedId(preflight.preflight_id); setPreflightError('') } : null} />}
+    {!outdated && status !== 'success' && !inspecting && skuPreview?.error &&
+      !preflight?.issues?.includes(skuPreview.error) && preflight?.message !== skuPreview.error &&
+      <p className="notice warn" role="status">{skuPreview.error}</p>}
     {!outdated && status !== 'success' && imageShortfall && <p className="notice warn" role="status">{imageShortfall}</p>}
     {!outdated && status !== 'success' && saleSizeAutofill && <div className={'notice' + (saleSizeAutofill.warning ? ' warn' : '')} role="status">
       <Icon name="info" size={17} />
@@ -143,16 +239,16 @@ export default function WritebackPanel({ product, onReload, approvedPids, onTogg
       <p>{chart.required ? '这件商品的尺码表为必填，请重新生成完整尺码表后回传。'
         : '扣子本次未生成尺码行。回传会保留草稿已有的尺码表。'}</p>}
     {!outdated && status !== 'success' && <AttributeWriteback rows={product.result?.attribute_review || []}
-      approved={approvedPids} onToggle={onToggleCorrection} disabled={checking || status === 'running' || !!readError} />}
+      approved={approvedPids} onToggle={onToggleCorrection} disabled={busy || !!readError} />}
     <div className="writeback-actions">
       {outdated ? <button type="button" className="run-btn" onClick={onReload}>重新读取商品结果</button>
         : <button type="button" className="sync-btn" aria-busy={busy}
-            disabled={busy || !!readError || !!imageShortfall || status === 'success'} onClick={submit}>
-            {checking ? '正在读取…' : buttonLabel}
+            disabled={!canSubmit} onClick={submit}>
+            {inspecting ? '预检中…' : checking || syncing ? '正在读取…' : buttonLabel}
           </button>}
       {!outdated && (readError || unsuccessful) && <button type="button" className="text-btn" disabled={checking}
         onClick={refreshReceipt}>查看最新回传记录</button>}
     </div>
-    {!outdated && status !== 'success' && <SkuSubmission preview={skuPreview} />}
+    {!outdated && status !== 'success' && !inspecting && !plan.stale && <SkuSubmission preview={skuPreview} />}
   </section>
 }

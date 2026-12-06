@@ -30,6 +30,29 @@ def _parent_keys(rule):
     return keys
 
 
+def resolve_parent_ids(attributes, rules):
+    """Restore unambiguous legacy parent IDs on the outgoing copy before evaluating children."""
+    products = [r for r in _list(rules) if isinstance(r, dict) and not r.get("isSale")]
+    referenced = {key for child in products for key in _parent_keys(child)}
+    if not referenced:
+        return
+    parents = {_id(rule.get("pid")) for rule in products
+               if any((k, _id(rule.get(k))) in referenced for k in ("templatePid", "refPid"))}
+    for attr in _list(attributes):
+        if not isinstance(attr, dict) or _id(attr.get("pid")) not in parents:
+            continue
+        matches = [r for r in products if _id(r.get("pid")) == _id(attr.get("pid"))
+                   and all(not _id(attr.get(k)) or _id(attr[k]) == _id(r.get(k))
+                           for k in ("templatePid", "refPid"))]
+        if len(matches) > 1 and attr.get("name"):
+            matches = [r for r in matches if r.get("name") == attr["name"]]
+        if len(matches) != 1:
+            raise ValueError("旧草稿的父属性无法对应当前模板，请核对：" + str(attr.get("name") or attr.get("pid")))
+        for key in ("templatePid", "refPid"):
+            if not _id(attr.get(key)) and _id(matches[0].get(key)):
+                attr[key] = str(matches[0][key])
+
+
 def _ordered_rules(rules):
     # Parents have to be evaluated before the required children they activate.
     ordered, visiting, done = [], set(), set()

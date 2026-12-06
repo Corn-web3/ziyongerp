@@ -15,7 +15,9 @@ from .attributes import attribute_approval_key, draft_required_attributes, revie
 from .chart_repair import repair_required_chart
 from .coze import Coze, CozeError, CozeUncertain
 from .miaoshou import (MiaoshouError, MiaoshouGlobalError, MiaoshouMissingTemplate, MiaoshouWriteUncertain,
-                       SizeChartRepairNeeded)
+                       ReturnValidationError, SizeChartRepairNeeded)
+from .preflight import public_preflight, simulate
+from .writeback_repair import apply_pre_sku_patches
 from .results import (_sku_names, generation_preview, matches_product, populated_native_chart, preview_result,
                       required_chart_error, verify_result)
 from .sale_attributes import apply_autofilled_size_to_draft, public_autofill_notice
@@ -34,6 +36,16 @@ class RequestError(Exception):
         self.template = template
 
 
+def _approved_attributes(row, body):
+    review = json.loads(row["attribute_review_json"] or "null")
+    allowed = {attribute_approval_key(a) for a in (review or []) if a["status"] == "conflict"}
+    approvals = body.get("approved_attribute_pids", [])
+    if (not isinstance(approvals, list) or not all(isinstance(pid, str) and pid in allowed for pid in approvals)
+            or len(approvals) != len(set(approvals))):
+        raise RequestError("只能勾选这次生成中需要纠正的属性。")
+    return sorted(approvals)
+
+
 def _template_choice(body):
     if "template_choice" not in body:
         return None
@@ -46,10 +58,14 @@ def _template_choice(body):
     return choice
 
 
-def _sku_submission_preview(result, before, price_bases=None):
+def _sku_submission_preview(result, before, price_bases=None, preflight=None):
     if not ("sku_pricing" in result or "sku_quantities" in result):
         return None
     draft = {**before, "skuMap": deepcopy(before.get("skuMap") or {})}
+    for key, flag in (preflight or {}).get("observed_flags", {}).items():
+        if isinstance(draft["skuMap"].get(key), dict):
+            draft["skuMap"][key]["individuallyPacked"] = flag
+    apply_pre_sku_patches(draft, (preflight or {}).get("patches"))
     try:
         apply_sku_reports(result, before, draft, price_bases)
     except ValueError as exc:
@@ -92,12 +108,17 @@ def _needs_generation_slot(row):
 
 
 class Workbench:
-    def __init__(self, store, catalog, workflow, mode):
+    def __init__(self, store, catalog, workflow, mode, *, repair_agent=None):
         self.store = store
         self.catalog = catalog
         self.workflow = workflow
         self.scope = catalog.scope()
         self.mode = mode
+        self.repair_agent = repair_agent
+        self._unfinished_checks = set()
+        self._unfinished_lock = threading.Lock()
+        self.repair_pool = (ThreadPoolExecutor(max_workers=1, thread_name_prefix="preflight")
+                            if mode == "live" and repair_agent is not None and repair_agent.enabled else None)
         self._gen_limit = _coze_max_concurrency()
         self.pool = ThreadPoolExecutor(max_workers=max(4, self._gen_limit + 2), thread_name_prefix="workbench")
         self._coze_slots = threading.Semaphore(self._gen_limit)
@@ -374,28 +395,36 @@ class Workbench:
             self._editor_lock.release()
 
     def listing(self):
+        self._recover_failed_checks()
         self.sync(initial=True)
         with self.sync_lock:
             items, when = self.store.listing(self.scope)
             result = dict(items=items, synced_at=when, syncing=self.syncing, template_audit=self._audit.copy(),
                           sync_error=self.sync_error, mode=self.mode, coze_ready=self.workflow.ready)
+        if self.repair_pool is None:
+            for item in result["items"]:
+                item.update(preflight_status="", preflight_id=None)
         self._apply_queue_state(result["items"])
         return result
 
     def detail(self, uid):
+        self._recover_failed_checks()
         row = self.store.get(uid, self.scope)
         job_view = json.loads(row["view_json"] or "null")
         raw = json.loads(row["generated_raw"] or "null")
         result = job_view
         before = json.loads(row["generated_before"] or "{}")
+        report = row.get("preflight") if self.repair_pool else None
         if raw is not None:
-            result = preview_result(raw, before,
+            preview = {**raw, "size_chart": report["repaired_chart"]} if report and report.get("repaired_chart") else raw
+            result = preview_result(preview, before,
                                     json.loads(row["generated_verification"] or "null"),
                                     row["shop_id"], row["draft_id"])
             if row["attribute_review_json"] is not None:
                 result["attribute_review"] = json.loads(row["attribute_review_json"])
             if matches_product(raw, before, row["shop_id"], row["draft_id"]):
-                result["sku_submission"] = _sku_submission_preview(raw, before, json.loads(row["price_bases_json"] or "{}"))
+                result["sku_submission"] = _sku_submission_preview(
+                    raw, before, json.loads(row["price_bases_json"] or "{}"), report)
             chart_view = result.get("size_chart")
             saved_rules = {}
             if row.get("input_json") and row.get("raw_json") == row.get("generated_raw"):
@@ -407,15 +436,126 @@ class Workbench:
             if autofill_notice:
                 result["sale_size_autofill"] = autofill_notice
         detail = {**self.store.public(row), "result": result, "raw_result": raw,
-                  "generation_id": row["generation_id"], "writeback": row["writeback"]}
+                  "generation_id": row["generation_id"], "writeback": row["writeback"],
+                  "preflight_available": self.repair_pool is not None, "preflight": public_preflight(report)}
+        if self.repair_pool is None:
+            detail.update(preflight_status="", preflight_id=None)
         options = self._recovery_options(row, job_view)
         if options:
             detail["recovery_options"] = options
         self._apply_queue_state([detail])
         return detail
 
+    def preflight(self, uid, body):
+        self._recover_failed_checks()
+        if self.repair_pool is None:
+            raise RequestError("当前未启用回传预检。", 409)
+        if (not isinstance(body, dict) or set(body) - {"generation_id", "approved_attribute_pids"}
+                or not isinstance(body.get("generation_id"), str) or not body["generation_id"]):
+            raise RequestError("请从当前商品的生成结果发起预检。")
+        current = self.store.get(uid, self.scope)
+        if current["generation_id"] != body["generation_id"]:
+            raise RequestError("生成结果已更新，请刷新后重新预检。", 409)
+        approvals = _approved_attributes(current, body)
+        try:
+            attempt, row = self.store.claim_preflight(uid, self.scope, body["generation_id"],
+                                                      approved_attribute_pids=approvals)
+        except ValueError as exc:
+            raise RequestError(str(exc), 409) from exc
+        try:
+            self.repair_pool.submit(self._inspect_return, row, attempt)
+        except RuntimeError as exc:
+            self._finish_preflight(uid, row["generation_id"], attempt, dict(
+                status="failed", message="预检任务未启动，请重新检查。", issues=[], patches=[], rounds=0))
+            raise RequestError("预检任务未启动，请重新检查。", 503) from exc
+        return {"preflight": public_preflight(row["preflight"])}
+
+    def _return_inputs(self, row, before):
+        result = json.loads(row["generated_raw"])
+        # Only locally reviewed attributes may influence the outgoing draft.
+        result.pop("attribute_review", None)
+        if row["attribute_review_json"] is not None:
+            result["attribute_review"] = json.loads(row["attribute_review_json"])
+        if row["template_choice_json"] is not None:
+            options = {"template_choice": json.loads(row["template_choice_json"])}
+        else:
+            options = self._template_options(row["shop_id"], before)
+        if row["price_bases_json"]:
+            options["price_bases"] = json.loads(row["price_bases_json"])
+        return result, options
+
+    def _recover_failed_checks(self):
+        # If even the failure receipt could not be written (disk full, prolonged
+        # lock), retry on the next poll. This also covers failures before start.
+        with self._unfinished_lock:
+            pending = self._unfinished_checks
+            self._unfinished_checks = set()
+        for key in pending:
+            try:
+                self.store.finish_preflight(*key, dict(status="failed", message="预检中断，请重新检查。",
+                                                       issues=[], patches=[], rounds=0))
+            except Exception:
+                with self._unfinished_lock:
+                    self._unfinished_checks.add(key)
+
+    def _finish_preflight(self, uid, generation, attempt, report):
+        # Use the same compare-and-set on every retry. A superseded worker can
+        # never mark the new report as failed, even if the first commit was ambiguous.
+        try:
+            self.store.finish_preflight(uid, generation, attempt, report)
+            return
+        except Exception as exc:
+            logging.error("Could not persist preflight report (%s)", type(exc).__name__)
+        failure = dict(status="failed", message="预检报告保存失败，请重新检查。", issues=[], patches=[], rounds=0)
+        for delay in (0, 0.25, 1):
+            if delay:
+                time.sleep(delay)
+            try:
+                self.store.finish_preflight(uid, generation, attempt, failure)
+                return
+            except Exception as exc:
+                logging.error("Could not mark preflight as failed (%s)", type(exc).__name__)
+        with self._unfinished_lock:
+            self._unfinished_checks.add((uid, generation, attempt))
+
+    def _inspect_return(self, row, attempt):
+        uid, generation = row["id"], row["generation_id"]
+        try:
+            if not self.store.start_preflight(uid, generation, attempt):
+                return
+            before = json.loads(row["generated_before"])
+            result, options = self._return_inputs(row, before)
+            options["approved_attribute_pids"] = row["preflight"]["approved_attribute_pids"]
+            repaired_chart = None
+
+            def dry_run(**kwargs):
+                nonlocal repaired_chart
+                try:
+                    return self.catalog.dry_run_return(row["shop_id"], row["draft_id"], before, result,
+                                                       **options, **kwargs)
+                except SizeChartRepairNeeded as gap:
+                    # Legacy generations used to reach this repair only on manual save.
+                    # Resolve it during preflight so the user sees the actual candidate.
+                    if repaired_chart is not None:
+                        raise
+                    repaired, problem = self._complete_chart(result, gap.draft, gap.rules)
+                    if problem:
+                        raise MiaoshouError(problem) from gap
+                    repaired_chart = repaired["size_chart"]
+                    result["size_chart"] = repaired_chart
+                    return self.catalog.dry_run_return(row["shop_id"], row["draft_id"], before, result,
+                                                       **options, **kwargs)
+
+            report = simulate(dry_run, self.repair_agent, result)
+            if repaired_chart and report["status"] == "passed":
+                report["repaired_chart"] = repaired_chart
+        except Exception as exc:
+            logging.error("Writeback preflight failed (%s)", type(exc).__name__)
+            report = dict(status="failed", message="回传预检未完成，请重新检查。", issues=[], patches=[], rounds=0)
+        self._finish_preflight(uid, generation, attempt, report)
+
     def writeback(self, uid, body):
-        if not isinstance(body, dict) or set(body) - {"generation_id", "approved_attribute_pids"}:
+        if not isinstance(body, dict) or set(body) - {"generation_id", "approved_attribute_pids", "preflight_id"}:
             raise RequestError("回传参数有误，请从当前商品的生成结果提交。")
         generation = body.get("generation_id")
         if not isinstance(generation, str) or not generation:
@@ -423,15 +563,16 @@ class Workbench:
         row = self.store.get(uid, self.scope)
         if generation != row["generation_id"]:
             raise RequestError("生成结果已更新，请重新查看后回传。", 409)
-        attribute_review = json.loads(row["attribute_review_json"] or "null")
-        allowed = {attribute_approval_key(a) for a in (attribute_review or []) if a["status"] == "conflict"}
-        approvals = body.get("approved_attribute_pids", [])
-        if (not isinstance(approvals, list) or not all(isinstance(pid, str) and pid in allowed for pid in approvals)
-                or len(approvals) != len(set(approvals))):
-            raise RequestError("只能勾选这次生成中需要纠正的属性。")
-        before = json.loads(row["generated_before"] or "{}")
+        approvals = _approved_attributes(row, body)
+        preflight_id = body.get("preflight_id")
+        if preflight_id is not None and not isinstance(preflight_id, str):
+            raise RequestError("预检版本无效，请刷新后再回传。", 409)
+        if self.repair_pool is None and preflight_id is not None:
+            raise RequestError("回传预检已关闭，请刷新并核对最新商品资料后再回传。", 409)
         try:
-            attempt, row = self.store.claim_writeback(uid, self.scope, generation_id=generation, approved_attribute_pids=approvals)
+            attempt, row = self.store.claim_writeback(
+                uid, self.scope, generation_id=generation, approved_attribute_pids=approvals,
+                preflight_id=preflight_id, require_preflight=self.repair_pool is not None)
         except ValueError as exc:
             raise RequestError(str(exc), 409) from exc
         if not attempt:
@@ -439,28 +580,22 @@ class Workbench:
             if receipt["status"] == "success":
                 return {"writeback": receipt}
             raise RequestError(receipt["message"], 409, receipt)
+        before = json.loads(row["generated_before"] or "{}")
         status = "success"
+        invalidate_preflight = False
         applied_prices = None
         saved_template = None
         template_receipt = {}
         try:
-            result = json.loads(row["generated_raw"])
-            # Model-produced review rows cannot authorize changes. Use only the
-            # server's rules and evidence check, persisted with this generation.
-            result.pop("attribute_review", None)
-            if attribute_review is not None:
-                result["attribute_review"] = attribute_review
-            bases = json.loads(row["price_bases_json"] or "{}")
-            # A later attempt can replace products.input_json, and other drafts can
-            # change shop preferences. Both submission passes must use this generation's choice.
-            if row["template_choice_json"] is not None:
-                options = {"template_choice": json.loads(row["template_choice_json"])}
-            else:
-                options = self._template_options(row["shop_id"], before)
+            result, options = self._return_inputs(row, before)
             if self.mode == "live":
                 options["template_receipt"] = template_receipt
-            if bases:
-                options["price_bases"] = bases
+            if self.repair_pool:
+                report = row["preflight"]
+                options["repair_patches"] = report["patches"]
+                if report.get("repaired_chart"):
+                    result["size_chart"] = report["repaired_chart"]
+
             def submit(proposal):
                 return self.catalog.return_generated(row["shop_id"], row["draft_id"], before, proposal,
                                                      approved_attribute_pids=approvals, **options)
@@ -468,7 +603,9 @@ class Workbench:
             try:
                 message = submit(result)
             except SizeChartRepairNeeded as gap:
-                # Only this exception guarantees that SAVE has never been dispatched.
+                if self.repair_pool:
+                    raise ReturnValidationError("尺码表要求已变化，请重新预检后回传。") from gap
+                # Preserve the manual repair path when the preflight agent is disabled.
                 result, problem = self._complete_chart(result, gap.draft, gap.rules)
                 if problem:
                     raise MiaoshouError(problem) from gap
@@ -478,7 +615,11 @@ class Workbench:
             chart = template_receipt.get("sizeChartTemplate") or {}
             if chart.get("status") == "selected" and template_receipt.get("cid"):
                 saved_template = (template_receipt["cid"], str(chart["sizeTemplateId"]), chart["sizeTemplateSource"])
+        except ReturnValidationError as exc:
+            invalidate_preflight = self.repair_pool is not None
+            status, message = "failed", str(exc)
         except MiaoshouMissingTemplate as exc:
+            invalidate_preflight = self.repair_pool is not None
             status, message = "failed", str(exc)
             template_receipt = {"cid": exc.cid, "requiredSizeTemplate": exc.required_template,
                                 "sizeChartTemplate": {"status": "unavailable", "catalogEmpty": True}}
@@ -497,7 +638,8 @@ class Workbench:
                 updated = deepcopy(self._index)
                 remember_product(updated, *evidence)
             receipt = self.store.finish_writeback(uid, attempt, status, message, applied_prices=applied_prices,
-                                                  saved_template=saved_template, template_index=updated)
+                                                  saved_template=saved_template, template_index=updated,
+                                                  invalidate_preflight=invalidate_preflight)
             if updated is not None:
                 self._index = updated
                 self._publish_evidence(evidence)
@@ -744,6 +886,15 @@ class Workbench:
             if view is not None and not row["manual_receipt"] and matches_product(raw, before, shop, draft):
                 fields["generation_verification"] = view
             save(**fields)
+            if (self.repair_pool is not None and view is not None and not row["manual_receipt"]
+                    and new_response and matches_product(raw, before, shop, draft)):
+                # Scheduling problems must never turn an already completed generation into a retry.
+                try:
+                    self.preflight(uid, {"generation_id": job})
+                except RequestError as exc:
+                    logging.info("Automatic preflight skipped (%s)", exc.status)
+                except Exception as exc:
+                    logging.error("Automatic preflight could not start (%s)", type(exc).__name__)
 
         raw = json.loads(row["raw_json"] or "null")
         before = json.loads(row["before_json"] or "null")

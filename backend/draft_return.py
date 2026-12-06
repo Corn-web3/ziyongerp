@@ -2,10 +2,11 @@
 from copy import deepcopy
 from decimal import Decimal
 
-from .attributes import apply_attribute_review
-from .sku_return import apply_sku_reports
+from .attributes import _entry, apply_attribute_review, resolve_parent_ids
+from .sku_return import apply_sku_reports, sku_repair_targets
 from .results import (MAIN_IMAGE_COUNT, TITLE_FIELDS, _equal, _field_label, _number, _original_url, image_selection,
                       matches_product, positive_number, result_image_gallery, sku_packaging_values)
+from .writeback_repair import _find_attr_rule, apply_post_draft_patches, apply_pre_sku_patches, packaging_fact, validate_patch
 
 
 # save_shop_collect_item_info uses a full editable draft, as in the ERP adapter.
@@ -29,6 +30,17 @@ OUTER_PACKAGE_IMAGE = (
     "https://earth-rt.chengji-inc.com/picture/14984419/2026-11-09/"
     "1b785e63-df18-4378-85b1-81c6a8d12af6.jpeg"
 )
+
+# 按妙手店铺草稿的末级类目绑定已上传的说明书。
+CATEGORY_GUIDES = {
+    "1497": {
+        "name": "猫爬架.PDF",
+        "url": (
+            "https://earth-rt.chengji-inc.com/app_attach_file/15235074/pddkj/2026-11-18/"
+            "391543b6-b261-44fa-a1bc-307c7677a708.pdf"
+        ),
+    },
+}
 
 
 def return_main_images(before, current, result):
@@ -115,14 +127,45 @@ def _parent(draft, path):
     return obj
 
 
+def _apply_sku_repairs(patches, payload, result):
+    """Only fill gaps that still apply to this SKU's actual sale quantity."""
+    targets = set(sku_repair_targets(payload, result, include_units=True))
+    for patch in patches:
+        if not isinstance(patch, dict) or patch.get("op") != "set_sku_field":
+            continue
+        checked = validate_patch(patch, payload, result=result)
+        if checked and (checked["sku_key"], checked["field"]) in targets:
+            if checked["field"] == "individuallyPacked":
+                fact = packaging_fact(checked["sku_key"], payload, result)
+                if fact is not None and fact != checked["value"]:
+                    raise ValueError("当前 SKU 包装说明与预检建议不一致，请重新预检。")
+            apply_pre_sku_patches(payload, [checked])
+
+
+def _apply_attribute_repairs(patches, payload, result, rules):
+    """Never submit a stale option or undo a selection made since preflight."""
+    for patch in patches:
+        if not isinstance(patch, dict) or patch.get("op") != "set_attribute":
+            continue
+        rule = _find_attr_rule(rules, patch.get("pid"), patch.get("template_pid"))
+        if rule and _entry(rule, payload.get("attributes") or []).get("values"):
+            continue
+        checked = validate_patch(patch, payload, rules=rules, result=result)
+        if not checked or (patch.get("ref_pid") and patch["ref_pid"] != checked["ref_pid"]):
+            raise ValueError("妙手属性规则或选项已变化，请重新预检：" + str(patch.get("attr_name") or patch.get("pid")))
+        apply_post_draft_patches(payload, [checked], rules=rules)
+
+
 def build_return_draft(shop, draft_id, before, current, result, *, attribute_rules=None, approved_attribute_pids=(),
-                       price_bases=None):
+                       price_bases=None, repair_patches=()):
     for draft in (before, current):
         if (not isinstance(draft, dict) or str(draft.get("detailId")) != str(draft_id)
                 or str(draft.get("shopId")) != str(shop)):
             raise ValueError("生成结果与所选店铺草稿不匹配。")
     if not matches_product(result, before, shop, draft_id):
         raise ValueError("生成结果与所选店铺草稿不匹配。")
+    if str(current.get("cid")) != str(before.get("cid")):
+        raise ValueError("妙手商品类目已变化，请重新生成后再回传。")
     unknown = [k for k, v in current.items() if k not in WRITABLE_FIELDS and k not in READ_ONLY_FIELDS
                and v not in (None, "", [], {})]
     if unknown:
@@ -139,7 +182,13 @@ def build_return_draft(shop, draft_id, before, current, result, *, attribute_rul
     payload["outerPackageShape"] = OUTER_PACKAGE_SHAPE
     payload["outerPackageType"] = OUTER_PACKAGE_TYPE
     payload["outerPackageImgUrls"] = [OUTER_PACKAGE_IMAGE]
+    guide = CATEGORY_GUIDES.get(str(current.get("cid")))
+    if guide:
+        payload["productGuideFileName"] = guide["name"]
+        payload["productGuideFileUrl"] = guide["url"]
     payload["imgUrls"] = return_main_images(before, current, result)
+    if repair_patches:
+        _apply_sku_repairs(repair_patches, payload, result)
     apply_sku_reports(result, before, payload, price_bases)
     if "sku_packaging" in result:
         for sku, _, field, value, source in sku_packaging_values(result, before):
@@ -147,6 +196,7 @@ def build_return_draft(shop, draft_id, before, current, result, *, attribute_rul
             if source == "estimated" and isinstance(target, dict) and positive_number(target.get(field)) is None:
                 target[field] = int(_number(value)) if field == "weight" else str(value).strip()
     fields = _generated_fields(before, result)
+    resolve_parent_ids(payload.get("attributes"), attribute_rules)
     apply_attribute_review(payload, before, result.get("attribute_review") or [],
                            attribute_rules, set(approved_attribute_pids))
     for path, value in fields.items():
@@ -175,5 +225,9 @@ def build_return_draft(shop, draft_id, before, current, result, *, attribute_rul
         if not _equal(path, old, actual):
             raise ValueError("妙手中的字段已修改，请重新生成后再回传：" + label)
         target[path[-1]] = value
+    if repair_patches:
+        # Existing and explicitly approved attributes take precedence over
+        # the agent's suggestions. Re-check against the assembled selection.
+        _apply_attribute_repairs(repair_patches, payload, result, attribute_rules)
     payload["goodsLayerDecorationReqs"] = []
     return payload

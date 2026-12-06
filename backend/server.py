@@ -14,9 +14,10 @@ from urllib.parse import unquote, urlsplit
 
 from .storage import Store
 from .workbench import RequestError, Workbench
+from .writeback_repair import WritebackRepairAgent
 
 ROOT = Path(__file__).resolve().parents[1]
-PRODUCT = re.compile(r"/api/products/([0-9a-f]{32})(/run|/rerun|/resolve|/original|/attributes|/writeback)?")
+PRODUCT = re.compile(r"/api/products/([0-9a-f]{32})(/run|/rerun|/resolve|/original|/attributes|/writeback|/preflight)?")
 LOOPBACK = {"localhost", "127.0.0.1", "::1"}
 
 
@@ -108,6 +109,8 @@ def make_handler(app, dist, token_path, env_managed=False):
                         if not isinstance(body, dict):
                             raise RequestError("恢复操作需要 JSON 对象")
                         return self.reply(app.resolve(match.group(1), body))
+                    if match and match.group(2) == "/preflight":
+                        return self.reply(app.preflight(match.group(1), body), 202)
                     if match and match.group(2) == "/writeback":
                         return self.reply(app.writeback(match.group(1), body))
                     if match and match.group(2) == "/rerun":
@@ -209,7 +212,8 @@ def main():
             env_managed = bool(workflow.token)
             if not workflow.token and token_path.exists():
                 workflow.token = token_path.read_text().strip()
-        app = Workbench(Store(db), catalog, workflow, mode)
+        app = Workbench(Store(db), catalog, workflow, mode,
+                        repair_agent=None if args.demo else WritebackRepairAgent.from_config())
         try:
             server = ThreadingHTTPServer(("127.0.0.1", args.port),
                                          make_handler(app, (ROOT / "frontend/dist").resolve(), token_path, env_managed))
@@ -221,6 +225,8 @@ def main():
             if server:
                 server.server_close()
             app.pool.shutdown(wait=True)
+            if app.repair_pool is not None:
+                app.repair_pool.shutdown(wait=True)
 
 
 if __name__ == "__main__":

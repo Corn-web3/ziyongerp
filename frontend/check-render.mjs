@@ -28,9 +28,57 @@ try {
     assert.ok(current.includes(label), label)
   }
   assert.doesNotMatch(current, /已移出的草稿|历史商品/)
+
+  const { default: ResultsPage } = await vite.ssrLoadModule('/src/ResultsPage.jsx')
+  const { default: MissingTemplates } = await vite.ssrLoadModule('/src/MissingTemplates.jsx')
+  const products = Array.from({ length: 12 }, (_, i) => ({
+    id: String(i + 1), title: '分页商品' + (i + 1), status: 'completed', has_generation: true,
+  }))
+  const firstPage = render(App, { initialData: { items: products } })
+  assert.match(firstPage, /全部商品，12 件/)
+  assert.match(firstPage, /<nav\b.*aria-label="上一页".*aria-label="第 2 页".*aria-label="下一页".*<\/nav>.*<table/s)
+  assert.match(firstPage, /aria-current="page"[^>]*>1</)
+  assert.match(firstPage, /分页商品10/)
+  assert.doesNotMatch(firstPage, /分页商品11/)
+  const results = render(ResultsPage, { items: products, productId: '12', pendingActions: {}, rowErrors: {} })
+  assert.match(results, /aria-current="page"[^>]*>2</)
+  assert.match(results, /分页商品11.*aria-pressed="true".*分页商品12/s)
+  assert.doesNotMatch(results, /分页商品10/)
+  const categories = products.map(p => ({ cid: p.id, category_name: '分页类目' + p.id, products: [p] }))
+  const missing = render(MissingTemplates, { audit: { status: 'done', items: categories } })
+  assert.match(missing, /12 个类目.*aria-label="第 2 页".*分页类目10/s)
+  assert.doesNotMatch(missing, /分页类目11/)
+
   const result = { titles: [{ label: '中文标题', value: '示例商品' }] }
   const product = { id: 'example', has_generation: true, result }
   assert.match(render(ResultContent, { product, result }), /aria-label="回传妙手" aria-selected="true"/)
+  const writeback = (preflight, extra = {}) => render(ResultContent, {
+    product: { ...product, generation_id: 'g1', preflight_available: true, preflight, ...extra }, result,
+  })
+  assert.match(writeback(null), /开始预检/)
+  assert.doesNotMatch(writeback(null, { preflight_available: false }), /开始预检/)
+  assert.doesNotMatch(writeback(null, { writeback: { status: 'success' } }), /开始预检/)
+  const running = writeback({ status: 'running' })
+  assert.match(running, /正在预检并尝试修复/)
+  assert.match(running, /aria-busy="true" disabled="">预检中…/)
+  assert.doesNotMatch(running, /开始预检|重新检查/)
+  const valid = { status: 'passed', preflight_id: 'id1', approved_attribute_pids: [] }
+  assert.match(writeback({ status: 'passed' }), /上次预检缺少版本或属性记录/)
+  const changed = writeback({ ...valid, approved_attribute_pids: ['template:5'] })
+  assert.match(changed, /勾选的属性与上次预检不一致/)
+  assert.doesNotMatch(changed, /回传预检通过/)
+  assert.match(changed, /重新检查/)
+  const passed = writeback({ ...valid, rounds: 2, patches: [
+    { label: 'SKU 三件套 · 是否独立包装', value: '否', source: 'default', reason: '未说明分装' },
+  ] })
+  for (const label of ['回传预检通过', '2 轮检查', '查看修复记录（1 项）', 'SKU 三件套 · 是否独立包装', '默认值 · 未说明分装', '重新检查']) {
+    assert.ok(passed.includes(label), label)
+  }
+  const issue = '包装信息需复核'
+  const review = writeback({ status: 'review', issues: [issue] }, { result: { ...result, sku_submission: { error: issue } } })
+  assert.match(review, /预检发现待确认项/)
+  assert.equal(review.split(issue).length, 2)
+  assert.match(writeback({ status: 'failed', message: '读取草稿失败' }), /读取草稿失败/)
 } finally {
   await vite.close()
 }

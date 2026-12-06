@@ -226,11 +226,19 @@ class MiaoshouAndWorkbenchAutofillTest(unittest.TestCase):
                 ]}],
             },
         }
+        from backend.preflight import simulate
+        from backend.writeback_repair import WritebackRepairAgent
         receipt = {}
         with patch.object(self.client, "_call", side_effect=self._call_stub):
+            def dry(**kwargs):
+                return self.client.dry_run_return("19148391", "3548059480", self.draft, generated, **kwargs)
+            report = simulate(dry, WritebackRepairAgent(), generated)
+            self.assertEqual(report["status"], "passed", report)
+            self.assertEqual(len(report["patches"]), 4)
+            self.assertEqual({p["sku_key"] for p in report["patches"]}, set(self.draft["skuMap"]))
             msg = self.client.return_generated(
                 "19148391", "3548059480", self.draft, generated,
-                template_receipt=receipt,
+                template_receipt=receipt, repair_patches=report["patches"],
             )
         self.assertIn("已自动补填尺码：one-size", msg)
         info = self.saved_body["shopCollectItemInfo"]
@@ -240,6 +248,8 @@ class MiaoshouAndWorkbenchAutofillTest(unittest.TestCase):
         self.assertEqual(set(info["skuMap"]), {f";1db64b40;{size_key};", f";b88deeae;{size_key};"})
         self.assertEqual(info["skuMap"][f";1db64b40;{size_key};"]["price"], 232)
         self.assertEqual(info["basePlateSkuKey"], f";1db64b40;{size_key};")
+        for sku in info["skuMap"].values():
+            self.assertEqual((sku["pieceUnitCode"], sku["pieceNewUnitCode"]), (1, 1))
         self.assertEqual(info["sizeCharts"][0]["sizeItems"][0]["sizeName"], "one-size")
         self.assertEqual(info["sizeCharts"][0]["sizeItems"][0]["elementValueList"][0]["elementValue"], "22")
 

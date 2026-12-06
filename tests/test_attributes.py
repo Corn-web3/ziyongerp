@@ -213,7 +213,9 @@ class AttributeTests(unittest.TestCase):
 
     def test_normal_write_entry_fetches_fresh_rules_and_patches_current_draft(self):
         client = Miaoshou.__new__(Miaoshou)
-        rows = review_attributes(self.payload, [proposal(5, 12)])
+        # A parent correction activates the required child. Include all required values.
+        rows = review_attributes(self.payload, [dict(proposal(5, 12, evidence="适用对象：猫"), basis="evidence")],
+                                 policy=REQUIRED_CHOICES_POLICY)
         with (patch.object(client, "detail", return_value=self.before), patch.object(client, "unpublished"),
               patch.object(client, "_call", side_effect=[{"productAttributeRules": self.rules}, None]) as send):
             client.return_generated("15", "10", self.before, {"attribute_review": rows}, approved_attribute_pids=["5"])

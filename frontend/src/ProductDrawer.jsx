@@ -124,8 +124,8 @@ export default function ProductDrawer({ id, row, onClose, onChanged, pendingActi
   useEffect(() => watchProductDetail(id, {
     onData(data) { setDetail(data); setError('') },
     onError: setError,
-    pollAfter: data => data.job_status === 'running' ? 1800 : 0,
-  }), [id, row?.status, row?.job_status, row?.run_state, row?.last_run_at, row?.generated_at, reload])
+    pollAfter: data => data.job_status === 'running' || data.preflight?.status === 'running' ? 1800 : 0,
+  }), [id, row?.status, row?.job_status, row?.run_state, row?.last_run_at, row?.generated_at, row?.preflight_status, row?.preflight_id, reload])
 
   const p = detail || row
   const queued = isQueued(p)
@@ -149,7 +149,8 @@ export default function ProductDrawer({ id, row, onClose, onChanged, pendingActi
       </>}
       {error ? <div className="notice warn" role="alert"><span>{error}</span><button className="text-btn" onClick={() => setReload(v => v + 1)}>重试</button></div>
         : !detail ? <p className="muted">正在读取详情…</p>
-        : detail.result ? <ResultContent key={detail.generation_id} result={detail.result} raw={detail.raw_result} product={detail} onReload={() => setReload(n => n + 1)} />
+        : detail.result ? <ResultContent key={detail.generation_id} result={detail.result} raw={detail.raw_result} product={detail}
+          onReload={() => { setReload(n => n + 1); onChanged() }} />
         : isQueued(detail) ? <p className="muted">{detail.queue_position != null
             ? `当前排在第 ${detail.queue_position} 位，前序商品完成后将自动开始生成。`
             : '当前正在排队等待，前序商品完成后将自动开始生成。'}</p>

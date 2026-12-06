@@ -90,6 +90,28 @@ def _price(row, basis, original, current, label):
     return int(adjusted) if adjusted == adjusted.to_integral_value() else float(adjusted)
 
 
+def sku_repair_targets(draft, result, *, include_units):
+    """Collect every affected SKU even if the ordinary serializer stopped at the first one."""
+    quantities = {r["sku_key"]: r["quantity"] for r in (result.get("sku_quantities") or {}).get("rows", [])
+                  if isinstance(r, dict) and r.get("status") == "identified" and type(r.get("quantity")) is int
+                  and isinstance(r.get("sku_key"), str)}
+    for key, sku in (draft.get("skuMap") or {}).items():
+        count = quantities.get(key)
+        multi = count > 1 if count is not None else sku.get("skuClassification") in (2, 3)
+        if multi and sku.get("individuallyPacked") in (None, ""):
+            yield key, "individuallyPacked"
+        # With an identified quantity the normal serializer already sets the units.
+        if include_units and sku.get("skuClassification") in (1, 2) and all(
+                sku.get(k) in (1, None, "") for k in ("pieceUnitCode", "pieceNewUnitCode")):
+            for field, count_field in (("pieceUnitCode", "numberOfPieces"), ("pieceNewUnitCode", "numberOfPiecesNew")):
+                if sku.get(field) in (None, "") and type(sku.get(count_field)) is int and sku[count_field] > 0:
+                    yield key, field
+
+
+class MissingPacking(ValueError):
+    """A missing flag that can safely be proposed during a read-only preflight."""
+
+
 def _apply_quantity(row, original, target, accepted_images, label):
     qty = row.get("quantity")
     if row.get("status") != "identified" or type(qty) is not int or not 1 <= qty <= 10_000_000_000:
@@ -108,7 +130,7 @@ def _apply_quantity(row, original, target, accepted_images, label):
         if target.get(unit) not in (None, "", 1):
             raise ValueError(f"SKU {label} 当前使用其他计数单位，请核对后再回传。")
     if qty > 1 and (type(target.get("individuallyPacked")) is not int or target["individuallyPacked"] not in (0, 1)):
-        raise ValueError(f"SKU {label} 有 {qty} 件，妙手还需填写是否独立包装，请补充后再回传。")
+        raise MissingPacking(f"SKU {label} 有 {qty} 件，妙手还需填写是否独立包装，请补充后再回传。")
     values = {"skuClassification": 1 if qty == 1 else 2, "numberOfPieces": qty,
               "pieceUnitCode": 1, "numberOfPiecesNew": qty, "pieceNewUnitCode": 1}
     for field, value in values.items():

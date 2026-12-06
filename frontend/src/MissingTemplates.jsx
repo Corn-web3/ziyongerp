@@ -1,4 +1,5 @@
 import React, { useState } from 'react'
+import Pagination, { usePagination } from './Pagination'
 import { api, formatTime, Icon, ProductImage, useRequestError } from './ui'
 import './missing-templates.css'
 
@@ -19,8 +20,10 @@ export function TemplateEditorFeedback({ feedback, label }) {
 
 function AffectedProducts({ products }) {
   const [expanded, setExpanded] = useState(false)
+  const pagination = usePagination(products)
   return <>
-    {(expanded ? products : products.slice(0, 1)).map(p =>
+    {expanded && pagination.pages > 1 && <Pagination label="相关商品" {...pagination} />}
+    {(expanded ? pagination.rows : products.slice(0, 1)).map(p =>
       <div className="product-cell" key={p.shop_id + '-' + p.draft_id}>
         <ProductImage url={p.image_url} />
         <div className="product-identity">
@@ -28,7 +31,7 @@ function AffectedProducts({ products }) {
           <small>{p.shop_name || p.shop_id} · 草稿 ID <span>{p.draft_id}</span></small>
         </div>
       </div>)}
-    {products.length > 1 && <button className="text-btn" aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>
+    {products.length > 1 && <button className="text-btn" aria-expanded={expanded} onClick={() => { setExpanded(!expanded); pagination.onChange(1) }}>
       {expanded ? '收起商品' : '查看全部 ' + products.length + ' 件商品'}
     </button>}
   </>
@@ -77,6 +80,8 @@ export default function MissingTemplates({ audit, live, syncing, onChanged, chec
   const busy = checking || syncing || audit?.status === 'running'
   const [checkError, setError] = useRequestError(!busy && audit?.error)
   const { items = [], issues = [], pending_count: pending = 0 } = audit || {}
+  const categories = usePagination(items)
+  const issuePages = usePagination(issues)
   const count = missingCount(audit)
   const hasTargets = pending > 0 || issues.length > 0 || items.length > 0
   const disabled = busy || opening != null || !audit || audit.product_count === 0
@@ -148,10 +153,11 @@ export default function MissingTemplates({ audit, live, syncing, onChanged, chec
       {reloadCategories && <strong> 点击「刷新全部模板」将重新读取每件商品的类目。</strong>}</p>
     {checkError && <div role="alert" className="notice warn">{checkError}</div>}
     {busy && items.length > 0 && <p className="audit-progress" role="status"><Icon name="sync" size={14} className="spin" />{progress}，当前显示上次结果。</p>}
+    <Pagination label="缺少模板类目" {...categories} />
     {items.length > 0 ? <table>
         <colgroup><col className="audit-category-width" /><col /><col className="audit-action-width" /></colgroup>
         <thead><tr><th scope="col">商品类目</th><th scope="col">相关商品</th><th scope="col" className="right">操作</th></tr></thead>
-        <tbody>{items.map(item => <CategoryRow key={item.cid} item={item} live={live} opening={opening}
+        <tbody>{categories.rows.map(item => <CategoryRow key={item.cid} item={item} live={live} opening={opening}
           disabled={busy} onOpen={open} feedback={feedback?.cid === item.cid ? feedback : null} />)}</tbody>
       </table> : <div className="empty" role="status">
       <div className="empty-symbol"><Icon size={26} name={busy ? 'sync' : count == null ? 'info' : 'circled'} className={busy ? 'spin' : ''} /></div>
@@ -162,7 +168,8 @@ export default function MissingTemplates({ audit, live, syncing, onChanged, chec
     </div>}
     {issues.length > 0 && <details className="audit-issues">
       <summary>{issues.length} 项未能确认，未计入缺少模板的类目</summary>
-      {issues.map((issue, index) => <div key={index}>
+      {issuePages.pages > 1 && <Pagination label="待核实项目" {...issuePages} />}
+      {issuePages.rows.map((issue, index) => <div key={issuePages.page + '-' + index}>
         <p>{issue.category_name || (issue.cid ? '类目 ' + issue.cid : '未识别类目')} · {issue.message}</p>
         <AffectedProducts products={issue.products} />
       </div>)}
