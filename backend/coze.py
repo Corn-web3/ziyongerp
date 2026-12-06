@@ -15,6 +15,26 @@ from uuid import uuid4
 from . import image_ids
 
 
+def image_audit_task(payload, rows):
+    """Explicit schema for the visual model, including the empty OCR case."""
+    candidate = payload.get("mode") == "candidate"
+    instructions = ("本次只检查成品，不能再修图。没有提供任何编号，两组 id 必须都是 []。"
+                    "只有商品本身的印字可保留。没有后加文字且画面完整自然时必须 keep，"
+                    "纯装饰的非文字符号不算字。"
+                    if candidate else
+                    "请将每个 OCR 编号准确对应到当前图片，不能引用格式示例里的数字。"
+                    "中英标题及相邻的 01、02 等排版序号均为叠字。仅实体表面文字可进 print_ids。"
+                    "没有实物印字就让 print_ids 为空，后加字的编号全部归入 erase_ids。")
+    if not rows:
+        instructions += "OCR 行数为零，erase_ids 和 print_ids 只能是 []，无叠字时 unlocated=false。"
+    return {**payload, "ocr": rows, "ocr_count": len(rows), "classification_rules": instructions,
+            "required_output": {"category": "product / detail / scene / ad / other",
+                                "action": "keep / reject" if candidate else "keep / erase / reject",
+                                "reason": "具体中文依据", "score": "0-100 整数",
+                                "clean": "boolean", "complete": "boolean", "unlocated": "boolean",
+                                "erase_ids": [], "print_ids": []}}
+
+
 class CozeError(RuntimeError):
     """The request could not start or cannot be configured as requested."""
     def __init__(self, message, *, coze_code=None):
@@ -143,12 +163,7 @@ class Coze:
     def inspect_candidate(self, content, title):
         """Have Coze inspect the actual lossless file, without showing it the source text."""
         file_ref = self._upload_file(content, "image/png")
-        task = {"mode": "candidate", "title": title, "required_output": {
-            "category": "product / dimensions / detail / scene / other / ad",
-            "action": "keep / review / reject", "score": "0-100 整数",
-            "reason": "具体画面判断", "clean": "boolean", "complete": "boolean",
-            "text": "string", "regions": [], "numbers": [],
-        }}
+        task = image_audit_task({"mode": "candidate", "title": title}, [])
         return self._run(self.image_ids["process"], task,
                          standalone=True, source_image=file_ref)
 

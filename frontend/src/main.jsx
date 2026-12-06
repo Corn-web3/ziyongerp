@@ -2,8 +2,8 @@ import React, { useCallback, useEffect, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import ProductDrawer, { OriginalDrawer } from './ProductDrawer'
 import ResultsPage from './ResultsPage'
+import GuideSettingsButton, { GuideSettingsProvider } from './GuideSettings'
 import ImageSettingsButton, { ImageSettingsProvider } from './ImageSettings'
-import MissingTemplates, { missingCount } from './MissingTemplates'
 import Pagination, { usePagination } from './Pagination'
 import TemplatePrompt, { submitGeneration } from './TemplatePrompt'
 import { api, displayStatus, formatTime, Icon, isGenerating, isQueued, isRunning, ProductImage, RerunButton, statuses, Status, useRequestError } from './ui'
@@ -11,7 +11,6 @@ import './styles.css'
 
 const filters = [
   ...Object.entries(statuses).map(([value, options]) => ({ value, ...options })),
-  { value: 'missing', label: '缺少模板', icon: 'template', unit: '个类目' },
   { value: 'all', label: '全部商品', icon: 'layers' },
 ]
 const actionLabels = { run: '执行', retry: '重试', check: '核对结果', review: '查看建议', details: '查看结果' }
@@ -20,7 +19,6 @@ const inCollection = product => product.listed !== false
 function initialSelection() {
   const params = new URLSearchParams(globalThis.location?.search)
   const status = params.get('status')
-  if (params.get('tab') === 'missing') return { filter: 'missing', runFilter: 'all', productId: null }
   if (params.get('tab') === 'results' || status === 'completed') {
     return { filter: 'completed', runFilter: 'all', productId: params.get('product') }
   }
@@ -52,11 +50,11 @@ function StatusTabs({ selected, counts, queueBreakdown, onChange }) {
     onChange(filters[next].value)
   }
 
-  return <div className="filters" role="tablist" aria-label="商品和模板状态">
-    {filters.map(({ value, label, icon, unit = '件' }, i) => {
+  return <div className="filters" role="tablist" aria-label="商品生成状态">
+    {filters.map(({ value, label, icon }, i) => {
       const showBreakdown = value === 'running' && counts[value] > 0 && queueBreakdown?.queued > 0
       const ariaLabel = counts[value] != null
-        ? label + '，' + counts[value] + ' ' + unit + (showBreakdown ? `（生成中 ${queueBreakdown.generating} 件，排队中 ${queueBreakdown.queued} 件）` : '')
+        ? label + '，' + counts[value] + ' 件' + (showBreakdown ? `（生成中 ${queueBreakdown.generating} 件，排队中 ${queueBreakdown.queued} 件）` : '')
         : label
       return <button type="button" key={value} role="tab" id={'tab-' + value}
         className={'filter ' + value} aria-selected={selected === value} aria-controls="status-panel"
@@ -166,7 +164,6 @@ export function App({ initialData = null }) {
   const [loadError, setLoadError] = useState('')
   const [syncError, setSyncError] = useRequestError(data?.sync_error)
   const [busySync, setBusySync] = useState(false)
-  const [checking, setChecking] = useState(false)
   const [{ filter, runFilter, productId }, setSelection] = useState(initialSelection)
   const [query, setQuery] = useState('')
   const [opened, setOpened] = useState(null)
@@ -186,7 +183,7 @@ export function App({ initialData = null }) {
       if (!alive.current || key !== request.current) return
       setData(d)
       setLoadError('')
-      if (d.syncing || d.template_audit?.status === 'running' ||
+      if (d.syncing ||
         d.items.some(p => inCollection(p) && (isRunning(p) || p.preflight_status === 'running'))) delay = 1500
     } catch (e) {
       if (alive.current && key === request.current) setLoadError(e.message)
@@ -210,7 +207,7 @@ export function App({ initialData = null }) {
   function openExecution(id) { setOpened({ type: 'execution', id }) }
   function openOriginal(row, opener) { setOpened({ type: 'original', id: row.id, row, opener }) }
   async function sync() {
-    if (isSyncing || auditBusy) return
+    if (isSyncing) return
     setBusySync(true)
     setSyncError(null)
     try { await api('/api/sync', 'POST'); await refresh() }
@@ -223,8 +220,6 @@ export function App({ initialData = null }) {
   // Checks for different products may complete together. Show their dialogs
   // one at a time and retain each product lock until the user responds.
   function askTemplate(prompt) {
-    // Preflight has already updated the local missing-template count.
-    void refresh()
     return new Promise(resolve => setPrompts(queue => [...queue, { ...prompt, resolve }]))
   }
   function closePrompt(choice) {
@@ -270,9 +265,8 @@ export function App({ initialData = null }) {
   const pagination = usePagination(shown)
   const completedItems = items.filter(p => p.has_generation)
     .sort((a, b) => (b.generated_at || b.last_run_at || '').localeCompare(a.generated_at || a.last_run_at || ''))
-  const audit = data?.template_audit
-  const auditBusy = checking || audit?.status === 'running'
-  const counts = { all: items.length, missing: missingCount(audit) ?? 0,
+  // A rerun keeps its previous result available, so running and completed can overlap.
+  const counts = { all: items.length,
     pending: items.filter(p => p.status === 'pending').length,
     running: runningItems.length, completed: completedItems.length }
   const isSyncing = busySync || data?.syncing
@@ -292,13 +286,14 @@ export function App({ initialData = null }) {
     : isFiltered
     ? '没有符合条件的商品'
     : '还没有商品'
-  return <ImageSettingsProvider config={data?.image_settings} onSaved={image_settings => {
+  return <GuideSettingsProvider onSaved={refresh}><ImageSettingsProvider config={data?.image_settings} onSaved={image_settings => {
     setData(current => ({ ...current, image_settings }))
     refresh()
   }}>
     <header className="app-bar"><div className="bar-inner">
       <div className="brand"><span className="brand-mark"><Icon name="layers" size={23} /></span>妙手商品工作流</div>
       <div className="header-tools">
+        {data?.mode === 'live' && <GuideSettingsButton />}
         <ImageSettingsButton />
         {data?.mode === 'live' && data.coze_ready && <CozeSetup configured envManaged={data.coze_env_managed} onSaved={refresh} />}
         <div className="mode">{data && <><span className={'connection-dot ' + (data.mode === 'demo' ? 'demo' : '')} />{data.mode === 'demo' ? '演示数据' : '妙手实盘'}</>}</div>
@@ -307,14 +302,13 @@ export function App({ initialData = null }) {
     <main>
       <div className="page-heading">
         <div><div className="collection"><Icon name="box" size={15} />Temu 全托管采集箱</div><h1>商品生成工作台</h1></div>
-        <div className="sync-area"><button className="sync-btn" onClick={sync} disabled={isSyncing || auditBusy}
-          title={auditBusy ? '模板检查完成后可刷新商品' : undefined}>
+        <div className="sync-area"><button className="sync-btn" onClick={sync} disabled={isSyncing}>
           <Icon name="sync" size={16} className={isSyncing ? 'spin' : ''} />{isSyncing ? '正在同步' : '刷新商品'}</button>
           <small>上次同步　{formatTime(data?.synced_at)}</small></div>
       </div>
       {error && (filter !== 'completed' || !loadError) && <div className="notice warn" role="alert"><Icon name="info" size={17} /><span>{error}</span></div>}
       {data?.mode === 'live' && data.coze_ready === false && <CozeSetup envManaged={data.coze_env_managed} onSaved={refresh} />}
-      <StatusTabs selected={filter} counts={data ? counts : { missing: 0 }}
+      <StatusTabs selected={filter} counts={data ? counts : {}}
         queueBreakdown={{ generating: generatingCount, queued: queuedCount }} onChange={selectFilter} />
       <div role="tabpanel" id="status-panel" aria-labelledby={'tab-' + filter}>
         {filter === 'completed'
@@ -322,10 +316,6 @@ export function App({ initialData = null }) {
               productId={productId} onSelectProduct={previewProduct} onOpenDetails={openExecution}
               pendingActions={pendingActions} rowErrors={rowErrors} onRun={run}
               onGoToProducts={() => selectFilter('all')} onChanged={refresh} />
-          : filter === 'missing'
-          ? <MissingTemplates audit={audit} live={data?.mode === 'live'} syncing={initialLoading || isSyncing}
-              onChanged={refresh}
-              checking={checking} setChecking={setChecking} />
           : <section className="ledger" aria-labelledby="list-title">
             <div className="ledger-head">
               <div className="ledger-title-area">
@@ -380,7 +370,7 @@ export function App({ initialData = null }) {
       pendingAction={pendingActions[opened.id]} onRun={run} onClose={() => setOpened(null)} />}
     {opened?.type === 'original' && <OriginalDrawer key={opened.id} row={selected || opened.row} opener={opened.opener} onClose={() => setOpened(null)} />}
     {prompts.length > 0 && <TemplatePrompt key={prompts[0].product.id} prompt={prompts[0]} onClose={closePrompt} onChanged={refresh} />}
-  </ImageSettingsProvider>
+  </ImageSettingsProvider></GuideSettingsProvider>
 }
 
 if (!import.meta.env.SSR) createRoot(document.getElementById('root')).render(<App />)

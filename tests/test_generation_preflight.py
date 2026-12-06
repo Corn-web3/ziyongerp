@@ -74,15 +74,16 @@ class GenerationPreflightTests(unittest.TestCase):
     def calls_to(self, endpoint):
         return [c.args[1] for c in self.catalog._call.call_args_list if c.args[0] == endpoint]
 
-    def blocked(self, start):
-        before = self.store.get(self.uid, self.app.scope)
+    def blocked(self, start, uid=None):
+        uid = uid or self.uid
+        before = self.store.get(uid, self.app.scope)
         with patch.object(self.store, "claim", wraps=self.store.claim) as claim, \
                 patch.object(self.store, "resolve", wraps=self.store.resolve) as resolve:
             with self.assertRaises(RequestError) as caught:
                 start()
             claim.assert_not_called()
             resolve.assert_not_called()
-        self.assertEqual(self.store.get(self.uid, self.app.scope), before)
+        self.assertEqual(self.store.get(uid, self.app.scope), before)
         self.assertEqual(self.model.method_calls, [])
         return caught.exception
 
@@ -111,7 +112,29 @@ class GenerationPreflightTests(unittest.TestCase):
         self.assertEqual(self.calls_to(CATEGORY_TREE), [])
         return detail
 
-    def test_first_run_stops_before_claim_then_uses_new_template_without_duplicate_reads(self):
+    def test_refresh_and_restart_do_not_check_templates_or_read_old_audit_data(self):
+        with self.store.transaction() as db:
+            db.execute("CREATE TABLE template_indexes (scope TEXT PRIMARY KEY, data_json TEXT NOT NULL)")
+            db.execute("INSERT INTO template_indexes VALUES (?,?)", (self.app.scope, "unused legacy data"))
+        store = Store(self.store.path)
+        with patch.object(store, "listing", wraps=store.listing) as listing:
+            restarted = Workbench(store, self.catalog, self.model, "live")
+            listing.assert_not_called()
+        self.addCleanup(restarted.pool.shutdown)
+        self.assertNotIn("template_audit", restarted.listing())
+        self.catalog._call.assert_not_called()
+        restarted.sync()
+        restarted.pool.shutdown(wait=True)
+        page = restarted.listing()
+        self.assertFalse(page["sync_error"])
+        self.assertEqual([p["id"] for p in page["items"]], [self.uid])
+        self.assertNotIn("template_audit", page)
+        self.assertEqual([c.args[0] for c in self.catalog._call.call_args_list], [LIST])
+        with self.store.transaction() as db:
+            self.assertEqual(db.execute("SELECT data_json FROM template_indexes").fetchone()[0], "unused legacy data")
+
+    @patch("backend.workbench.open_template_editor")
+    def test_first_run_stops_before_claim_then_uses_new_template_without_duplicate_reads(self, editor):
         error = self.blocked(lambda: self.app.run(self.uid))
         self.assertEqual((error.status, error.code), (409, "size_template_missing"))
         self.assertEqual(error.template["cid"], "3")
@@ -121,12 +144,13 @@ class GenerationPreflightTests(unittest.TestCase):
         self.assertEqual(self.calls_to(SIZE_TEMPLATES), [{"cid": 3, "isRsync": 0}])
         self.assertEqual(self.calls_to(SIZE_TEMPLATE_DETAIL), [])
         self.assertEqual(self.calls_to(LIST), [])
-        self.assertEqual([i["cid"] for i in self.app.listing()["template_audit"]["items"]], ["3"])
+        self.assertNotIn("template_audit", self.app.listing())
         self.templates = [self.length]
         self.generate()
-        self.assertEqual(self.app.listing()["template_audit"]["items"], [])
         self.catalog._call.reset_mock()
-        self.assertFalse(self.app.recheck_templates())
+        with self.assertRaises(RequestError):
+            self.app.open_editor({"cid": "3"})
+        editor.assert_not_called()
         self.catalog._call.assert_not_called()
 
     def test_rerun_and_review_regeneration_preserve_previous_result_and_timestamp(self):
@@ -147,7 +171,6 @@ class GenerationPreflightTests(unittest.TestCase):
         self.assertEqual((error.status, error.code), (409, "size_template_choice"))
         self.assertEqual(error.template["cid"], "3")
         self.assertCountEqual(error.template["choices"], self.templates)
-        self.assertEqual(self.app.listing()["template_audit"]["items"], [])
         self.generate({"template_choice": {"cid": "3", "sizeTemplateId": "5", "sizeTemplateSource": "erp"}})
 
     def test_deleted_choice_never_falls_back_to_a_different_available_template(self):
@@ -157,7 +180,6 @@ class GenerationPreflightTests(unittest.TestCase):
         self.assertEqual(error.status, 409)
         self.assertNotEqual(error.code, "size_template_missing")
         self.assertEqual(self.calls_to(SIZE_TEMPLATE_DETAIL), [])
-        self.assertEqual(self.app.listing()["template_audit"]["items"], [])
 
     def generate_with_manual_choice(self):
         # Both templates accept the model's length column, but measure different things.
@@ -227,15 +249,16 @@ class GenerationPreflightTests(unittest.TestCase):
         self.assertEqual(chart["sizeTemplateId"], "5")
         self.assertIn({"elementId": 9, "elementValue": "35"}, chart["sizeItems"][0]["elementValueList"])
 
-    def test_template_transport_failure_is_not_reported_as_an_empty_catalog(self):
+    @patch("backend.workbench.open_template_editor")
+    def test_template_transport_failure_is_not_reported_as_an_empty_catalog(self, editor):
         self.templates = MiaoshouError("连接失败")
         error = self.blocked(lambda: self.app.run(self.uid))
         self.assertNotIn(error.code, ("size_template_missing", "size_template_choice"))
-        self.assertEqual(self.app.listing()["template_audit"]["items"], [])
-        self.assertNotIn("3", self.store.template_index(self.app.scope)["templates"])
+        with self.assertRaises(RequestError):
+            self.app.open_editor({"cid": "3"})
+        editor.assert_not_called()
 
-    def test_gap_opens_correct_editor_after_interrupted_audit_and_reuses_tree(self):
-        self.app._index["refresh"] = {"1:2": True}
+    def test_gap_opens_only_the_current_category_and_reuses_tree(self):
         tree = self.remote(CATEGORY_TREE, {})["cateTree"]
         tree["1"]["children"]["8"] = {"cid": "8", "nameChinese": "宠物垫"}
         self.catalog._call.side_effect = lambda endpoint, body: (
@@ -245,12 +268,62 @@ class GenerationPreflightTests(unittest.TestCase):
                 self.draft["cid"] = cid
                 error = self.blocked(lambda: self.app.run(self.uid))
                 self.assertEqual(error.code, "size_template_missing")
+                with self.assertRaises(RequestError):
+                    self.app.open_editor({"cid": "3" if cid == "8" else "8"})
                 editor.assert_not_called()
                 self.app.open_editor({"cid": cid})
                 editor.assert_called_once_with("宠物用品 > " + name)
                 editor.reset_mock()
         self.assertEqual(self.calls_to(CATEGORY_TREE), [{}])
         self.assertEqual(self.calls_to(SAVE), [])
+
+    @patch("backend.workbench.open_template_editor")
+    def test_editor_requires_live_gap_and_rejects_removed_drafts(self, editor):
+        with self.assertRaises(RequestError):
+            self.app.open_editor({"cid": "3"})
+        self.blocked(lambda: self.app.run(self.uid))
+        for invalid in ({}, {"cid": "2"}, {"cid": "3", "url": "https://example.org"}, {"cid": 3}):
+            with self.assertRaises(RequestError):
+                self.app.open_editor(invalid)
+        editor.assert_not_called()
+        editor.side_effect = OSError("sensitive local details")
+        with self.assertRaises(RequestError) as failure:
+            self.app.open_editor({"cid": "3"})
+        self.assertEqual(failure.exception.status, 502)
+        self.assertEqual(failure.exception.code, "template_editor_unavailable")
+        self.assertNotIn("sensitive", str(failure.exception))
+        editor.reset_mock()
+        self.draft_ids.clear()
+        self.app.sync()
+        self.app.pool.shutdown(wait=True)
+        self.assertEqual(self.app.listing()["items"], [])
+        with self.assertRaises(RequestError) as stale:
+            self.app.open_editor({"cid": "3"})
+        self.assertEqual(stale.exception.status, 409)
+        editor.assert_not_called()
+
+    @patch("backend.workbench.open_template_editor")
+    def test_editor_uses_resolved_path_after_an_earlier_lookup_failed_for_the_same_category(self, editor):
+        self.draft_ids.append("4")
+        self.store.synchronize(self.app.scope, self.catalog.list_products())
+        other_uid = self.store.listing(self.app.scope)[0][1]["id"]
+        tree = self.remote(CATEGORY_TREE, {})["cateTree"]
+        with patch.object(self.catalog, "category_tree", side_effect=[MiaoshouError("连接失败"), tree]):
+            first = self.blocked(lambda: self.app.run(self.uid))
+            second = self.blocked(lambda: self.app.run(other_uid), other_uid)
+        self.assertEqual(first.template["category_path"], "")
+        self.assertEqual(second.template["category_path"], "宠物用品 > 宠物窝")
+        self.app.open_editor({"cid": "3"})
+        editor.assert_called_once_with("宠物用品 > 宠物窝")
+
+    @patch("backend.workbench.open_template_editor")
+    def test_incomplete_category_path_leaves_selection_manual(self, editor):
+        tree = {"1": {"cid": 1, "children": {"3": {"cid": 3, "nameChinese": "宠物窝"}}}}
+        with patch.object(self.catalog, "category_tree", return_value=tree):
+            error = self.blocked(lambda: self.app.run(self.uid))
+        self.assertEqual(error.template["category_path"], "")
+        self.app.open_editor({"cid": "3"})
+        editor.assert_called_once_with("")
 
     def test_queued_draft_with_changed_category_cannot_use_preflight_template(self):
         self.templates = [self.length]

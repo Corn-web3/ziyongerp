@@ -18,7 +18,7 @@ def image_action(body):
                 or any(not isinstance(k, str) or not 0 < len(k) <= 256 for k in ids)
                 or len(set(ids)) != len(ids)):
             raise ValueError("请按顺序选择最多 5 张不同的图片。")
-    elif action in ("review", "edit", "approve", "reject", "generate"):
+    elif action in ("review", "edit", "generate"):
         if action == "generate" and not fields:
             return command
         if fields != {"id"} or not isinstance(command["id"], str) or not 0 < len(command["id"]) <= 256:

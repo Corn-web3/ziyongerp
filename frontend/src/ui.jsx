@@ -1,7 +1,7 @@
 import React from 'react'
 
 const paths = {
-  template: ['M13 3H5v18h14V9z M13 3v6h6 M9 14h6 M12 11v6'],
+  guide: ['M12 6C9 4 6 4 2 5v14c4-1 7-1 10 1 3-2 6-2 10-1V5c-4-1-7-1-10 1v14'],
   external: ['M14 4h6v6 M20 4 10 14 M10 5H5v14h14v-5'],
   layers: ['M4 8.5 12 4l8 4.5-8 4.5z', 'm4 12 8 4.5 8-4.5', 'm4 15.5 8 4.5 8-4.5'],
   grid: ['M3.5 3.5h6.8v6.8H3.5z M13.7 3.5h6.8v6.8h-6.8z M3.5 13.7h6.8v6.8H3.5z M13.7 13.7h6.8v6.8h-6.8z'],

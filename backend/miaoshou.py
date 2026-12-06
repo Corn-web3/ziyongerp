@@ -16,6 +16,7 @@ from pathlib import Path
 
 from .attributes import generation_rules as attribute_generation_rules
 from .draft_return import build_return_draft
+from .guides import binding, guide_info, missing_message, platform_flag
 from .return_checks import return_gaps
 from .results import native_size_charts, populated_native_chart, required_chart_error
 from .sale_attributes import (apply_autofilled_size_to_draft, inject_autofilled_size_axis,
@@ -261,7 +262,7 @@ class Miaoshou:
 
     def _prepare_return(self, shop_id, draft_id, before, result, *, approved_attribute_pids=(),
                         price_bases=None, preferred_template=None, template_choice=None, repair_patches=(),
-                        context=None):
+                        context=None, guide_config=None):
         shop_id, draft_id = _id(shop_id, "店铺"), _id(draft_id, "草稿")
         # Only dry runs can supply a per-task snapshot. A real save always
         # re-reads the live draft, rules and template independently.
@@ -282,6 +283,13 @@ class Miaoshou:
         if "rules" not in context:
             context["rules"] = self.category_rules(shop_id, current.get("cid"))
         category_rules = context["rules"]
+        cid = str(current.get("cid"))
+        flag = platform_flag(category_rules)
+        guide = guide_info(shop_id, cid, guide_config or binding(cid), current, flag=flag)
+        context["guide_snapshot"] = {"flag": flag, "productGuideFileName": guide["draft_name"],
+                                     "productGuideFileUrl": guide["draft_url"]}
+        if guide["missing"]:
+            raise ReturnValidationError(missing_message(cid))
         rules = category_rules.get("productAttributeRules")
         template_unsupported = False
         receipt = {}
@@ -361,7 +369,7 @@ class Miaoshou:
                                          attribute_rules=rules, approved_attribute_pids=approved_attribute_pids,
                                          price_bases=price_bases, repair_patches=repair_patches,
                                          live_fingerprints=context.setdefault("image_fingerprints", {}),
-                                         package_estimates=context["package_estimates"])
+                                         package_estimates=context["package_estimates"], guide=guide)
             sku_key_map = {}
             if autofilled_size:
                 sku_key_map = migrated_sku_key_map(payload, sale_plan)
@@ -395,7 +403,7 @@ class Miaoshou:
 
     def dry_run_return(self, shop_id, draft_id, before, result, *, approved_attribute_pids=(),
                        price_bases=None, preferred_template=None, template_choice=None, repair_patches=(),
-                       context=None):
+                       context=None, guide_config=None):
         """Build the complete outgoing request without dispatching a save.
 
         Pass the same empty dict across one repair loop to reuse its read-only
@@ -407,7 +415,7 @@ class Miaoshou:
             body, _, _, _, _ = self._prepare_return(
                 shop_id, draft_id, before, result, approved_attribute_pids=approved_attribute_pids,
                 price_bases=price_bases, preferred_template=preferred_template, template_choice=template_choice,
-                repair_patches=repair_patches, context=context)
+                repair_patches=repair_patches, context=context, guide_config=guide_config)
         except MiaoshouError as exc:
             exc.repair_draft = context.get("current")
             exc.repair_rules = context.get("rules")
@@ -416,14 +424,14 @@ class Miaoshou:
 
     def return_generated(self, shop_id, draft_id, before, result, *, approved_attribute_pids=(),
                          price_bases=None, preferred_template=None, template_receipt=None, template_choice=None,
-                         repair_patches=()):
+                         repair_patches=(), guide_config=None):
         # Never reuse a preflight snapshot for a real save.
         current = {}
         body, receipt, chart_required, autofilled_size, sku_key_map = self._prepare_return(
             shop_id, draft_id, before, result,
             approved_attribute_pids=approved_attribute_pids,
             price_bases=price_bases, preferred_template=preferred_template, template_choice=template_choice,
-            repair_patches=repair_patches, context=current)
+            repair_patches=repair_patches, context=current, guide_config=guide_config)
         try:
             draft = validation_draft(body["shopCollectItemInfo"], sku_key_map)
             _, issues = return_gaps(draft, current["rules"], result, package_estimates=current["package_estimates"])
@@ -532,11 +540,10 @@ class Miaoshou:
             raise MiaoshouError("妙手类目规则格式异常。")
         return rules
 
-    def category_tree(self, *, refresh=False):
-        # One tree covers every category for this account. Only resolved paths
-        # are persisted in SQLite, and a failed fetch must remain retryable.
+    def category_tree(self):
+        # Reuse this account's tree across prompts, but retry a failed fetch.
         with self._tree_lock:
-            if self._tree is None or refresh:
+            if self._tree is None:
                 data = self._call(CATEGORY_TREE, {})
                 tree = data.get("cateTree") if isinstance(data, dict) else None
                 if not isinstance(tree, dict):

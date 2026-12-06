@@ -22,7 +22,7 @@ class PackageVisionTests(unittest.TestCase):
         self.failed = set()
         self.facts = {"货源属性": {"包装方式": "弹簧骨架扭转折叠后装入圆袋"}}
         self.draft = dict(title="可折叠猫帐篷", skuMap={
-            "k": dict(length="70", width="70", height="70", weight=350, imgUrl=self.urls[0]),
+            "k": dict(length="70", width="70", height="700", weight=350, imgUrl=self.urls[0]),
             "other": dict(length="10", width="10", height="5", weight=350, imgUrl=self.urls[1]),
         })
         self.estimates = {"k": ["length", "width", "height", "weight"]}
@@ -43,7 +43,7 @@ class PackageVisionTests(unittest.TestCase):
         return BytesIO(json.dumps(envelope).encode())
 
     def propose(self, cache, attempt=1):
-        patches = self.agent.propose("包装材积重量超限", self.draft, {}, package_estimates=self.estimates,
+        patches = self.agent.propose("包装高度 700 cm 超出妙手允许范围", self.draft, {}, package_estimates=self.estimates,
                                      package_attempt=attempt, package_cache=cache)
         request = self.agent.opener.open.call_args.args[0]
         self.assertNotIn(b"cdn.example", request.data)

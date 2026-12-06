@@ -8,7 +8,7 @@ export function preflightRequest(generation, approvals) {
 export function preflightSnapshot(product) {
   const enabled = !!product.preflight_available
   const report = enabled ? product.preflight : null
-  return JSON.stringify([product.id, product.generation_id, enabled, report?.preflight_id, report?.status])
+  return JSON.stringify([product.id, product.generation_id, enabled, report?.preflight_id, report?.status, product.guide])
 }
 
 // Build the request from the report being shown, never an ID from a list poll.

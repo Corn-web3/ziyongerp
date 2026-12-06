@@ -397,7 +397,7 @@ class JobsTest(unittest.TestCase):
             page = restarted.listing()
             refresh.assert_not_called()
         self.assertEqual([row["draft_id"] for row in page["items"]], ["10001"])
-        self.assertEqual(page["template_audit"]["product_count"], 1)
+        self.assertNotIn("template_audit", page)
         self.assertTrue(restarted.detail(self.ids["10002"])["has_generation"])
 
     def test_backfill_imports_only_actual_matched_coze_responses(self):
@@ -504,6 +504,19 @@ class JobsTest(unittest.TestCase):
         with patch.object(self.flow, "generate", side_effect=CozeError("工作流未发布")):
             self.app.run(self.ids["10001"])
             self.assertEqual(self.wait("10001")["action"], "retry")
+
+    def test_first_open_syncs_once_even_if_collection_is_empty(self):
+        store = Store(self.store.path.with_name("new.sqlite"))
+        store.synchronize("different-account", self.catalog.list_products())
+        with patch.object(self.catalog, "list_products", return_value=[]) as refresh:
+            for _ in range(2):
+                app = Workbench(store, self.catalog, self.flow, "demo")
+                try:
+                    self.assertEqual(app.listing()["items"], [])
+                finally:
+                    app.pool.shutdown(wait=True)
+                self.assertTrue(store.has_synced(app.scope))
+            refresh.assert_called_once_with()
 
     def test_sync_error_preserves_cache_and_account_isolation(self):
         with patch.object(self.catalog, "list_products", side_effect=MiaoshouError("同步失败")):

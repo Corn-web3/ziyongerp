@@ -4,6 +4,34 @@ import shutil
 import subprocess
 from pathlib import Path
 
+from .miaoshou import MiaoshouError
+
+
+def category_path(catalog, cid):
+    """Use only the server's category tree to select a missing template's category."""
+    def find(nodes, parents=()):
+        for node in nodes.values():
+            if not isinstance(node, dict):
+                continue
+            name = node.get("nameChinese") or node.get("name")
+            if not isinstance(name, str) or not name.strip():
+                continue
+            path = (*parents, name.strip())
+            if str(node.get("cid")) == cid:
+                return path
+            children = node.get("children")
+            if isinstance(children, dict):
+                match = find(children, path)
+                if match:
+                    return match
+        return ()
+
+    try:
+        return find(catalog.category_tree())
+    except MiaoshouError:
+        # The operator can still choose the category in the editor.
+        return ()
+
 
 def open_template_editor(category_path):
     binary = shutil.which("ego-browser") or str(Path.home() / ".local/bin/ego-browser")

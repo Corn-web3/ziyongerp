@@ -14,10 +14,11 @@ from uuid import uuid4
 from .attributes import attribute_approval_key, draft_required_attributes, review_attributes
 from .chart_repair import repair_required_chart
 from .coze import Coze, CozeError, CozeUncertain
+from .guides import guide_info, validate_setting
 from .image_actions import image_action
 from .image_dispatch import ImageDispatch
 from .image_pipeline import process_images, validate_settings
-from .miaoshou import (MiaoshouError, MiaoshouGlobalError, MiaoshouMissingTemplate, MiaoshouWriteUncertain,
+from .miaoshou import (MiaoshouError, MiaoshouMissingTemplate, MiaoshouWriteUncertain,
                        ReturnValidationError, SizeChartRepairNeeded)
 from .package_evidence import collect_package_evidence
 from .preflight import public_preflight, simulate
@@ -28,8 +29,7 @@ from .sale_attributes import apply_autofilled_size_to_draft, public_autofill_not
 from .sku_return import (applied_price_record, apply_sku_reports, input_price_bases, pricing_input,
                          reusable_price_bases, with_quantity_repairs)
 from .storage import encode, now
-from .template_audit import audit_templates, category_path, remember_product
-from .template_editor import open_template_editor
+from .template_editor import category_path, open_template_editor
 
 
 class RequestError(Exception):
@@ -132,6 +132,7 @@ class Workbench:
         self.catalog = catalog
         self.workflow = workflow
         self.scope = catalog.scope()
+        self._guide_names = {}
         self.mode = mode
         self.repair_agent = repair_agent
         self._unfinished_checks = set()
@@ -149,14 +150,11 @@ class Workbench:
         self._gen_starting = set()
         self._preflighting = set()
         self.sync_lock = threading.Lock()
-        rows, synced_at = store.listing(self.scope)
-        self.sync_started = bool(synced_at)
+        self.sync_started = store.has_synced(self.scope)
         self.syncing = False
         self.sync_error = ""
-        self._index = store.template_index(self.scope)
-        self._audit_rows = rows
-        self._audit = self._local_audit()
-        self._recent_evidence = []
+        # Only a live generation check may authorize a template editor for a draft.
+        self._editor_targets = {}
         self._editor_lock = threading.Lock()
         self.store.recover(self.scope)
 
@@ -281,8 +279,6 @@ class Workbench:
                 return
             if self.syncing:
                 raise RequestError("正在刷新商品，请稍后再试。", 409)
-            if self._audit["status"] == "running":
-                raise RequestError("正在检查模板，请完成后再刷新商品。", 409)
             self.syncing = self.sync_started = True
             self.sync_error = ""
             self.pool.submit(self._sync)
@@ -301,119 +297,74 @@ class Workbench:
         finally:
             with self.sync_lock:
                 self.syncing = False
-                if rows is not None:
-                    self._audit_rows = rows
-                    self._audit = self._local_audit()
+                if rows is not None and self._editor_targets:
+                    listed = {(item["shop_id"], item["draft_id"]) for item in rows}
+                    self._editor_targets = {key: target for key, target in self._editor_targets.items()
+                                            if key in listed}
 
-    def _local_audit(self):
-        result = audit_templates(None, self._audit_rows, index=self._index)
-        idle = result["pending_count"] and result["pending_count"] == result["product_count"]
-        return dict(result, status="idle" if idle else "done", checked_at=self._index["checked_at"])
-
-    def _publish_evidence(self, evidence):
-        # Called under sync_lock. A background check works on its own snapshot.
-        if self._audit["status"] == "running":
-            self._recent_evidence.append(evidence)
-        else:
-            self._audit = self._local_audit()
-
-    def _remember_template(self, shop, draft, detail, rules, *, path=()):
-        if not detail.get("cid"):
-            return
-        # Keep only compact fields from reads already made by the workbench.
-        name = detail.get("categoryName") or detail.get("category_name") or detail.get("category")
-        evidence = (shop, draft, {"cid": detail["cid"], "category_name": name if isinstance(name, str) else "",
-                                  "category_path": path},
-                    {k: rules[k] for k in ("requiredSizeTemplate", "sizeChartTemplate") if k in rules})
+    def _template_available(self, cid):
+        # A template found for this category also resolves prompts for other drafts.
         with self.sync_lock:
-            remember_product(self._index, *evidence)
-            # A new live read can finish an interrupted refresh for this
-            # category. Keep pending category reads for the other drafts.
-            template = rules.get("sizeChartTemplate") or {}
-            if self._audit["status"] != "running" and (template.get("catalogEmpty") is True
-                    or template.get("choices") or template.get("status") == "selected"):
-                refresh = self._index.get("refresh", {})
-                for key, reread in list(refresh.items()):
-                    if key == f"{shop}:{draft}" or (not reread and self._index["drafts"].get(key) == str(detail["cid"])):
-                        del refresh[key]
-            self._publish_evidence(evidence)
-            try:
-                self.store.save_template_index(self.scope, self._index)
-            except Exception as exc:
-                # An optional index write must not interrupt generation or an original preview.
-                logging.warning("Cannot cache product template (%s)", type(exc).__name__)
-
-    def recheck_templates(self, *, refresh_all=False, refresh_categories=False):
-        with self.sync_lock:
-            if self.syncing:
-                raise RequestError("正在刷新商品，请完成后再检查模板。", 409)
-            if self._audit["status"] == "running":
-                raise RequestError("已有模板检查正在进行，请完成后再试。", 409)
-            if not self._audit_rows:
-                raise RequestError("请先刷新商品，获取当前采集箱列表。", 409)
-            if not refresh_all and not any(self._audit[k] for k in ("pending_count", "issues", "items")):
-                return False
-            self._recent_evidence = []
-            self._audit = dict(self._audit, status="running", error="", checked_products=0,
-                               total_products=len(self._audit_rows), checked_categories=0, total_categories=0)
-            self.pool.submit(self._check_templates, self._audit_rows, self._audit, deepcopy(self._index),
-                             refresh_all, refresh_categories)
-            return True
-
-    def _check_templates(self, rows, audit, index, refresh_all, refresh_categories):
-        def merge_recent():
-            # Drain between lookups so a later explicit refresh can supersede
-            # earlier evidence, and an incremental check can reuse it.
-            for evidence in self._recent_evidence:
-                remember_product(index, *evidence)
-            self._recent_evidence.clear()
-
-        def progress(checked, total, categories, category_total):
-            with self.sync_lock:
-                merge_recent()
-                audit.update(checked_products=checked, total_products=total,
-                             checked_categories=categories, total_categories=category_total)
-
-        try:
-            failure = None
-            try:
-                result = audit_templates(self.catalog, rows, index=index, refresh_all=refresh_all,
-                                         refresh_categories=refresh_categories, progress=progress)
-            except MiaoshouGlobalError as exc:
-                # Stop at the first account-wide error, retaining completed lookups for retry.
-                failure = str(exc)
-            with self.sync_lock:
-                merge_recent()
-                if failure is None and not result["issues"]:
-                    index["checked_at"] = now()
-                self.store.save_template_index(self.scope, index)
-                self._index = index
-                self._audit = self._local_audit()
-                if failure is not None:
-                    self._audit.update(status="error", error=failure)
-        except Exception as exc:
-            logging.error("Size template audit failed (%s)", type(exc).__name__)
-            with self.sync_lock:
-                audit.update(status="error", error="检测尺码模板失败，请重新检查。")
+            self._editor_targets = {key: target for key, target in self._editor_targets.items()
+                                    if target[0] != str(cid)}
 
     def open_editor(self, body):
         if not isinstance(body, dict) or set(body) != {"cid"} or not isinstance(body["cid"], str):
             raise RequestError("请选择要创建尺码模板的类目。")
         with self.sync_lock:
-            if self.mode != "live" or self.syncing or self._audit["status"] not in ("done", "error"):
-                raise RequestError("请先完成实盘类目检测。", 409)
-            item = next((i for i in self._audit["items"] if i["cid"] == body["cid"]), None)
-            if not item:
-                raise RequestError("该类目不在当前缺少模板的列表中，请重新检测。", 409)
+            # A later draft may have resolved the path after a failed tree lookup.
+            # An empty path allows manual selection. None means no confirmed gap.
+            paths = (path for cid, path in self._editor_targets.values() if cid == body["cid"])
+            path = max(paths, key=bool, default=None)
+            if self.mode != "live" or self.syncing or path is None:
+                raise RequestError("请先在商品上重新执行，确认该类目缺少必填尺码模板。", 409)
         if not self._editor_lock.acquire(blocking=False):
             raise RequestError("正在打开妙手，请稍后再试。", 409)
         try:
-            return open_template_editor(item["category_path"])
+            return open_template_editor(path)
         except OSError:
             raise RequestError("无法自动打开妙手创建窗口，请手动前往尺码表模板页。", 502,
                                code="template_editor_unavailable") from None
         finally:
             self._editor_lock.release()
+
+    def guide_settings(self):
+        shops, categories = self.store.guide_catalog(self.scope)
+        # Only consult the tree when opening settings, never on product list polls.
+        # Source/AI labels may name a different category from the shop's actual cid.
+        if self.mode == "live" and not self._guide_names and getattr(self.catalog, "category_tree", None):
+            try:
+                tree = self.catalog.category_tree()
+            except MiaoshouError:
+                tree = {}
+            stack = [tree]
+            names = {}
+            while stack:
+                nodes = stack.pop()
+                if not isinstance(nodes, dict):
+                    continue
+                for node in nodes.values():
+                    if isinstance(node, dict):
+                        label = node.get("nameChinese") or node.get("name")
+                        if node.get("cid") and isinstance(label, str):
+                            names[str(node["cid"])] = label
+                        stack.append(node.get("children"))
+            self._guide_names = names
+        rows = []
+        for shop, cid, label, config in categories:
+            info = guide_info(shop, cid, config, {}, shop_name=shops[shop],
+                              category=self._guide_names.get(cid) or label)
+            rows.append({k: v for k, v in info.items()
+                         if k not in ("draft_name", "draft_url", "source", "file_name", "missing")})
+        return dict(shops=[dict(shop_id=k, shop_name=v) for k, v in shops.items()], categories=rows)
+
+    def configure_guide(self, body):
+        try:
+            shop, cid, setting = validate_setting(body)
+            self.store.save_guide(self.scope, shop, cid, setting)
+        except ValueError as exc:
+            raise RequestError(str(exc)) from exc
+        return self.guide_settings()
 
     def image_settings(self):
         check = getattr(self.workflow, "image_config_error", None)
@@ -506,7 +457,7 @@ class Workbench:
         self.sync(initial=True)
         with self.sync_lock:
             items, when = self.store.listing(self.scope)
-            result = dict(items=items, synced_at=when, syncing=self.syncing, template_audit=self._audit.copy(),
+            result = dict(items=items, synced_at=when, syncing=self.syncing,
                           sync_error=self.sync_error, mode=self.mode, coze_ready=self.workflow.ready)
         if self.repair_pool is None:
             for item in result["items"]:
@@ -546,6 +497,13 @@ class Workbench:
         detail = {**self.store.public(row), "result": result, "raw_result": raw,
                   "generation_id": row["generation_id"], "writeback": row["writeback"],
                   "preflight_available": self.repair_pool is not None, "preflight": public_preflight(report)}
+        if before.get("cid") and self.mode == "live":
+            shop, cid = row["shop_id"], str(before["cid"])
+            config = self.store.guide_binding(self.scope, shop, cid)
+            snapshot = (report or {}).get("guide_snapshot") or before
+            detail["guide"] = guide_info(shop, cid, config, snapshot, shop_name=row["shop_name"],
+                                         category=self._guide_names.get(cid) or before.get("categoryName")
+                                         or before.get("category") or "")
         if self.repair_pool is None:
             detail.update(preflight_status="", preflight_id=None)
         options = self._recovery_options(row, job_view)
@@ -593,6 +551,8 @@ class Workbench:
             options = self._template_options(row["shop_id"], before)
         if row["price_bases_json"]:
             options["price_bases"] = json.loads(row["price_bases_json"])
+        if self.mode == "live" and before.get("cid"):
+            options["guide_config"] = self.store.guide_binding(self.scope, row["shop_id"], str(before["cid"]))
         return result, options
 
     def _recover_failed_checks(self):
@@ -727,14 +687,9 @@ class Workbench:
             chart = template_receipt.get("sizeChartTemplate") or {}
             if chart.get("status") == "selected" and template_receipt.get("cid"):
                 saved_template = (template_receipt["cid"], str(chart["sizeTemplateId"]), chart["sizeTemplateSource"])
-        except ReturnValidationError as exc:
+        except (ReturnValidationError, MiaoshouMissingTemplate) as exc:
             invalidate_preflight = self.repair_pool is not None
             status, message = "failed", str(exc)
-        except MiaoshouMissingTemplate as exc:
-            invalidate_preflight = self.repair_pool is not None
-            status, message = "failed", str(exc)
-            template_receipt = {"cid": exc.cid, "requiredSizeTemplate": exc.required_template,
-                                "sizeChartTemplate": {"status": "unavailable", "catalogEmpty": True}}
         except MiaoshouWriteUncertain as exc:
             status, message = "unknown", str(exc)
         except MiaoshouError as exc:
@@ -742,19 +697,10 @@ class Workbench:
         except Exception as exc:
             logging.error("Manual draft submission raised %s", type(exc).__name__)
             status, message = "unknown", "未能确认妙手回传结果，请先核对妙手草稿。"
-        with self.sync_lock:
-            updated = None
-            if (template_receipt and template_receipt.get("cid")
-                    and (status == "success" or (template_receipt.get("sizeChartTemplate") or {}).get("catalogEmpty"))):
-                evidence = (row["shop_id"], row["draft_id"], {"cid": template_receipt["cid"]}, template_receipt)
-                updated = deepcopy(self._index)
-                remember_product(updated, *evidence)
-            receipt = self.store.finish_writeback(uid, attempt, status, message, applied_prices=applied_prices,
-                                                  saved_template=saved_template, template_index=updated,
-                                                  invalidate_preflight=invalidate_preflight)
-            if updated is not None:
-                self._index = updated
-                self._publish_evidence(evidence)
+        receipt = self.store.finish_writeback(uid, attempt, status, message, applied_prices=applied_prices,
+                                              saved_template=saved_template, invalidate_preflight=invalidate_preflight)
+        if saved_template:
+            self._template_available(saved_template[0])
         if status != "success":
             raise RequestError(message, 502, receipt)
         return {"writeback": receipt}
@@ -782,6 +728,8 @@ class Workbench:
                 raise RequestError("该商品正在检查尺码模板，请稍候。", 409)
             self._preflighting.add(uid)
         try:
+            with self.sync_lock:
+                self._editor_targets.pop((shop, draft), None)
             try:
                 before = self.catalog.detail(shop, draft)
                 rules = self.catalog.generation_rules(shop, before, template_choice=choice,
@@ -792,17 +740,18 @@ class Workbench:
             required = rules.get("requiredSizeTemplate") is True and not populated_native_chart(before.get("sizeCharts"))
             missing = required and template.get("catalogEmpty") is True
             cid = str(before["cid"])
-            with self.sync_lock:
-                path = self._index["paths"].get(cid)
-                name = self._index["names"].get(cid, "")
-            if missing and not path:
-                path = category_path(self.catalog, cid)
-            self._remember_template(shop, draft, before, rules, path=path)
+            if template.get("status") == "selected" or template.get("choices"):
+                self._template_available(cid)
             if (required or choice) and template.get("status") != "selected":
-                name = path[-1] if path else before.get("categoryName") or before.get("category") or name
+                path = category_path(self.catalog, cid) if missing else ()
+                name = path[-1] if path else before.get("categoryName") or before.get("category") or before.get("category_name")
                 info = dict(cid=cid, category_name=name if isinstance(name, str) else "",
                             category_path=" > ".join(path or ()))
                 if missing:
+                    with self.sync_lock:
+                        # A concurrent sync can remove the draft while the live check is in flight.
+                        if self.store.get(uid, self.scope)["listed"]:
+                            self._editor_targets[shop, draft] = (cid, info["category_path"])
                     raise RequestError("该类目缺少必填尺码表模板，尚未开始生成。", 409,
                                        code="size_template_missing", template=info)
                 if template.get("choices"):
@@ -859,7 +808,11 @@ class Workbench:
             draft = self.catalog.detail(row["shop_id"], row["draft_id"])
         except MiaoshouError as exc:
             raise RequestError(str(exc), 502) from exc
-        self._remember_template(row["shop_id"], row["draft_id"], draft, {})
+        with self.sync_lock:
+            key = (row["shop_id"], row["draft_id"])
+            target = self._editor_targets.get(key)
+            if target and target[0] != str(draft.get("cid")):
+                del self._editor_targets[key]
         return {"draft": draft}
 
     def attributes(self, uid):
@@ -1041,8 +994,6 @@ class Workbench:
                         before = self.catalog.detail(shop, draft)
                         payload = self.catalog.workflow_input(shop, draft, before, **self._template_options(shop, before))
                     rules = payload.get("rules") or {}
-                    if prepared is None:
-                        self._remember_template(shop, draft, before, rules)
                     sale_plan = rules.get("saleSizeAutofill") or {}
                     if sale_plan.get("status") == "blocked":
                         raise MiaoshouError(str(sale_plan.get("reason") or "草稿缺少必填销售规格，请先在妙手补选后再执行。"))

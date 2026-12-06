@@ -1,0 +1,20 @@
+.guide-dialog .guide-fields { display: grid; gap: 13px; }
+.guide-dialog .guide-fields label { min-width: 0; gap: 5px; }
+.guide-dialog .guide-fields input:not([type=checkbox]) {
+  width: 100%; padding: 8px 10px; border: 1px solid var(--line); border-radius: 7px; color: var(--ink);
+}
+.guide-dialog .guide-fields .guide-check { display: flex; align-items: center; gap: 8px; cursor: pointer; }
+.guide-dialog .guide-check + p { margin-top: 4px; }
+.guide-dialog .guide-identity { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 12px; }
+.guide-dialog .guide-remove { margin-right: auto; color: #983b26; }
+.guide-dialog .guide-reuse { justify-self: start; overflow-wrap: anywhere; }
+@media (max-width: 680px) {
+  .bar-inner:has(.guide-settings-entry) { flex-wrap: wrap; padding: 9px 0; gap: 5px; }
+  .header-tools:has(.guide-settings-entry) { width: 100%; justify-content: space-between; flex-wrap: wrap; gap: 4px 8px; }
+}
+.guide-feedback {
+  position: fixed; z-index: 3; bottom: 20px; left: 50%; transform: translateX(-50%);
+  display: flex; align-items: center; gap: 8px; width: max-content; max-width: calc(100vw - 28px);
+  background: var(--green); color: white; padding: 10px 16px; border-radius: 8px; font-size: 13px;
+  box-shadow: 0 4px 14px #162d2321; pointer-events: none;
+}

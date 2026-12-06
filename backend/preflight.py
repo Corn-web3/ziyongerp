@@ -17,6 +17,9 @@ MAX_REPAIRS = 3
 def public_preflight(report):
     if not report:
         return None
+    message = report.get("message")
+    if isinstance(message, str) and message.startswith("图片预检未通过"):
+        report = {**report, "message": message.replace("请逐张审核或补充图片。", "已暂停回传。")}
     return {**{k: report[k] for k in ("status", "message", "issues", "rounds", "updated_at",
                                       "preflight_id", "approved_attribute_pids", "package_attempts") if k in report},
             "patches": public_repair_patches(report.get("patches"))}
@@ -110,6 +113,8 @@ def simulate(dry_run, agent, result, *, previous=(), package_evidence=None):
                  and sku["individuallyPacked"] in (0, 1)}
         summary = dict(status=status, rounds=rounds, message=message + model_note, issues=list(issues),
                        observed_flags=flags if verified else {}, patches=patches if verified else [])
+        if "guide_snapshot" in context:
+            summary["guide_snapshot"] = context["guide_snapshot"]
         if package_attempts:
             summary["package_attempts"] = package_attempts
         return summary
@@ -195,7 +200,7 @@ def simulate(dry_run, agent, result, *, previous=(), package_evidence=None):
             patch = validate_patch(candidate, draft, rules=rules, result=result, package_estimates=package_targets)
             if patch and _patch_identity(patch) in pending:
                 if patch["op"] == "reestimate_package":
-                    problem, _ = package_problem({**patch["previous"], **patch["values"]})
+                    problem = package_problem({**patch["previous"], **patch["values"]})
                     if problem:
                         feedback[_patch_identity(patch)] = problem
                         continue

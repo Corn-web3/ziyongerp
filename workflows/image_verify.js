@@ -12,7 +12,7 @@ async function main({params}) {
     structure && typeof v.reason==='string' && !!v.reason.trim()
   r.verified = !!valid
   r.status = valid ? 'approved' : r.kind==='generated' ? 'rejected' : 'retry'
-  r.requires_manual = r.kind==='generated'
+  r.auto_verified = r.kind==='generated' && !!valid
   r.reason = !clean ? String(check?.remaining || check?.reason || '候选图残字审核未返回结论').slice(0,400) : !sizes ? '尺寸数字或标注未能逐项核对一致' : !structure ? '场景或主体结构未通过核对。'+String(v?.structure_check||v?.reason||'缺少结构对照').slice(0,300) : !valid ? '主体一致性或画面完整性未通过。'+String(v?.differences?.join?.('、')||v?.reason||'复检未返回完整结论').slice(0,300) : v.reason.slice(0,400)
   if (!valid) r.feedback = r.reason
   return {report:JSON.stringify(r)}

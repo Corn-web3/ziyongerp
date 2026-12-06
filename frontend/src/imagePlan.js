@@ -1,20 +1,26 @@
 export const target = 5
 
-export function needsSceneReview(item) {
-  return item?.generated === true && item.category === 'scene' && item.status === 'review' && item.verified === true &&
-    !item.failed_candidate &&
-    item.can_approve === true && /^https?:\/\//i.test(item.original) && /^https?:\/\//i.test(item.url) &&
-    item.original !== item.url
+// Historical review items are never eligible for selection, including cached
+// scenes from before automated comparison against the reference was required.
+function displayItem(item) {
+  if (item.status === 'pending') return { ...item, kind: '未处理' }
+  if (item.status === 'approved' && item.verified === true && !item.manual &&
+      item.category !== 'dimensions' && !['尺寸已处理', '人工确认'].includes(item.kind) &&
+      (!item.generated || (item.category === 'scene' && item.auto_verified === true))) return item
+  const reason = item.generated && item.status === 'review'
+    ? '旧场景图未通过新版自动检查。'
+    : item.status === 'approved' ? '旧图片缺少有效的自动检查记录。'
+      : item.reason?.replace(/[，。]?(?:请|需要?|待)人工(?:复核|确认|核对)。?$/, '').trim()
+  return { ...item, status: 'rejected', kind: '已跳过', reason: reason || '图片未通过自动检查。' }
 }
 
 export function imageGroups(plan, ids) {
-  const groups = { main: [], spare: [], review: [], pending: [], rejected: [] }
+  const groups = { main: [], spare: [], pending: [], rejected: [] }
   const approved = new Map()
-  for (const item of plan.items) {
-    if (item.generated && item.status === 'approved' && item.manual !== true) groups.review.push(item)
-    else if (item.status === 'approved') approved.set(item.id, item)
-    else if (item.status === 'review' || item.status === 'rejected') groups[item.status].push(item)
-    else groups.pending.push(item)
+  for (const row of plan.items) {
+    const item = displayItem(row)
+    if (item.status === 'approved') approved.set(item.id, item)
+    else groups[item.status].push(item)
   }
   for (const id of ids) {
     if (approved.has(id)) groups.main.push(approved.get(id))
@@ -61,18 +67,16 @@ export function importPayload(file, address) {
 }
 
 export function hasReference(items) {
-  return items.some(item => item.status === 'approved' && item.verified === true && !item.generated &&
+  return items.some(item => displayItem(item).status === 'approved' && !item.generated &&
     (item.category === 'product' || item.category === 'scene'))
 }
 
 export function imageFeedback(plan, action, id) {
   if (action === 'select') return '已保存主图顺序和选择。'
   if (action === 'process') return '图片已重新处理，其他商品资料未改动。'
-  const previous = id && plan.items.find(row => row.id === id)
-  const item = !id || (action === 'generate' && previous?.manual) ? plan.items.at(-1) : previous
-  if (!item) return '图片处理已完成。'
-  if (needsSceneReview(item)) return '场景图已生成。请在「待人工复核」中对照参考图，核对商品结构后再选用。'
-  if (action === 'reject' && item.status === 'rejected') return '已淘汰这张场景图。'
+  const row = id ? plan.items.find(item => item.id === id) : plan.items.at(-1)
+  if (!row) return '图片处理已完成。'
+  const item = displayItem(row)
   if (item.status !== 'approved') return [item.kind, item.reason].filter(Boolean).join(' · ')
   const index = plan.selected.indexOf(item.id)
   return item.kind + (index === -1 ? '，已放入备用图片。' : '，当前为第 ' + (index + 1) + ' 张主图。')

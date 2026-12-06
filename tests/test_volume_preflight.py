@@ -13,12 +13,12 @@ def estimate(key=";a;", **values):
     return dict(op="reestimate_package", sku_key=key, values=values, reason="按该款折叠后的包装重新估算")
 
 
-class VolumePreflightTests(unittest.TestCase):
+class PackagePreflightTests(unittest.TestCase):
     def setUp(self):
         self.before = dict(shopId="1", detailId="2", cid="3", title="折叠收纳袋",
                            imgUrls=[f"https://shop.example/{i}.jpg" for i in range(5)],
                            skuMap={";a;": dict(length="10", width="10", height=None, weight=100, price=12)})
-        self.row = dict(sku_key=";a;", name="蓝色", length="10", width="10", height=6.5, weight=100,
+        self.row = dict(sku_key=";a;", name="蓝色", length="10", width="10", height=0.1, weight=100,
                         sources=dict(length="original", width="original", height="estimated", weight="original"))
         self.result = {"sku_packaging": {"rows": [self.row]}}
         self.args = ("1", "2", self.before, self.result)
@@ -46,21 +46,36 @@ class VolumePreflightTests(unittest.TestCase):
         self.assertEqual(endpoint, SAVE)
         return body["shopCollectItemInfo"]["skuMap"]
 
-    def test_original_values_including_exact_equality_are_reestimated_and_rechecked(self):
-        self.before["skuMap"][";a;"]["height"] = "6"
-        self.before["skuMap"][";b;"] = dict(length="10", width="10", height="6.5", weight=100)
-        self.agent._call_llm.return_value = {"patches": [estimate(height=5.5), estimate(";b;", weight=125)]}
+    def test_equal_and_higher_volumetric_weights_pass_without_reestimation_or_changes(self):
+        self.before["skuMap"] = {
+            ";a;": dict(length="10", width="10", height="6", weight=100),
+            ";b;": dict(length="63.5", width="48.5", height="29", weight=8000),
+        }
+        self.result["sku_packaging"]["rows"] = [
+            dict(sku_key=key, sources={k: "original" for k in sku}, **sku)
+            for key, sku in self.before["skuMap"].items()]
         report = self.check()
-        self.assertEqual(report["rounds"], 2)
-        self.agent._call_llm.assert_called_once()
-        self.assertEqual(report["patches"][0]["previous"]["height"], "6")
+        self.assertEqual(report["rounds"], 1)
+        self.assertEqual(report["patches"], [])
+        self.assertNotIn("package_attempts", report)
+        self.agent._call_llm.assert_not_called()
         skus = self.save(report)
-        self.assertEqual(skus[";a;"]["height"], "5.5")
-        self.assertEqual(skus[";b;"]["weight"], 125)
+        for key, original in self.before["skuMap"].items():
+            self.assertEqual({k: skus[key][k] for k in original}, original)
+
+    def test_stale_volume_repair_does_not_overwrite_a_valid_package(self):
+        sku = self.before["skuMap"][";a;"]
+        sku.update(length="63.5", width="48.5", height="29", weight=8000)
+        patch = estimate(length="44", width="42", height="20")
+        patch["previous"] = dict(length="63.5", width="48.5", height="29", weight=8000, netWeight=None)
+        self.client.detail = Mock(return_value=deepcopy(self.before))
+        saved = self.save(dict(status="passed", patches=[patch]))[";a;"]
+        self.assertEqual((saved["length"], saved["width"], saved["height"], saved["weight"]),
+                         ("63.5", "48.5", "29", 8000))
 
     def test_three_original_tent_packages_repair_together_and_leave_valid_sku_untouched(self):
         keys = [";black;", ";blue;", ";pink;"]
-        original = dict(length="70", width="70", height="70", weight=350)
+        original = dict(length="70", width="70", height="700", weight=350)
         self.before["skuMap"] = {key: dict(original) for key in keys}
         self.before["skuMap"][";ok;"] = dict(length="10", width="10", height="4", weight=350)
         self.result["sku_packaging"]["rows"] = [
@@ -92,13 +107,13 @@ class VolumePreflightTests(unittest.TestCase):
                 self.client._call.reset_mock()
                 report = self.check()
                 self.assertEqual(report["rounds"], 2)
-                self.assertEqual(package_problem(self.save(report)[";a;"]), ("", False))
+                self.assertEqual(package_problem(self.save(report)[";a;"]), "")
 
     def test_original_repair_cannot_overwrite_subsequent_edit(self):
-        self.before["skuMap"][";a;"]["height"] = "7"
+        self.before["skuMap"][";a;"]["height"] = "300"
         report = self.check()
         live = self.client.detail.return_value["skuMap"][";a;"]
-        live["height"] = "8"
+        live["height"] = "301"
         with self.assertRaisesRegex(ReturnValidationError, "重新预检"):
             self.client.return_generated(*self.args, repair_patches=report["patches"])
         self.client._call.assert_not_called()
@@ -108,16 +123,16 @@ class VolumePreflightTests(unittest.TestCase):
     def test_legacy_complete_bad_package_is_repaired_after_applying_generated_fields(self):
         self.before["skuMap"][";a;"]["height"] = "7"
         del self.result["sku_packaging"]
-        self.result["measurements"] = [dict(scope="包装", sku=";a;", mm=80, field="高度")]
+        self.result["measurements"] = [dict(scope="包装", sku=";a;", mm=3010, field="高度")]
         report = self.check()
-        self.assertEqual(report["patches"][0]["previous"]["height"], "8")
+        self.assertEqual(report["patches"][0]["previous"]["height"], "301")
         self.assertEqual(self.save(report)[";a;"]["height"], "5.5")
 
     def test_estimated_height_repaired_and_saved_without_changing_original_generation(self):
         report = self.check()
         self.agent._call_llm.assert_called_once()
         context = self.agent._call_llm.call_args.args[0]
-        self.assertIn("材积重量", context["error_message"])
+        self.assertIn("超出妙手允许范围", context["error_message"])
         self.assertEqual(context["skus"][0]["package_review"]["allowed_fields"],
                          ["length", "width", "height", "weight"])
         self.assertNotIn("price", str(context))
@@ -125,15 +140,15 @@ class VolumePreflightTests(unittest.TestCase):
         self.assertEqual(record["kind"], "packaging")
         self.assertEqual(record["source"], "ai")
         self.assertIn("5.5", record["value"])
-        self.assertIn("6.5", record["value"])
+        self.assertIn("0.1", record["value"])
         sku = self.save(report)[";a;"]
         self.assertEqual((sku["height"], sku["weight"]), ("5.5", 100))
-        self.assertEqual(self.row["height"], 6.5)
+        self.assertEqual(self.row["height"], 0.1)
         self.assertIsNone(self.client.detail.return_value["skuMap"][";a;"]["height"])
 
     def test_second_estimate_uses_feedback_and_only_the_valid_change_is_recorded(self):
         self.agent._call_llm.side_effect = [
-            {"patches": [estimate(height=6)]}, {"patches": [estimate(height=5.75)]},
+            {"patches": [estimate(height=300)]}, {"patches": [estimate(height=5.75)]},
         ]
         report = self.check()
         self.assertEqual(report["rounds"], 3)
@@ -143,7 +158,7 @@ class VolumePreflightTests(unittest.TestCase):
 
     def test_empty_refused_and_invalid_packages_can_recover_on_the_last_attempt(self):
         for response in ({"patches": []}, {"cannot_repair": True}, {"patches": [estimate(height="5cm")]},
-                         {"patches": [estimate(height=6)]}, RepairAgentError("private")):
+                         {"patches": [estimate(height=300)]}, RepairAgentError("private")):
             with self.subTest(response=response):
                 self.agent._call_llm.reset_mock()
                 self.agent._call_llm.side_effect = [response, response, {"patches": [estimate(height=5)]}]
@@ -157,7 +172,7 @@ class VolumePreflightTests(unittest.TestCase):
                 self.assertNotIn("private", str(report))
 
     def test_partial_repairs_retry_only_unresolved_skus_and_cache_images_for_one_run(self):
-        self.before["skuMap"][";b;"] = dict(length="10", width="10", height="7", weight=100)
+        self.before["skuMap"][";b;"] = dict(length="10", width="10", height="300", weight=100)
         evidence = ({"material": "木"}, ["https://private.invalid/sku"])
         caches = []
 
@@ -203,7 +218,7 @@ class VolumePreflightTests(unittest.TestCase):
         self.assertEqual([c.kwargs["package_attempt"] for c in self.agent.propose.call_args_list], [1, 2, 3])
         self.assertIn("无法确认拆装方式", report["message"])
         self.assertEqual(report["patches"], [])
-        self.assertIn("材积重量", report["issues"][0])
+        self.assertIn("超出妙手允许范围", report["issues"][0])
 
     def test_real_retry_context_expands_evidence_and_reports_only_safe_outcomes(self):
         photos = [dict(url=f"https://private.invalid/{i}", label=f"详情图 {i}") for i in range(8)]
@@ -224,7 +239,7 @@ class VolumePreflightTests(unittest.TestCase):
 
     def test_vision_uses_one_repair_round_before_package_attempt_number_one(self):
         image = self.before["imgUrls"][0]
-        self.before["skuMap"][";a;"].update(imgUrl=image, height="7")
+        self.before["skuMap"][";a;"].update(imgUrl=image, height="300")
         self.result["sku_quantities"] = {"rows": [
             dict(sku_key=";a;", name="蓝色", status="needs_review", quantity=None, image_url=image)]}
         self.agent.identify_quantity = Mock(return_value=dict(quantity=1, reason="图中一只收纳袋"))
@@ -256,7 +271,7 @@ class VolumePreflightTests(unittest.TestCase):
 
     def test_vision_precedes_package_review_and_final_save_rechecks_both(self):
         image = self.before["imgUrls"][0]
-        self.before["skuMap"][";a;"].update(imgUrl=image, height="7")
+        self.before["skuMap"][";a;"].update(imgUrl=image, height="300")
         self.result["sku_quantities"] = {"rows": [
             dict(sku_key=";a;", name="蓝色", status="needs_review", quantity=None, image_url=image)]}
         self.agent.identify_quantity = Mock(return_value=dict(quantity=1, reason="图中一只收纳袋"))
@@ -286,19 +301,19 @@ class VolumePreflightTests(unittest.TestCase):
         sku = self.save(report)[";a;"]
         self.assertEqual((sku["length"], sku["width"], sku["height"], sku["weight"]), ("8", "4", "2", 15))
 
-    def test_missing_height_cannot_change_known_values_or_bypass_volume_check(self):
+    def test_missing_height_cannot_change_known_values_or_bypass_range_check(self):
         self.row["height"] = None
         self.agent._call_llm.side_effect = [
             {"patches": [estimate(height=5, weight=110)]},
             {"patches": [estimate(height=5, length=9)]},
-            {"patches": [estimate(height=6)]},
+            {"patches": [estimate(height=300)]},
         ]
         report = self.check()
         self.assertEqual(report["status"], "review")
         self.assertIn("高度", report["issues"][0])
         self.assertEqual([a["accepted"] for a in report["package_attempts"]], [0, 0, 0])
         self.assertEqual(report["patches"], [])
-        self.assertIn("材积重量", report["package_attempts"][-1]["reason"])
+        self.assertIn("未通过校验", report["package_attempts"][-1]["reason"])
 
     def test_missing_dimensions_preserve_seller_edits_and_require_complete_estimate(self):
         self.before["skuMap"][";a;"].update(length=None, width=None)
@@ -345,6 +360,7 @@ class VolumePreflightTests(unittest.TestCase):
 
     def test_estimated_gross_weight_saved_as_integer_grams(self):
         self.before["skuMap"][";a;"].update(height="6.5", weight=None)
+        self.row["weight"] = 1
         self.row["sources"].update(height="original", weight="estimated")
         self.agent._call_llm.return_value = {"patches": [estimate(weight=125)]}
         sku = self.save(self.check())[";a;"]
@@ -361,15 +377,15 @@ class VolumePreflightTests(unittest.TestCase):
                 self.assertEqual(report["status"], "review", report)
                 self.assertFalse(report["patches"])
 
-    def test_compare_before_rounding_and_leave_compliant_estimate_alone(self):
-        self.row["height"] = "5.99999"
+    def test_valid_estimated_height_is_saved_without_rounding_or_volume_comparison(self):
+        self.row["height"] = "6.00001"
         sku = self.save(self.check())[";a;"]
         self.agent._call_llm.assert_not_called()
-        self.assertEqual(sku["height"], "5.99999")
+        self.assertEqual(sku["height"], "6.00001")
 
     def test_live_value_has_priority_even_when_it_matches_the_estimate(self):
         current = deepcopy(self.before)
-        current["skuMap"][";a;"]["height"] = "6.5"
+        current["skuMap"][";a;"]["height"] = "0.1"
         report = self.check(current)
         self.assertEqual(report["status"], "review", report)
         self.agent._call_llm.assert_not_called()
@@ -378,7 +394,7 @@ class VolumePreflightTests(unittest.TestCase):
         report = self.check()
         self.assertEqual(report["status"], "passed", report)
         live = self.client.detail.return_value["skuMap"][";a;"]
-        live["height"] = "7"
+        live["height"] = "300"
         with self.assertRaises(ReturnValidationError):
             self.client.return_generated(*self.args, repair_patches=report["patches"])
         self.client._call.assert_not_called()
@@ -387,7 +403,7 @@ class VolumePreflightTests(unittest.TestCase):
 
     def test_direct_save_without_preflight_still_checks_final_estimate(self):
         self.client.detail = Mock(return_value=deepcopy(self.before))
-        with self.assertRaisesRegex(ReturnValidationError, "材积重量"):
+        with self.assertRaisesRegex(ReturnValidationError, "超出妙手允许范围"):
             self.client.return_generated(*self.args)
         self.client._call.assert_not_called()
 
@@ -418,10 +434,10 @@ class VolumePreflightTests(unittest.TestCase):
         ):
             for value in (minimum, maximum):
                 with self.subTest(field=field, value=value):
-                    self.assertEqual(package_problem({**base, field: value}), ("", False))
+                    self.assertEqual(package_problem({**base, field: value}), "")
             for value in (below, above):
                 with self.subTest(field=field, value=value):
-                    self.assertIn("超出妙手允许范围", package_problem({**base, field: value})[0])
+                    self.assertIn("超出妙手允许范围", package_problem({**base, field: value}))
 
     def test_extreme_ai_values_cannot_force_a_pass_or_override_seller_limits(self):
         for field, value in (("height", 0.000001), ("weight", 10000000000)):
@@ -445,6 +461,8 @@ class VolumePreflightTests(unittest.TestCase):
     def test_mixed_sources_allow_original_weight_but_reject_unrelated_sku_and_price(self):
         self.before["skuMap"][";b;"] = deepcopy(self.before["skuMap"][";a;"])
         self.result["sku_packaging"]["rows"].append({**self.row, "sku_key": ";b;", "height": 5.5})
+        self.row.update(height=6.5)
+        self.before["skuMap"][";a;"]["netWeight"] = 105
         self.agent._call_llm.return_value = {"patches": [
             estimate(";b;", height=4), estimate(weight=125), estimate(price=5), estimate(";unknown;", height=2),
         ]}
@@ -454,8 +472,8 @@ class VolumePreflightTests(unittest.TestCase):
         self.assertEqual((skus[";a;"]["weight"], skus[";a;"]["price"]), (125, 12))
         self.assertEqual(skus[";b;"]["height"], "5.5")
 
-    def test_invalid_or_still_oversized_proposals_never_pass(self):
-        for field in (True, 0, -1, 6, 6.1, "5 cm"):
+    def test_invalid_or_out_of_range_proposals_never_pass(self):
+        for field in (True, 0, -1, 0.19, 300, "5 cm"):
             with self.subTest(height=field):
                 self.agent._call_llm.reset_mock()
                 self.agent._call_llm.return_value = {"patches": [estimate(height=field)]}

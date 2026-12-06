@@ -3,6 +3,7 @@ from copy import deepcopy
 from decimal import Decimal
 
 from .attributes import _entry, apply_attribute_review, resolve_parent_ids
+from .guides import binding, guide_info, missing_message
 from .package_volume import apply_package_repairs, authorize_package_estimates
 from .sku_return import apply_sku_reports, sku_repair_targets, with_quantity_repairs
 from .results import (MAIN_IMAGE_COUNT, TITLE_FIELDS, _equal, _field_label, _number, _original_url, image_selection,
@@ -31,17 +32,6 @@ OUTER_PACKAGE_IMAGE = (
     "https://earth-rt.chengji-inc.com/picture/14984419/2026-11-09/"
     "1b785e63-df18-4378-85b1-81c6a8d12af6.jpeg"
 )
-
-# 按妙手店铺草稿的末级类目绑定已上传的说明书。
-CATEGORY_GUIDES = {
-    "1497": {
-        "name": "猫爬架.PDF",
-        "url": (
-            "https://earth-rt.chengji-inc.com/app_attach_file/15235074/pddkj/2026-11-18/"
-            "391543b6-b261-44fa-a1bc-307c7677a708.pdf"
-        ),
-    },
-}
 
 
 def return_main_images(before, current, result, *, live_fingerprints=None):
@@ -165,7 +155,7 @@ def _apply_attribute_repairs(patches, payload, result, rules):
 
 
 def build_return_draft(shop, draft_id, before, current, result, *, attribute_rules=None, approved_attribute_pids=(),
-                       price_bases=None, repair_patches=(), package_estimates=None, live_fingerprints=None):
+                       price_bases=None, repair_patches=(), package_estimates=None, live_fingerprints=None, guide=None):
     for draft in (before, current):
         if (not isinstance(draft, dict) or str(draft.get("detailId")) != str(draft_id)
                 or str(draft.get("shopId")) != str(shop)):
@@ -190,8 +180,12 @@ def build_return_draft(shop, draft_id, before, current, result, *, attribute_rul
     payload["outerPackageShape"] = OUTER_PACKAGE_SHAPE
     payload["outerPackageType"] = OUTER_PACKAGE_TYPE
     payload["outerPackageImgUrls"] = [OUTER_PACKAGE_IMAGE]
-    guide = CATEGORY_GUIDES.get(str(current.get("cid")))
-    if guide:
+    cid = str(current.get("cid"))
+    if guide is None:
+        guide = guide_info(str(shop), cid, binding(cid), current)
+    if guide["missing"]:
+        raise ValueError(missing_message(cid))
+    if guide["source"] == "configured":
         payload["productGuideFileName"] = guide["name"]
         payload["productGuideFileUrl"] = guide["url"]
     payload["imgUrls"] = return_main_images(before, current, result, live_fingerprints=live_fingerprints)

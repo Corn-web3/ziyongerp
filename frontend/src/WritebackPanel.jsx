@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react'
 import { api, watchProductDetail } from './api'
 import { formatTime, Icon } from './ui'
+import { GuideNotice, useGuideSettings } from './GuideSettings'
 import { AttributeWriteback } from './AttributeReview'
 import { preflightRequest, preflightSnapshot, writebackPlan } from './preflight'
 
@@ -19,19 +20,26 @@ const preflightLabels = {
   stale: '请重新预检',
 }
 
+// Saved image preflights may still contain directions to the retired review queue.
+function preflightText(text) {
+  return text?.startsWith('图片预检未通过') ? text.replace('请逐张审核或补充图片。', '') : text
+}
+
 function Preflight({ report, pending, disabled, onCheck, error, stale, onReview }) {
   const status = pending ? 'running' : stale ? 'stale' : report?.status
   const running = status === 'running'
   const warn = status === 'review' || status === 'failed' || status === 'stale' || onReview
   const patches = report?.patches || []
   const hasPackagingRepair = patches.some(patch => patch.kind === 'packaging')
-  const issues = (report?.issues || []).filter(issue => issue !== report.message)
+  const message = preflightText(report?.message)
+  const issues = (report?.issues || []).map(preflightText).filter(issue => issue !== message)
+  const imageShortage = status === 'review' && message?.startsWith('图片预检未通过') && !issues.length
   return <section aria-label="回传预检" className={'notice preflight' + (warn ? ' warn' : status === 'passed' ? '' : ' neutral')}>
     <Icon name={running ? 'sync' : status === 'passed' ? 'circled' : 'info'} size={17} className={running ? 'spin' : ''} />
     <div className="preflight-body">
       <div className="preflight-head">
         <div role="status">
-          <strong>{preflightLabels[status] || '尚未进行回传预检'}</strong>
+          <strong>{imageShortage ? '图片预检未通过' : preflightLabels[status] || '尚未进行回传预检'}</strong>
           {!running && report?.rounds > 0 && <span> · {report.rounds} 轮检查</span>}
           {!running && report?.updated_at && <time dateTime={report.updated_at}>{formatTime(report.updated_at)}</time>}
         </div>
@@ -40,9 +48,9 @@ function Preflight({ report, pending, disabled, onCheck, error, stale, onReview 
         </button>}
       </div>
       {status === 'stale' ? <p role="alert">{stale}</p>
-        : !status || running ? <p>缺少售卖件数时，AI 会逐款重新识图。预检会核对材积重量，对不合规的包装尺寸或毛重（含妙手原值）重新估算，修复后自动复检。预检不会保存到妙手。</p>
+        : !status || running ? <p>预检会核对类目说明书要求。缺少售卖件数时，AI 会逐款重新识图。预检会检查包装尺寸和毛重，尝试补齐缺失的尺寸或重新估算超出允许范围的数值，修复后自动复检。预检不会保存到妙手。</p>
         : <>
-          {report.message && report.message !== preflightLabels[status] && <p>{report.message}</p>}
+          {message && message !== preflightLabels[status] && <p>{imageShortage ? message.replace(/^图片预检未通过，/, '') : message}</p>}
           {issues.length > 0 && <ul>{issues.map((issue, i) => <li key={i}>{issue}</li>)}</ul>}
           {report.package_attempts?.length > 0 && <details>
             <summary>包装重估记录（{report.package_attempts.length} 轮）</summary>
@@ -86,6 +94,8 @@ export default function WritebackPanel({ product, onReload, approvedPids, onTogg
   const endpoint = '/api/products/' + encodeURIComponent(product.id)
   const generation = product.generation_id
   const [record, setRecord] = useState(product.writeback)
+  const { revision: guideRevision } = useGuideSettings()
+  const guide = product.guide
   const preflight = product.preflight
   const snapshot = preflightSnapshot(product)
   const [observed, setObserved] = useState(null)
@@ -118,7 +128,7 @@ export default function WritebackPanel({ product, onReload, approvedPids, onTogg
       setChecking(false)
     },
     pollAfter: detail => detail.writeback?.status === 'running' && preflightSnapshot(detail) === snapshot ? 2000 : 0,
-  }), [snapshot, revision])
+  }), [snapshot, revision, guideRevision])
 
   function refreshReceipt() {
     setChecking(true)
@@ -179,7 +189,7 @@ export default function WritebackPanel({ product, onReload, approvedPids, onTogg
   const syncing = !outdated && !readError && observed !== snapshot
   const busy = checking || syncing || status === 'running' || inspecting
   const plan = writebackPlan(generation, approvedPids, product.preflight_available, preflight, viewedId)
-  const canSubmit = generation && !outdated && !busy && !readError && !imageShortfall &&
+  const canSubmit = generation && !outdated && !busy && !readError && !imageShortfall && !(guide?.missing && product.preflight_available) &&
     status !== 'success' && product.job_status !== 'running' && product.listed !== false && !!plan.payload
   const unsuccessful = status === 'failed' || status === 'unknown'
   const chart = product.result?.size_chart
@@ -210,8 +220,11 @@ export default function WritebackPanel({ product, onReload, approvedPids, onTogg
     {!outdated && generation && product.preflight_available && (status !== 'success' || preflight?.patches?.length > 0) &&
       <Preflight report={preflight} pending={starting} disabled={busy || !!readError || product.job_status === 'running'}
         onCheck={status === 'success' || product.listed === false ? null : startPreflight} error={preflightError}
-        stale={status !== 'success' && plan.stale}
+        stale={status !== 'success' && (guide?.missing && preflight?.status === 'passed'
+          ? '该类目缺少必填说明书，请补充后重新检查。' : plan.stale)}
         onReview={status !== 'success' && plan.replaced ? () => { setViewedId(preflight.preflight_id); setPreflightError('') } : null} />}
+    {!outdated && status !== 'success' && guide?.cid && <GuideNotice guide={guide}
+      disabled={busy || product.job_status === 'running' || product.listed === false} />}
     {!outdated && status !== 'success' && !inspecting && skuPreview?.error &&
       !preflight?.issues?.includes(skuPreview.error) && preflight?.message !== skuPreview.error &&
       <p className="notice warn" role="status">{skuPreview.error}</p>}

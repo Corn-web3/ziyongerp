@@ -11,9 +11,8 @@ const verify = node('verify')
 const source = 'https://example.org/original.jpg'
 const hosted = 'https://example.org/hosted.png'
 const task = {mode: 'auto', source_image: source, auto_edit: true, allow_edit: true, translate_dimensions: true}
-const original = {category: 'product', action: 'keep', score: 81, reason: '主体清晰', text: '', regions: [], numbers: []}
-const overlay = {category: 'detail', action: 'erase', reason: '顶部有广告', regions: [{text: '四大核心优势', location: '上方'}]}
-const dimensions = {category: 'dimensions', action: 'translate', text: '62厘米 60厘米 32厘米', numbers: ['62', '60', '32']}
+const original = {category: 'product', action: 'keep', score: 81, reason: '主体清晰', clean:true,complete:true,unlocated:false,erase_ids:[],print_ids:[]}
+const dimensions = {numbers:['62','60','32']}
 const clean = {clean: true, remaining: ''}
 const inspection = {
   faithful: true, complete: true, differences: [], dimensions_ok: true, source_numbers: [],
@@ -27,7 +26,7 @@ async function check(changes = {}, options = {}, image = hosted) {
   // Ordinary image processing can request a local operation, never a generative editing branch.
   assert.deepEqual(Object.keys(out), ['report'])
   const report = JSON.parse(out.report)
-  assert.equal(report.protocol, 2)
+  assert.equal(report.protocol, 3)
   assert.equal(report.edited, false)
   assert.equal(report.kind, 'original')
   return report
@@ -42,94 +41,40 @@ async function inspect(report, changes = {}, residual = {}) {
   return JSON.parse(out.report)
 }
 
-test('region-only OCR delegates erasure to the workbench and preserves the source and region', async () => {
-  const result = await check(overlay)
-  assert.equal(result.status, 'local_edit')
-  assert.equal(result.operation, 'erase')
-  assert.equal(result.verified, false)
-  assert.deepEqual(result.regions, overlay.regions)
-  assert.equal(result.url, source)
-  const kept = await check()
-  assert.equal(kept.status, 'approved')
-  assert.equal(kept.verified, true)
-  assert.equal(kept.url, source)
-  assert.equal((await check({}, {mode: 'edit'})).status, 'review')
+test('remove every overlay language while protecting the printed text by its local ID', async () => {
+  const ocr = ['CAT BUTLER','小字','01','40cm','本体印字'].map((text,i)=>({id:i+1,text}))
+  const erase = {action:'erase', erase_ids:[1,2,3,4], print_ids:[5], clean:false}
+  const result = await check(erase,{ocr})
+  assert.equal(result.status,'local_edit')
+  assert.equal(result.operation,'erase')
+  assert.deepEqual(result.print_ids,[5])
+  assert.deepEqual(result.erase_ids,[1,2,3,4])
+  assert.equal((await check({print_ids:[1]},{ocr:[ocr[0]]})).status,'approved')
+  assert.equal((await check({...erase,action:'keep',clean:true},{ocr})).status,'local_edit')
+  for (const bad of [{erase_ids:[1,2,3]}, {print_ids:[4]}, {erase_ids:['1',2,3,4]}, {print_ids:[6]}])
+    assert.equal((await check({...erase,...bad},{ocr})).status,'retry')
+  for (const bad of [{allow_edit:false},{auto_edit:false},{mode:'audit'},{mode:'invalid'}])
+    assert.equal((await check(erase,{ocr,...bad})).status,'rejected')
 })
 
-test('ads, unclear verdicts, audit mode and exhausted budgets cannot trigger editing', async () => {
-  assert.equal((await check({...overlay, category: 'ad'})).status, 'rejected')
-  assert.equal((await check({action: 'reject', category: 'other'})).status, 'rejected')
-  assert.equal((await check({category: 'other'})).status, 'review')
-  for (const options of [{mode: 'audit'}, {mode: 'invalid'}, {allow_edit: false}, {auto_edit: false}]) {
-    const result = await check(overlay, options)
-    assert.equal(result.status, 'review')
-    assert.equal(result.operation, undefined)
-  }
+test('ads, unresolved areas and damaged images are discarded automatically', async () => {
+  for (const bad of [{category:'ad'},{category:'other'},{action:'review'},{action:'reject'},{unlocated:true},{complete:false},{clean:false}])
+    assert.equal((await check(bad)).status,'rejected')
+  for (const k of Object.keys(original))
+    assert.equal((await check({[k]:undefined})).status,'retry',k)
+  assert.equal((await check({})).status,'approved')
 })
 
-test('missing or malformed OCR and reviewer fields cannot become a verified keep', async () => {
-  for (const field of ['category', 'action', 'score', 'reason', 'text', 'regions', 'numbers']) {
-    const result = await check({[field]: undefined})
-    assert.equal(result.status, 'retry', field)
-    assert.equal(result.verified, false, field)
-  }
-  for (const bad of [{score: null}, {score: 101}, {reason: '  '}, {regions: {}}, {text: []}, {numbers: '62'}])
-    assert.equal((await check(bad)).status, 'retry')
-  const raw = await decide({params: {audit: '{', mode: JSON.stringify(task), source_image: source}})
-  assert.equal(JSON.parse(raw.report).status, 'retry')
-})
-
-test('a keep verdict cannot bypass detected marketing in either OCR field', async () => {
-  for (const text of ['FREE SHIPPING', 'HOT SALE', '¥19.99', '20% OFF', 'www.shop.example', '包邮']) {
-    for (const input of [{text}, {regions: [{text}]}]) {
-      const first = await check(input)
-      assert.equal(first.status, 'local_edit', text)
-      assert.equal(first.operation, 'erase')
-      const second = await check({...input, clean: true, complete: true}, {mode: 'candidate'})
-      assert.equal(second.status, 'review', text)
-      assert.equal(second.verified, false)
-    }
-  }
-})
-
-test('Chinese dimensions request local translation only, while existing cm labels and capacity stay intact', async () => {
-  const result = await check({...dimensions, regions: [{text: '62厘米'}, {text: '60厘米'}, {text: '32厘米'}]}, {auto_edit: false})
-  assert.equal(result.status, 'local_edit')
-  assert.equal(result.operation, 'translate')
-  assert.deepEqual(result.numbers, dimensions.numbers)
-  assert.equal(result.text, dimensions.text)
-  assert.equal((await check(dimensions, {translate_dimensions: false})).status, 'review')
-  assert.equal((await check({...dimensions, category: 'detail'})).status, 'review')
-  for (const numbers of [[], ['62cm'], ['?'], ['62', null], ['-3']])
-    assert.equal((await check({...dimensions, numbers})).status, 'review')
-  for (const input of [{category: 'dimensions', numbers: [40, 48, 62]}, {category: 'product', numbers: ['1000', '700']}]) {
-    const kept = await check(input)
-    assert.equal(kept.status, 'approved')
-    assert.deepEqual(kept.numbers, input.numbers.map(String))
-    assert.equal(kept.operation, undefined)
-  }
-})
-
-test('independent candidate audit uses the uploaded pixels and requires clean and complete booleans', async () => {
-  const candidate = {clean: true, complete: true, category: 'dimensions', numbers: ['62', '60', '32']}
-  const options = {mode: 'candidate', allow_edit: false}
-  const result = await check(candidate, options, {image_url: hosted})
-  assert.equal(result.url, hosted)
-  assert.equal(result.verified, true)
-  assert.equal(result.status, 'approved')
-  assert.deepEqual(result.numbers, dimensions.numbers)
-  for (const bad of [{clean: undefined}, {clean: 'true'}, {clean: false}, {complete: undefined},
-    {complete: false}, {complete: 1}, {action: 'erase'}, {text: '62厘米'}, {numbers: []}]) {
-    const failed = await check({...candidate, ...bad}, options)
-    assert.equal(failed.verified, false)
-    assert.equal(failed.status, 'review')
-    assert.equal(failed.operation, undefined)
-  }
-  assert.equal((await check(candidate, options, {url: 'file:///not-a-hosted-image'})).status, 'review')
-  const upload = await check({}, {mode: 'upload'}, {url: hosted})
-  assert.equal(upload.status, 'uploaded')
-  assert.equal(upload.url, hosted)
-  assert.equal(upload.verified, false)
+test('candidate audit checks the hosted image and never delegates another edit', async () => {
+  const options={mode:'candidate'}
+  const result=await check({},options,{image_url:hosted})
+  assert.equal(result.status,'approved')
+  assert.equal(result.url,hosted)
+  assert.equal(result.verified,true)
+  for (const bad of [{clean:false},{complete:false},{action:'erase'},{unlocated:true},{clean:'true'},{erase_ids:[1]}])
+    assert.equal((await check(bad,options)).verified,false)
+  assert.equal((await check({},options,{url:'file:///local'})).status,'rejected')
+  assert.equal((await check({},{mode:'upload'},{url:hosted})).status,'uploaded')
 })
 
 test('numeric mismatch fails even on a detail shot and a positive review cannot override residual text', async () => {
@@ -172,12 +117,13 @@ test('only scene mode invokes generation and only a distinct successful plugin r
   assert.equal(JSON.parse(out.report).url, hosted)
 })
 
-test('scenes require explicit structural evidence and manual confirmation even after model approval', async () => {
+test('scenes require structural evidence and independent text approval', async () => {
   const report = {category: 'scene', kind: 'generated', url: hosted}
   const good = await inspect(report)
   assert.equal(good.status, 'approved')
   assert.equal(good.verified, true)
-  assert.equal(good.requires_manual, true)
+  assert.equal(good.auto_verified, true)
+  assert.equal(good.requires_manual, undefined)
   for (const bad of ['', '{', {scene_ok: false}, {structure_ok: undefined}, {structure_ok: 'true'},
     {structure_ok: false, structure_check: '底座两处缺口被填平'}, {structure_check: '  '},
     {structure_check: undefined}, {faithful: false}, {complete: undefined}, {differences: undefined},

@@ -105,13 +105,11 @@ def return_gaps(draft, rules, result, *, assembled=True, package_estimates=None)
             for key, sku in (skus or {}).items():
                 for reason in _sku_problems(sku):
                     issues.append(f"SKU {_sku_label(key, draft, result)} {reason}。")
-                problem, exceeded = package_problem(sku, required="sku_packaging" in result)
+                problem = package_problem(sku, required="sku_packaging" in result)
                 if problem:
                     issues.append(f"SKU {_sku_label(key, draft, result)} {problem}")
                     if (package_estimates or {}).get(key):
                         targets[("reestimate_package", key)] = issues[-1]
-                    if exceeded:
-                        issues[-1] += "请在妙手核实实际包装尺寸和毛重。"
     if assembled:
         if not isinstance(rules, dict):
             issues.append("妙手类目规则结构异常，请重新检查。")

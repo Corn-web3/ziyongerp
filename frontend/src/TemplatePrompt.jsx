@@ -1,7 +1,21 @@
 import React, { useEffect, useRef, useState } from 'react'
 import { api } from './api'
-import { openTemplateEditor, TemplateEditorFeedback } from './MissingTemplates'
 import { Icon } from './ui'
+
+const templatesUrl = 'https://erp.91miaoshou.com/pddkj/move_collect/template_management/sizeChart'
+
+async function openTemplateEditor(cid) {
+  const result = await api('/api/template-audit/open', 'POST', undefined, { cid: String(cid) })
+  if (!result.opened) throw new Error('未能打开创建窗口。')
+  return { selected: result.selected }
+}
+
+function TemplateEditorFeedback({ feedback, label }) {
+  const { error, selected } = feedback
+  if (!error) return selected ? '已选中类目，请在妙手填写并保存。' : '请在妙手手动选择' + label + '，填写并保存。'
+  const manual = error.status === 502 && error.responseBody?.code === 'template_editor_unavailable'
+  return <>{error.message}{manual && <> <a href={templatesUrl} target="_blank" rel="noopener noreferrer">打开妙手尺码表模板</a>，点击「创建尺码表模板」并选择{label}。</>}</>
+}
 
 // Only an explicit choice may resubmit a generation. Keep the original
 // last_run_at guard even if the product list changes while the dialog is open.

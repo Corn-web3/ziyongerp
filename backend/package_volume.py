@@ -1,5 +1,5 @@
 """Validate SKU packages and bind re-estimates to unchanged draft data."""
-from decimal import Decimal, localcontext
+from decimal import Decimal
 
 from .results import PACKAGING_FIELDS, _number, positive_number
 
@@ -21,34 +21,27 @@ def _amount(value):
     return number
 
 
-def package_problem(sku, *, required=True):
-    """Return a blocking explanation and whether a complete package failed the volume test."""
+def package_problem(sku, *, required=True) -> str:
+    """Check package fields independently of the parcel's volumetric weight."""
     if not required and any(sku.get(k) in (None, "") for k in PACKAGING_FIELDS):
         # Legacy results without a packaging report may have no logistics data.
-        return "", False
+        return ""
     fields = {k: _amount(sku.get(k)) for k in PACKAGING_FIELDS}
     invalid = [label for k, label in PACKAGING_FIELDS.items() if fields[k] is None]
     if invalid:
-        return f"包装{'、'.join(invalid)}缺失或无效，无法校验材积重量，请在妙手核实。", False
+        return f"包装{'、'.join(invalid)}缺失或无效，请在妙手核实。"
     for field, (low, high) in PACKAGE_LIMITS.items():
         if not low <= fields[field] <= high:
             unit = "g" if field == "weight" else "cm"
             return (f"包装{PACKAGING_FIELDS[field]} {fields[field]} {unit} 超出妙手允许范围 "
-                    f"{low}–{high} {unit}，请核实。"), False
-    length, width, height, weight = (fields[k] for k in ("length", "width", "height", "weight"))
+                    f"{low}–{high} {unit}，请核实。")
+    weight = fields["weight"]
     if weight != weight.to_integral_value():
-        return "包装毛重须为整数克，无法校验材积重量，请在妙手核实。", False
+        return "包装毛重须为整数克，请在妙手核实。"
     net = _amount(sku.get("netWeight"))
     if net is not None and weight <= net:
-        return f"包装毛重 {weight} g 须高于净重 {net} g。", False
-    with localcontext() as ctx:
-        ctx.prec = 96
-        volume = length * width * height
-        if volume < weight * 6:
-            return "", False
-        grams = format(volume / 6, ".3f").rstrip("0").rstrip(".")
-        return (f"包装 {length} × {width} × {height} cm，材积重量约 {grams} g，"
-                f"须严格小于毛重 {weight} g。"), True
+        return f"包装毛重 {weight} g 须高于净重 {net} g。"
+    return ""
 
 
 def package_snapshot(sku):
@@ -63,7 +56,7 @@ def authorize_package_estimates(payload, before, current, estimates, *, has_repo
         original = originals.get(key)
         if not isinstance(original, dict) or not isinstance(sku, dict) or not isinstance(live.get(key), dict):
             continue
-        problem, oversized = package_problem(sku, required=has_report)
+        problem = package_problem(sku, required=has_report)
         if not problem or sku.get("weight") in (None, ""):
             estimates.pop(key, None)
             continue
@@ -79,11 +72,9 @@ def authorize_package_estimates(payload, before, current, estimates, *, has_repo
                     estimates.pop(key, None)
                 continue
         # Never reinterpret a newer seller edit as an original, even when it
-        # happens to match a generated estimate. Keep the old volume-only
-        # fallback for fields actually filled alongside such an edit.
+        # happens to match a generated estimate.
         if package_snapshot(live[key]) != package_snapshot(original):
-            if not oversized:
-                estimates.pop(key, None)
+            estimates.pop(key, None)
             continue
         estimates[key] = list(PACKAGING_FIELDS)
 
@@ -93,7 +84,7 @@ def checked_estimate(candidate, sku, allowed):
     values = candidate.get("values")
     if not allowed or not isinstance(values, dict) or not values or not set(values) <= set(allowed):
         return None
-    if not package_problem(sku)[0]:
+    if not package_problem(sku):
         return None
     clean = {}
     for field, value in values.items():
@@ -122,11 +113,11 @@ def apply_package_repairs(payload, patches, estimates):
             continue
         key = patch.get("sku_key")
         sku = (payload.get("skuMap") or {}).get(key)
-        if not sku or not package_problem(sku)[0]:
-            # A newer seller edit may already have resolved this issue.
+        if not sku or not package_problem(sku):
+            # Ignore obsolete repairs, including those from previous validation rules.
             continue
         values = checked_estimate(patch, sku, estimates.get(key))
         if (not values or patch.get("previous") != package_snapshot(sku)
-                or package_problem({**sku, **values})[0]):
-            raise ValueError("SKU 包装参数与预检建议不符，请重新预检并核实材积重量。")
+                or package_problem({**sku, **values})):
+            raise ValueError("SKU 包装参数与预检建议不符，请重新预检并核实包装尺寸和毛重。")
         sku.update(values)

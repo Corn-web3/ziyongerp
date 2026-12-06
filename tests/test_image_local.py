@@ -5,7 +5,7 @@ from unittest.mock import patch
 
 from PIL import Image, ImageChops, ImageDraw
 
-from backend.image_local import _classify, edit_image, inspect_image, same_measurements
+from backend.image_local import _classify, edit_image, edit_overlays, has_diagonal_overlay, inspect_image, same_measurements
 
 
 def row(text, box=(100, 100, 660, 200)):
@@ -124,3 +124,65 @@ class ImageLocalTests(TestCase):
         with patch("backend.image_local.sys.platform", "linux"):
             with self.assertRaisesRegex(ValueError, "Vision"):
                 inspect_image(encode(Image.new("RGB", (100, 100), "white")))
+
+    def test_classified_overlays_erase_multilingual_text_but_preserve_print(self):
+        image = Image.new("RGB", (1000, 1000), "white")
+        draw = ImageDraw.Draw(image)
+        draw.rectangle((125, 300, 875, 800), fill="tan")
+        targets = [row("Clean", (50, 80, 120, 93)), row("01", (50, 120, 90, 154)),
+                   row("广告", (450, 50, 650, 110)), row("12cm", (710, 910, 830, 950))]
+        keep = row("常驻印花 2026", (390, 460, 610, 530))
+        for label in targets + [keep]:
+            x, y, r, b = label["box"]
+            for left in range(x+3, r-6, 10):
+                draw.rectangle((left, y+1, left+4, b-2), fill="black")
+        data = encode(image)
+        review = audit(data, *targets, keep)
+        out = Image.open(BytesIO(edit_overlays(data, review, targets, [keep])))
+        self.assertEqual(out.size, image.size)
+        self.assertEqual(out.crop((0, 250, 1000, 850)).tobytes(), image.crop((0, 250, 1000, 850)).tobytes())
+        for label in targets:
+            self.assertGreater(out.crop(label["box"]).convert("L").getextrema()[0], 245)
+
+    def test_classified_rows_must_be_an_exact_partition_and_not_overlap_print(self):
+        image = Image.new("RGB", (500, 500), "white")
+        draw = ImageDraw.Draw(image)
+        draw.rectangle((50, 50, 119, 74), fill="black")
+        data = encode(image)
+        target = row("Sale", (100, 100, 240, 150))
+        keep = row("ABC", (242, 100, 320, 150))
+        audit_result = audit(data, target, keep)
+        for erase, protect in (([target], []), ([target], [target]), ([], [target, keep]),
+                               ([row("Sale", (110, 100, 240, 150))], [keep]), ([target], None)):
+            with self.assertRaises(ValueError):
+                edit_overlays(data, audit_result, erase, protect)
+        with self.assertRaisesRegex(ValueError, "重叠"):
+            edit_overlays(data, audit_result, [target], [keep])
+        with self.assertRaisesRegex(ValueError, "原图不一致"):
+            edit_overlays(data+b"changed", audit_result, [target], [keep])
+
+    def test_overlays_on_complex_fabric_do_not_smear_product(self):
+        image = Image.effect_noise((500, 500), 75).convert("RGB")
+        data = encode(image)
+        target = row("贴字", (100, 120, 470, 185))
+        with self.assertRaisesRegex(ValueError, "复杂纹理"):
+            edit_overlays(data, audit(data, target), [target], [])
+
+    def test_faint_diagonal_watermark_is_vetoed_except_on_printed_product(self):
+        import cv2 as cv
+        import numpy as np
+        gray = np.full((900, 900), 204, "uint8")
+        cv.putText(gray, "CATBUTLER2026", (160, 475), cv.FONT_HERSHEY_SIMPLEX,
+                   2.2, 211, 7, cv.LINE_AA)
+        self.assertFalse(has_diagonal_overlay(encode(Image.fromarray(gray))))
+        for angle in (-30, 30, 45, -45):
+            matrix = cv.getRotationMatrix2D((450, 450), angle, 1)
+            rotated = cv.warpAffine(gray, matrix, (900, 900), borderValue=204)
+            data = encode(Image.fromarray(rotated))
+            self.assertTrue(has_diagonal_overlay(data))
+            self.assertFalse(has_diagonal_overlay(data, [row("CATBUTLER2026", (100, 180, 900, 820))]))
+
+    def test_plain_and_textured_backgrounds_are_not_watermarks(self):
+        for image in (Image.new("RGB", (900, 900), "white"),
+                      Image.effect_noise((600, 850), 55).convert("RGB")):
+            self.assertFalse(has_diagonal_overlay(encode(image)))

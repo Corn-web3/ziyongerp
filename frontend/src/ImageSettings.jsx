@@ -28,11 +28,9 @@ const limits = [
   ['scene_limit', 'AI 场景图上限', 0, 5],
 ]
 const options = [
-  ['auto_edit', '局部去除营销文字'],
-  ['translate_dimensions', '尺寸单位转英文'],
-  ['filter_ads', '直接淘汰广告图'],
+  ['auto_edit', '自动去除后加文字'],
   ['deduplicate', '审核前排除重复画面'],
-  ['generate_scenes', '主图不足时生成 AI 场景图，逐张确认后选用'],
+  ['generate_scenes', '主图不足时生成 AI 场景图，通过自动检查后选用'],
 ]
 
 export function SettingsForm({ config, onClose, onSaved }) {
@@ -62,7 +60,7 @@ export function SettingsForm({ config, onClose, onSaved }) {
         <label><input type="radio" name="mode" checked={!smart} onChange={() => update('mode', 'stable')} />
           <span><strong>稳定版</strong>沿用商品工作流，候选图不足时用原图补齐，可能含未审核的图片。</span></label>
         <label><input type="radio" name="mode" checked={smart} disabled={!config.ready} onChange={() => update('mode', 'smart')} />
-          <span><strong>新版 · 独立图片工作流</strong>优先选取合格实拍图。选不满 5 张时暂停回传，等待补图。</span></label>
+          <span><strong>新版 · 独立图片工作流</strong>自动筛选合格实拍图，跳过广告和不合格图片。少于 5 张时暂停回传。</span></label>
       </fieldset>
       {!config.ready && <p className="notice warn">{config.reason || '请先配置独立图片工作流。'}</p>}
       {smart && <fieldset className="image-rules" disabled={saving}>
@@ -73,7 +71,7 @@ export function SettingsForm({ config, onClose, onSaved }) {
             {name === 'retries' ? '次' : '张'}</span></label>)}</div>
         <div className="image-options">{options.map(([name, label]) =>
           <label key={name}><input type="checkbox" checked={values[name]} onChange={e => update(name, e.target.checked)} />{label}</label>)}</div>
-        <p className="muted">尺寸图只替换可定位的中文单位，保留原始数字。未开启直接淘汰时，广告图转入待复核。</p>
+        <p className="muted">去字时保留商品本身的印字，去除后加的中英文、序号和尺寸标注。无法安全处理的图片会自动跳过。</p>
         <p className="muted">补审只复查原候选图，不重复修图。图片审核和场景生成会消耗扣子额度。</p>
       </fieldset>}
       <p className="muted">切换版本仅影响后续执行，不改动已生成的结果，也不会回传妙手。</p>

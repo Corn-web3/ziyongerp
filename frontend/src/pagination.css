@@ -23,14 +23,10 @@
 .pagination button:disabled { color: #b3beb7; cursor: not-allowed; }
 .page-prev { transform: rotate(180deg); }
 .ledger-head .pagination { margin-left: auto; }
-.results-index > .pagination, .template-audit > .pagination { padding: 0 10px 14px; }
-.template-audit > .pagination { justify-content: flex-end; padding-inline: 22px; }
-.audit-issues > .pagination { margin-top: 12px; }
-.results-index > .pagination, .audit-products .pagination { gap: 2px; }
-.results-index .pagination button, .audit-products .pagination button { min-width: 23px; height: 28px; padding: 0 2px; font-size: 12px; }
+.results-index > .pagination { padding: 0 10px 14px; gap: 2px; }
+.results-index .pagination button { min-width: 23px; height: 28px; padding: 0 2px; font-size: 12px; }
 @media (max-width: 900px) {
   .ledger-head .pagination { order: 1; flex-basis: 100%; }
-  .template-audit > .pagination { justify-content: center; padding-inline: 8px; }
   .pagination { gap: 2px; }
   .pagination button { min-width: 27px; height: 30px; padding: 0 3px; }
 }

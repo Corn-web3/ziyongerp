@@ -21,6 +21,21 @@ def reply(data):
     return io.BytesIO(json.dumps({"code": 0, "data": data}).encode())
 
 
+class ImageReviewMigrationTests(unittest.TestCase):
+    def test_only_legacy_image_queue_hints_are_retired(self):
+        from backend.results import generation_preview
+        from backend.preflight import public_preflight
+        notes = ["图片待逐张质检，共 22 项", "本次最多审核 5 张，余下 76 项图片保留待办",
+                 "有 2 项图片需人工复核，详情见对应图片的 image_report", "尺寸与包装资料不一致"]
+        raw = {"review_questions": notes}
+        self.assertEqual(generation_preview(raw, {})["reviews"], notes)
+        raw["image_plan"] = {"items": [], "selected": []}
+        self.assertEqual(generation_preview(raw, {})["reviews"], notes[-1:])
+        old = {"message": "图片预检未通过，当前选中 3 张合格主图，还缺 2 张。请逐张审核或补充图片。"}
+        self.assertTrue(public_preflight(old)["message"].endswith("还缺 2 张。已暂停回传。"))
+        self.assertIn("逐张审核", old["message"])
+
+
 class ImageFlowTests(unittest.TestCase):
     def setUp(self):
         env = patch.dict(os.environ, {
@@ -223,6 +238,10 @@ class ImageWorkbenchTests(unittest.TestCase):
         gen = first["generation_id"]
         with self.assertRaises(RequestError):
             self.app.change_images(self.uid, {"generation_id": gen, "action": "select", "ids": ["unknown"]})
+        self.assertEqual(first, self.app.detail(self.uid))
+        for removed in ("approve", "reject"):
+            with self.assertRaises(RequestError):
+                self.app.change_images(self.uid, {"generation_id": gen, "action": removed, "id": "img-1"})
         self.assertEqual(first, self.app.detail(self.uid))
         command = {"generation_id": gen, "action": "upload"}
         with self.assertRaises(ValueError):

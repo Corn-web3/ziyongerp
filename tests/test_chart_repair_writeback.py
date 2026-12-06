@@ -1,5 +1,4 @@
 import tempfile
-import time
 import unittest
 from copy import deepcopy
 from pathlib import Path
@@ -87,26 +86,6 @@ class ChartRepairWritebackTests(unittest.TestCase):
         return {"cells": [{"id": item["id"], "g": 600 + i * 100, "reason": "按商品尺寸及内衬结构推断"}
                           for i, item in enumerate(context["missing"])]}
 
-    def assert_gaps(self, expected, *, check=False, restart=False):
-        if restart:
-            self.app.pool.shutdown()
-            self.app = Workbench(Store(self.store.path), self.catalog, self.model, "live")
-            self.addCleanup(self.app.pool.shutdown)
-        if check:
-            self.app.recheck_templates()
-        deadline = time.monotonic() + 4
-        while time.monotonic() < deadline:
-            page = self.app.listing()
-            audit = page["template_audit"]
-            if audit["status"] != "running" and page["items"][0]["job_status"] != "running":
-                break
-            time.sleep(.01)
-        else:
-            self.fail("Template check or generation did not finish")
-        self.assertEqual(audit["status"], "done")
-        self.assertEqual((audit["product_count"], audit["pending_count"], audit["issues"]), (1, 0, []))
-        self.assertEqual([item["cid"] for item in audit["items"]], expected)
-
     def test_agent_previews_legacy_chart_and_saves_the_same_estimate(self):
         from backend.writeback_repair import WritebackRepairAgent
         app = Workbench(self.store, self.catalog, self.model, "live", repair_agent=WritebackRepairAgent())
@@ -123,8 +102,7 @@ class ChartRepairWritebackTests(unittest.TestCase):
         self.model.estimate_size_cells.assert_called_once()
         self.assertEqual(len(self.saved), 1)
 
-    def test_generation_observes_deleted_template_and_persists_gap_before_dispatch(self):
-        self.assert_gaps([], check=True)
+    def test_generation_observes_deleted_template_before_dispatch(self):
         self.templates = []
         template = self.catalog._workflow_size_template("3", self.before, required_template=True)
         self.assertEqual(template["status"], "unavailable")
@@ -135,14 +113,9 @@ class ChartRepairWritebackTests(unittest.TestCase):
         self.assertEqual((caught.exception.status, caught.exception.code), (409, "size_template_missing"))
         self.assertEqual(caught.exception.template["cid"], "3")
         self.assertEqual(self.app.detail(self.uid), before)
-        self.assert_gaps(["3"])
         self.model.generate.assert_not_called()
-        self.catalog._call.reset_mock()
-        self.assert_gaps(["3"], restart=True)
-        self.catalog._call.assert_not_called()
 
     def test_malformed_catalog_is_not_evidence_of_deletion(self):
-        self.assert_gaps([], check=True)
         self.templates = None
         template = self.catalog._workflow_size_template("3", self.before, required_template=True)
         self.assertFalse(template.get("catalogEmpty"))
@@ -151,18 +124,9 @@ class ChartRepairWritebackTests(unittest.TestCase):
             self.app.rerun(self.uid, {"last_run_at": before["last_run_at"]})
         self.assertNotIn(caught.exception.code, ("size_template_missing", "size_template_choice"))
         self.assertEqual(self.app.detail(self.uid), before)
-        self.assert_gaps([])
         self.model.generate.assert_not_called()
-        self.catalog._call.reset_mock()
-        self.assert_gaps([], restart=True)
-        self.catalog._call.assert_not_called()
 
-    def cache_gap_then_create_template(self):
-        with patch.object(self, "templates", []):
-            self.assert_gaps(["3"], check=True)
-
-    def test_successful_writeback_fills_cached_gap_and_incremental_check_makes_no_calls(self):
-        self.cache_gap_then_create_template()
+    def test_successful_writeback_remembers_the_verified_template(self):
         # This new template needs no repair. Its ID is only available from the
         # verified template actually used for submission, not the legacy AI output.
         def length_only(endpoint, data):
@@ -177,21 +141,15 @@ class ChartRepairWritebackTests(unittest.TestCase):
         self.model.estimate_size_cells.assert_not_called()
         self.assertNotIn("sizeTemplateId", self.app.detail(self.uid)["raw_result"]["size_chart"])
         self.assertEqual(len(self.saved), 1)
-        self.catalog._call.reset_mock()
-        self.assert_gaps([])
-        self.assert_gaps([], restart=True)
-        self.assert_gaps([], check=True)
-        self.catalog._call.assert_not_called()
+        saved = Store(self.store.path).preferred_size_template(self.app.scope, "1", "3")
+        self.assertEqual((saved["sizeTemplateId"], saved["sizeTemplateSource"]), ("5", "erp"))
 
     def test_writeback_observes_deleted_template_and_does_not_save(self):
-        self.assert_gaps([], check=True)
         self.templates = []
         with self.assertRaises(RequestError) as caught:
             self.app.writeback(self.uid, self.body)
         self.assertEqual(caught.exception.writeback["status"], "failed")
         self.assertEqual(self.saved, [])
-        self.assert_gaps(["3"])
-        self.assert_gaps(["3"], restart=True)
 
     def test_legacy_missing_values_are_repaired_and_saved_once_on_the_same_click(self):
         receipt = self.app.writeback(self.uid, self.body)["writeback"]
@@ -252,15 +210,9 @@ class ChartRepairWritebackTests(unittest.TestCase):
         self.assert_submission_error("failed", "尺码|规格", 0)
 
     def test_remote_business_rejection_is_reported_without_resubmitting(self):
-        self.cache_gap_then_create_template()
         self.save_error = MiaoshouError("妙手拒绝回传：SKU 不可保存")
         self.assert_submission_error("failed", "SKU 不可保存", 1)
-        self.assert_gaps(["3"])
-        self.assert_gaps(["3"], restart=True)
 
     def test_uncertain_response_stays_unknown_without_resubmitting(self):
-        self.cache_gap_then_create_template()
         self.save_error = MiaoshouWriteUncertain("与妙手连接中断，未取得保存回执")
         self.assert_submission_error("unknown", "未取得保存回执", 1)
-        self.assert_gaps(["3"])
-        self.assert_gaps(["3"], restart=True)

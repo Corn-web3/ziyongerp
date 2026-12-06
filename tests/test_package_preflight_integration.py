@@ -14,7 +14,7 @@ class PackagePreflightIntegrationTests(unittest.TestCase):
         self.joint = "https://cdn.example/joint.jpg"
         self.before = dict(shopId="1", detailId="2", cid="3", title="可拆装猫跑轮",
                            imgUrls=[f"https://cdn.example/{n}.jpg" for n in range(5)],
-                           skuMap={";a;": dict(length="90", width="32", height="98", weight=8000,
+                           skuMap={";a;": dict(length="90", width="32", height="980", weight=8000,
                                                imgUrl=self.sku, price=12)})
         payload = dict(source=dict(sourceAttrs=[dict(name="安装方式", value="专业安装")],
                                    goodsLayerDecorationReqs=[dict(type="image", content=dict(imgUrl=self.joint))]))
@@ -32,9 +32,11 @@ class PackagePreflightIntegrationTests(unittest.TestCase):
         self.assertIn(self.sku, [item["url"] for item in candidates])
 
     @patch("backend.writeback_repair._quantity_image", side_effect=lambda url, timeout: "pixels:" + url)
-    def test_original_package_is_rebuilt_and_checked_with_image_evidence(self, fetch):
+    def test_out_of_range_package_is_rebuilt_and_checked_with_image_evidence(self, fetch):
         app = Workbench.__new__(Workbench)
+        app.mode, app.scope = "live", "test"
         app.store = Mock()
+        app.store.guide_binding.return_value = None
         app._template_options = Mock(return_value={})
         app.catalog = Miaoshou.__new__(Miaoshou)
         app.catalog.unpublished = Mock()

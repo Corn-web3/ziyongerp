@@ -7,6 +7,7 @@ from datetime import datetime, timezone
 from time import time
 from uuid import uuid4
 
+from .guides import CATEGORY_GUIDES, binding, guide_rejection
 from .results import matches_product, required_chart_error
 
 
@@ -65,9 +66,6 @@ class Store:
                 );
                 CREATE INDEX IF NOT EXISTS products_list ON products(scope, listed, list_order);
                 CREATE TABLE IF NOT EXISTS syncs (scope TEXT PRIMARY KEY, synced_at TEXT NOT NULL);
-                CREATE TABLE IF NOT EXISTS template_indexes (
-                    scope TEXT PRIMARY KEY, data_json TEXT NOT NULL
-                );
                 CREATE TABLE IF NOT EXISTS image_settings (
                     scope TEXT PRIMARY KEY, settings_json TEXT NOT NULL
                 );
@@ -147,6 +145,21 @@ class Store:
                 db.execute("UPDATE generated_results SET generation_id=? WHERE product_id=?", version)
                 db.execute("UPDATE manual_writebacks SET generation_id=? WHERE product_id=? AND generation_id=''", version)
 
+            # Import confirmed failures once, while the receipt still matches its generation.
+            if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='category_guides'").fetchone():
+                db.execute("""CREATE TABLE category_guides (
+                    scope TEXT NOT NULL, shop_id TEXT NOT NULL, cid TEXT NOT NULL, settings_json TEXT,
+                    rejected INTEGER NOT NULL DEFAULT 0, platform INTEGER, PRIMARY KEY(scope,shop_id,cid)
+                )""")
+                for row in db.execute("""
+                    SELECT p.scope,p.shop_id,CAST(json_extract(g.before_json,'$.cid') AS TEXT) AS cid,w.message
+                    FROM manual_writebacks w JOIN products p ON p.id=w.product_id
+                    JOIN generated_results g ON g.product_id=p.id AND g.generation_id=w.generation_id
+                    WHERE w.status='failed' AND w.message LIKE '%说明书%'
+                """).fetchall():
+                    if guide_rejection(row["message"]):
+                        self._learn_guide_rejection(db, row["scope"], row["shop_id"], row["cid"])
+
     @contextmanager
     def transaction(self):
         db = sqlite3.connect(self.path, timeout=15)
@@ -157,36 +170,77 @@ class Store:
         finally:
             db.close()
 
-    def template_index(self, scope):
-        from .template_audit import empty_index, remember_product
+    @staticmethod
+    def _invalidate_guides(db, scope, shop, cid, message, *, passed_only=False):
+        # Replace the attempt too, so an older in-flight simulation cannot publish a pass.
+        rows = db.execute("""
+            SELECT g.product_id,g.preflight_json FROM generated_results g JOIN products p ON p.id=g.product_id
+            LEFT JOIN manual_writebacks w ON w.product_id=p.id AND w.generation_id=g.generation_id
+            WHERE p.scope=? AND p.shop_id=? AND CAST(json_extract(g.before_json,'$.cid') AS TEXT)=?
+              AND g.preflight_status IS NOT NULL AND (?=0 OR g.preflight_status IN ('passed','running'))
+              AND COALESCE(w.status,'') NOT IN ('success','running')
+        """, (scope, shop, cid, passed_only)).fetchall()
+        for row in rows:
+            old = json.loads(row["preflight_json"] or "{}")
+            report = _preflight_report("review", message)
+            report["patches"] = [p for p in old.get("patches") or [] if p.get("op") == "identify_quantity"]
+            if "guide_snapshot" in old:
+                report["guide_snapshot"] = old["guide_snapshot"]
+            attempt = uuid4().hex
+            _, data = _preflight_json(report, attempt, old.get("approved_attribute_pids", []))
+            db.execute("""UPDATE generated_results SET preflight_status='review',preflight_json=?,
+                          preflight_attempt=?,preflight_started_at=NULL WHERE product_id=?""",
+                       (data, attempt, row["product_id"]))
 
-        with self.transaction() as db:
-            cached = db.execute("SELECT data_json FROM template_indexes WHERE scope=?", (scope,)).fetchone()
-            if cached:
-                return json.loads(cached[0])
-            # One-time upgrade. Never replay old generations over a newer manual check.
-            index = empty_index()
-            for row in db.execute("""
-                SELECT category_id,template_id,template_source FROM size_template_preferences WHERE scope=?
-            """, (scope,)):
-                index["templates"].setdefault(row["category_id"], []).append(
-                    dict(id=row["template_id"], source=row["template_source"], name=""))
-            for row in db.execute("""
-                SELECT p.shop_id,p.draft_id,coalesce(p.before_json,g.before_json) AS draft,p.input_json
-                FROM products p LEFT JOIN generated_results g ON g.product_id=p.id
-                WHERE p.scope=? AND p.listed=1 ORDER BY p.last_run_at
-            """, (scope,)):
-                payload = json.loads(row["input_json"] or "null") or {}
-                detail = json.loads(row["draft"] or "null") or payload.get("detail") or {}
-                same_category = str((payload.get("detail") or {}).get("cid")) == str(detail.get("cid"))
-                rules = payload.get("rules") if same_category else {}
-                remember_product(index, row["shop_id"], row["draft_id"], detail, rules or {})
-            db.execute("INSERT INTO template_indexes VALUES (?,?)", (scope, encode(index)))
-            return index
+    @classmethod
+    def _learn_guide_rejection(cls, db, scope, shop, cid):
+        if not cid:
+            return
+        db.execute("""INSERT INTO category_guides(scope,shop_id,cid,rejected) VALUES(?,?,?,1)
+                      ON CONFLICT(scope,shop_id,cid) DO UPDATE SET rejected=1,platform=NULL""", (scope, shop, cid))
+        cls._invalidate_guides(db, scope, shop, cid,
+                               "妙手已确认该类目要求说明书，请核对文件后重新检查。", passed_only=True)
 
-    def save_template_index(self, scope, index):
+    def guide_binding(self, scope, shop, cid):
         with self.transaction() as db:
-            db.execute("INSERT OR REPLACE INTO template_indexes VALUES (?,?)", (scope, encode(index)))
+            row = db.execute("SELECT * FROM category_guides WHERE scope=? AND shop_id=? AND cid=?",
+                             (scope, shop, cid)).fetchone()
+            return binding(cid, row)
+
+    def guide_catalog(self, scope):
+        with self.transaction() as db:
+            shops = {r[0]: r[1] or r[0] for r in db.execute(
+                "SELECT shop_id,MAX(shop_name) FROM products WHERE scope=? GROUP BY shop_id", (scope,))}
+            categories = {(r["shop_id"], r["cid"]): r["label"] or "" for r in db.execute("""
+                SELECT DISTINCT p.shop_id,CAST(json_extract(g.before_json,'$.cid') AS TEXT) AS cid,
+                    COALESCE(json_extract(g.before_json,'$.categoryName'),json_extract(g.before_json,'$.category')) AS label
+                FROM products p JOIN generated_results g ON p.id=g.product_id WHERE p.scope=?
+            """, (scope,)) if r["cid"]}
+            saved = {(r["shop_id"], r["cid"]): r for r in db.execute(
+                "SELECT * FROM category_guides WHERE scope=?", (scope,))}
+        for shop, cid in saved:
+            shops.setdefault(shop, shop)
+            categories.setdefault((shop, cid), "")
+        for shop in shops:
+            for cid in CATEGORY_GUIDES:
+                categories.setdefault((shop, cid), "")
+        return shops, [(shop, cid, label, binding(cid, saved.get((shop, cid))))
+                       for (shop, cid), label in sorted(categories.items())]
+
+    def save_guide(self, scope, shop, cid, setting):
+        with self.transaction() as db:
+            db.execute("BEGIN IMMEDIATE")
+            if db.execute("""
+                SELECT 1 FROM products p JOIN generated_results g ON g.product_id=p.id
+                JOIN manual_writebacks w ON w.product_id=p.id AND w.generation_id=g.generation_id
+                WHERE p.scope=? AND p.shop_id=? AND CAST(json_extract(g.before_json,'$.cid') AS TEXT)=?
+                  AND w.status='running'
+            """, (scope, shop, cid)).fetchone():
+                raise ValueError("该类目有商品正在回传，请稍后再修改说明书设置。")
+            db.execute("""INSERT INTO category_guides(scope,shop_id,cid,settings_json) VALUES(?,?,?,?)
+                          ON CONFLICT(scope,shop_id,cid) DO UPDATE SET settings_json=excluded.settings_json""",
+                       (scope, shop, cid, encode(setting)))
+            self._invalidate_guides(db, scope, shop, cid, "类目说明书设置已更新，请重新检查。")
 
     def image_settings(self, scope):
         with self.transaction() as db:
@@ -196,6 +250,10 @@ class Store:
     def save_image_settings(self, scope, settings):
         with self.transaction() as db:
             db.execute("INSERT OR REPLACE INTO image_settings VALUES (?,?)", (scope, encode(settings)))
+
+    def has_synced(self, scope):
+        with self.transaction() as db:
+            return db.execute("SELECT 1 FROM syncs WHERE scope=?", (scope,)).fetchone() is not None
 
     def synchronize(self, scope, rows):
         with self.transaction() as db:
@@ -403,6 +461,12 @@ class Store:
             if expired:
                 report = _preflight_report("failed", PREFLIGHT_EXPIRED)
             approvals = json.loads(active["preflight_json"])["approved_attribute_pids"]
+            flag = report.get("guide_snapshot", {}).get("flag")
+            if type(flag) is bool:
+                db.execute("""INSERT INTO category_guides(scope,shop_id,cid,platform)
+                    SELECT p.scope,p.shop_id,CAST(json_extract(g.before_json,'$.cid') AS TEXT),?
+                    FROM products p JOIN generated_results g ON g.product_id=p.id WHERE p.id=?
+                    ON CONFLICT(scope,shop_id,cid) DO UPDATE SET platform=excluded.platform""", (flag, uid))
             status, data = _preflight_json(report, attempt_id, approvals)
             changed = db.execute("""
                 UPDATE generated_results SET preflight_status=?,preflight_started_at=NULL,preflight_json=?
@@ -479,7 +543,7 @@ class Store:
                        (updated, uid, row["raw_json"]))
 
     def finish_writeback(self, uid, attempt, status, message, *, applied_prices=None, saved_template=None,
-                         template_index=None, invalidate_preflight=False):
+                         invalidate_preflight=False):
         if status not in ("success", "failed", "unknown"):
             raise ValueError("无效的回传状态")
         updated_at = now()
@@ -490,6 +554,14 @@ class Store:
             """, (status, message, updated_at, uid, attempt))
             if changed.rowcount != 1:
                 raise ValueError("这次回传状态已更新，请刷新详情")
+            if status == "failed" and guide_rejection(message):
+                identity = db.execute("""
+                    SELECT p.scope,p.shop_id,CAST(json_extract(g.before_json,'$.cid') AS TEXT)
+                    FROM products p JOIN generated_results g ON g.product_id=p.id
+                    JOIN manual_writebacks w ON w.product_id=p.id AND w.generation_id=g.generation_id WHERE p.id=?
+                """, (uid,)).fetchone()
+                if identity:
+                    self._learn_guide_rejection(db, *identity)
             if invalidate_preflight and status == "failed":
                 current = db.execute("""
                     SELECT g.preflight_json,g.preflight_attempt FROM generated_results g
@@ -513,11 +585,6 @@ class Store:
                     ON CONFLICT (scope, shop_id, category_id) DO UPDATE SET
                         template_id=excluded.template_id, template_source=excluded.template_source
                 """, (category, template_id, source, uid))
-            if template_index is not None:
-                db.execute("""
-                    INSERT OR REPLACE INTO template_indexes (scope, data_json)
-                    SELECT scope, ? FROM products WHERE id=?
-                """, (encode(template_index), uid))
         return dict(status=status, message=message, updated_at=updated_at)
 
     def received(self, uid, job, raw, before, shop, draft, *, attribute_review=None, price_bases=None,

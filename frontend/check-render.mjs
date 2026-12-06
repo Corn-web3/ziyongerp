@@ -16,9 +16,12 @@ try {
   const items = ['generating', 'queued'].map(run_state => ({
     id: run_state, job_status: 'running', status: 'running', run_state,
   }))
-  const list = render(App, { initialData: { items } })
+  const list = render(App, { initialData: { items, mode: "live" } })
   assert.match(list, /生成中，2 件/)
   assert.match(list, /排队中，?1 件|排队中 1 件/)
+  assert.match(list, /未生成，0 件/)
+  assert.match(list, /AI 已完成，0 件/)
+  assert.match(list, /全部商品，2 件/)
   const current = render(App, { initialData: { items: [
     { id: 'new', listed: true, status: 'pending' },
     { id: 'done', listed: true, status: 'completed', has_generation: true },
@@ -30,7 +33,6 @@ try {
   assert.doesNotMatch(current, /已移出的草稿|历史商品/)
 
   const { default: ResultsPage } = await vite.ssrLoadModule('/src/ResultsPage.jsx')
-  const { default: MissingTemplates } = await vite.ssrLoadModule('/src/MissingTemplates.jsx')
   const products = Array.from({ length: 12 }, (_, i) => ({
     id: String(i + 1), title: '分页商品' + (i + 1), status: 'completed', has_generation: true,
   }))
@@ -44,13 +46,34 @@ try {
   assert.match(results, /aria-current="page"[^>]*>2</)
   assert.match(results, /分页商品11.*aria-pressed="true".*分页商品12/s)
   assert.doesNotMatch(results, /分页商品10/)
-  const categories = products.map(p => ({ cid: p.id, category_name: '分页类目' + p.id, products: [p] }))
-  const missing = render(MissingTemplates, { audit: { status: 'done', items: categories } })
-  assert.match(missing, /12 个类目.*aria-label="第 2 页".*分页类目10/s)
-  assert.doesNotMatch(missing, /分页类目11/)
+  // Three of the 47 successful drafts are rerunning, including one still queued.
+  const collection = Array.from({ length: 62 }, (_, i) => ({
+    id: String(i), title: '草稿' + i, status: i < 15 ? 'pending' : 'completed', has_generation: i >= 15,
+    ...(i >= 59 && { job_status: 'running', run_state: i === 61 ? 'queued' : 'generating' }),
+  }))
+  const renderCollection = search => {
+    globalThis.location = { search }
+    try { return render(App, { initialData: { items: collection } }) }
+    finally { delete globalThis.location }
+  }
+  const all = renderCollection('?tab=missing')
+  assert.equal(all.match(/role="tab"/g).length, 4)
+  assert.doesNotMatch(all, /缺少模板|检查缺项|tab-missing/)
+  assert.match(all, /aria-labelledby="tab-all".*商品列表<\/h2><span>62 件/s)
+  for (const label of ['未生成，15 件', '生成中，3 件（生成中 2 件，排队中 1 件）', 'AI 已完成，47 件', '全部商品，62 件']) {
+    assert.ok(all.includes(label), label)
+  }
+  assert.match(renderCollection('?status=pending'), /商品列表<\/h2><span>15 件/)
+  assert.match(renderCollection('?status=running'), /商品列表<\/h2><span>3 件.*草稿59.*草稿60.*草稿61/s)
+  assert.match(renderCollection('?status=queued'), /商品列表<\/h2><span>1 件.*草稿61/s)
+  assert.match(renderCollection('?status=completed'), /已完成商品<\/h2><span>47 件/)
+
+  const { default: TemplatePrompt } = await vite.ssrLoadModule('/src/TemplatePrompt.jsx')
+  const prompt = { product: collection[0], template: { cid: '3', category_name: '宠物窝' }, missing: true }
+  assert.match(render(TemplatePrompt, { prompt }), /缺少必填尺码表模板.*宠物窝.*去妙手创建模板/s)
 
   const { ImageSettingsProvider, SettingsForm } = await vite.ssrLoadModule('/src/ImageSettings.jsx')
-  const { default: ImageManager, SceneReviewDialog } = await vite.ssrLoadModule('/src/ImageManager.jsx')
+  const { default: ImageManager } = await vite.ssrLoadModule('/src/ImageManager.jsx')
   const { ImageViewer } = await vite.ssrLoadModule('/src/ResultGallery.jsx')
   const { imageGroups, imageLock, importPayload, moveImage, hasReference, imageFeedback } = await vite.ssrLoadModule('/src/imagePlan.js')
   const smart = { ready: true, settings: {
@@ -59,15 +82,16 @@ try {
   } }
   const stable = { ready: false, settings: { ...smart.settings, mode: 'stable' }, reason: '测试用未配置' }
   const settingView = render(SettingsForm, { config: smart })
-  assert.match(settingView, /独立图片工作流.*审核原图上限.*AI 场景图上限.*尺寸单位转英文.*保存设置/s)
+  assert.match(settingView, /独立图片工作流.*审核原图上限.*AI 场景图上限.*保留商品本身的印字.*中英文、序号和尺寸标注.*保存设置/s)
+  assert.doesNotMatch(settingView, /待复核|尺寸单位转英文|逐张确认|直接淘汰广告图/)
   assert.match(render(SettingsForm, { config: stable }), /disabled.*测试用未配置/)
   assert.match(render(App, { initialData: { items: [], image_settings: smart } }), /图片设置.*新版/)
   const photo = { id: '1', url: 'https://example.org/1.jpg', status: 'approved', verified: true,
     kind: '去字通过', original: 'https://example.org/base.jpg', category: 'product', score: 88 }
   const cards = [
     photo,
-    { ...photo, id: '2', url: 'https://example.org/2.jpg', category: 'scene', generated: true, manual: true, kind: 'AI 场景图' },
-    { ...photo, id: '3', status: 'review', kind: '待人工复核', can_approve: true },
+    { ...photo, id: '2', url: 'https://example.org/2.jpg', category: 'scene', generated: true, auto_verified: true, kind: 'AI 场景图' },
+    { ...photo, id: '3', status: 'review', kind: '待人工复核', can_approve: true, reason: '文字边界不清，需人工复核。' },
     { ...photo, id: '4', status: 'rejected', kind: '已淘汰', reason: '工厂宣传图' },
     { ...photo, id: '5', status: 'pending', kind: '未审核' },
   ]
@@ -77,7 +101,9 @@ try {
     children: createElement(ImageManager, { plan, product: sample, ...overrides }, '旧版数据'),
   })
   assert.match(gallery(smart), /上传并审核.*生成场景图.*还缺 4 张.*查看对比/s)
-  assert.match(gallery(smart), /设为首图.*备用图片.*加入主图.*待人工复核.*人工确认.*工厂宣传图.*未审核/s)
+  assert.match(gallery(smart), /设为首图.*备用图片.*加入主图.*未采用.*文字边界不清.*工厂宣传图.*未处理/s)
+  assert.doesNotMatch(gallery(smart), /人工复核|待复核|人工确认|对照审核场景图/)
+  assert.match(gallery(smart), /重新去字/)
   assert.match(gallery(smart, { draft: ['2', '1'] }), /保存选图.*AI 场景图.*去字通过/s)
   assert.doesNotMatch(gallery(stable), /仅重新处理图片|上传并审核|重新去字|替换主图/)
   assert.match(gallery(smart, { plan: null }), /仅重新处理图片.*旧版数据/s)
@@ -91,30 +117,28 @@ try {
   assert.deepEqual(moveImage(['1', '2', '3'], 1, -1), ['1', '2', '3'])
   assert.equal(hasReference(cards), true)
   assert.equal(hasReference([{ ...photo, verified: false }, { ...photo, category: 'detail' }, cards[1]]), false)
-  assert.match(imageFeedback(plan, 'approve', '2'), /备用图片/)
+  assert.match(imageFeedback(plan, 'generate', '2'), /备用图片/)
   assert.match(imageFeedback(plan, 'review', '4'), /工厂宣传图/)
-  const scene = { ...cards[1], manual: false, can_approve: true, status: 'review', kind: '待人工复核' }
+  const scene = { ...cards[1], auto_verified: false, can_approve: true, status: 'review', kind: '待人工复核' }
   const pendingScene = { items: [photo, scene], selected: ['1'] }
   const pendingView = gallery(smart, { plan: pendingScene })
-  assert.match(pendingView, /还缺 4 张.*1 张场景图待核对.*AI 场景图 · 待确认.*对照审核场景图/s)
-  assert.doesNotMatch(pendingView, /加入主图|替换主图|已人工核对/)
-  assert.match(gallery(smart), /AI 场景图.*已人工核对/s)
-  assert.doesNotMatch(gallery(smart, { plan: pendingScene, product: { ...sample, preflight: { status: 'running' } } }), /对照审核场景图/)
-  assert.doesNotMatch(gallery(smart, { plan: { ...pendingScene, items: [{ ...scene, verified: false }] } }), /对照审核场景图/)
+  assert.match(pendingView, /还缺 4 张.*未通过检查的图片已自动跳过.*未采用.*旧场景图/s)
+  assert.doesNotMatch(pendingView, /加入主图|替换主图|人工核对|人工复核|对照审核场景图|待确认/)
   assert.deepEqual(imageGroups(pendingScene, ['1', '2']).main.map(x => x.id), ['1'])
-  assert.equal(imageGroups({ items: [{ ...cards[1], manual: false }] }, ['2']).main.length, 0)
-  assert.match(imageFeedback(pendingScene, 'generate'), /对照参考图/)
-  assert.match(imageFeedback({ ...plan, items: [...cards, { ...scene, id: '6' }] }, 'generate', '2'), /对照参考图/)
-  assert.match(imageFeedback({ items: [{ ...scene, status: 'rejected' }] }, 'reject', scene.id), /已淘汰这张场景图/)
-  const decision = render(SceneReviewDialog, { item: scene })
-  assert.match(decision, /参考图.*AI 场景图.*底座.*孔洞.*配件.*checkbox" disabled="".*加入回传主图.*淘汰此图.*disabled="">确认使用/s)
-  assert.match(render(SceneReviewDialog, { item: scene, full: true }), /放入备用图片/)
-  for (const invalid of [{ verified: false }, { can_approve: false }, { status: 'rejected' }, { url: scene.original },
-    { category: 'product' }, { failed_candidate: scene.url }, { original: '' }]) {
-    assert.equal(render(SceneReviewDialog, { item: { ...scene, ...invalid } }), '')
+  assert.equal(imageGroups({ items: [cards[1]] }, ['2']).main.length, 1)
+  for (const invalid of [{ verified: false }, { auto_verified: false }, { manual: true }, { category: 'product' }]) {
+    assert.equal(imageGroups({ items: [{ ...cards[1], ...invalid }] }, ['2']).main.length, 0)
   }
-  assert.match(render(ResultContent, { product: sample, result: { image_plan: pendingScene, main_images: [photo] } }),
-    /还缺 4 张。请前往「图片」核对 1 张待确认的 AI 场景图。/)
+  for (const legacy of [{ category: 'dimensions' }, { kind: '尺寸已处理' }, { manual: true }, { kind: '人工确认' }]) {
+    const past = { ...photo, ...legacy }
+    assert.equal(imageGroups({ items: [past] }, ['1']).main.length, 0)
+    assert.equal(hasReference([past]), false)
+  }
+  assert.match(imageFeedback(pendingScene, 'generate'), /已跳过/)
+  assert.match(imageFeedback({ ...plan, selected: ['1', '2'] }, 'generate', '2'), /第 2 张主图/)
+  const shortView = render(ResultContent, { product: sample, result: { image_plan: pendingScene, main_images: [photo] } })
+  assert.match(shortView, /还缺 4 张。/)
+  assert.doesNotMatch(shortView, /待确认的 AI 场景图|逐张审核/)
   assert.deepEqual(importPayload(null, photo.url), { url: photo.url })
   assert.throws(() => importPayload(null, 'http://example.org/x'))
   assert.throws(() => importPayload(null, 'https://name:password@example.org/x'))
@@ -135,7 +159,8 @@ try {
   assert.doesNotMatch(writeback(null, { writeback: { status: 'success' } }), /开始预检/)
   const running = writeback({ status: 'running' })
   assert.match(running, /正在预检并尝试修复/)
-  assert.match(running, /逐款重新识图.*材积重量.*含妙手原值.*修复后自动复检/)
+  assert.match(running, /逐款重新识图.*包装尺寸和毛重.*修复后自动复检/)
+  assert.doesNotMatch(running, /材积重|体积重/)
   const quantity = writeback({ status: 'passed', preflight_id: 'q', approved_attribute_pids: [], patches: [
     { kind: 'quantity', label: 'SKU 双只装 · 售卖件数', value: '2 件', reason: '图中两只与规格一致' },
   ] })
@@ -143,6 +168,35 @@ try {
   assert.match(running, /aria-busy="true" disabled="">预检中…/)
   assert.doesNotMatch(running, /开始预检|重新检查/)
   const valid = { status: 'passed', preflight_id: 'id1', approved_attribute_pids: [] }
+  const { GuideForm, guidePayload } = await vite.ssrLoadModule('/src/GuideSettings.jsx')
+  const { preflightSnapshot } = await vite.ssrLoadModule('/src/preflight.js')
+  const guide = { shop_id: '19148391', cid: '12407', category: '床头柜', enforced: true, required: true,
+    marked: false, override: false, name: '', url: '', missing: true, source: 'missing' }
+  const settings = { categories: [guide, { ...guide, shop_id: '2', category: '另一店铺的类目' }] }
+  assert.match(list, /说明书设置/)
+  const guideSettings = render(GuideForm, { settings })
+  assert.match(guideSettings, /床头柜（12407） · 必填 · 未配置.*添加其他类目.*标记为必填.*妙手已确认.*PDF 链接.*说明书文件名.*保存设置/s)
+  assert.doesNotMatch(guideSettings, /另一店铺的类目/)
+  assert.match(render(GuideForm, { settings: { categories: [] } }), /手动填写店铺 ID.*末级类目 ID.*类目名称/s)
+  const binding = { ...guide, name: '本店说明书.PDF', url: 'https://example.org/files/guide.pdf?key=123', override: true }
+  assert.match(render(GuideForm, { settings: { categories: [binding] }, current: { ...guide,
+    draft_name: '原说明书.pdf', draft_url: 'https://example.org/draft.pdf' } }), /本店说明书.PDF.*使用草稿说明书 · 原说明书.pdf.*清除设置/s)
+  assert.deepEqual(guidePayload(binding), { shop_id: guide.shop_id, cid: guide.cid, category: guide.category,
+    name: binding.name, url: binding.url, marked: false, override: true })
+  assert.equal(guidePayload({ ...guide, marked: true, override: true }).override, false)
+  for (const url of ['', 'https://example.org/a.exe', 'http://example.org/a.pdf', 'https://user:secret@example.org/a.pdf']) {
+    assert.throws(() => guidePayload({ ...binding, url }))
+  }
+  assert.throws(() => guidePayload({ ...binding, name: '文档.txt' }))
+  const guideMissing = writeback(valid, { guide })
+  assert.match(guideMissing, /重新检查.*说明书 · 必填.*床头柜（12407）.*配置类目说明书.*缺少必填说明书/s)
+  assert.doesNotMatch(guideMissing, /回传预检通过/)
+  assert.match(writeback(null, { guide: { ...guide, required: null, missing: false } }), /是否必填待确认/)
+  assert.match(writeback(valid, { guide: { ...guide, required: false, source: 'draft', file_name: '旧.pdf', missing: false } }),
+    /说明书 · 非必填.*沿用妙手草稿的说明书 · 旧.pdf/s)
+  const chosen = { ...binding, source: 'configured', file_name: binding.name, missing: false }
+  assert.match(writeback(valid, { guide: chosen }), /覆盖草稿已有说明书 · 本店说明书.PDF/)
+  assert.notEqual(preflightSnapshot({ guide }), preflightSnapshot({ guide: chosen }))
   assert.match(writeback({ status: 'passed' }), /上次预检缺少版本或属性记录/)
   const changed = writeback({ ...valid, approved_attribute_pids: ['template:5'] })
   assert.match(changed, /勾选的属性与上次预检不一致/)
@@ -162,7 +216,11 @@ try {
   ] })
   assert.match(packaging, /<details open="">.*SKU 卫衣 · 包装高度.*5 cm → 3 cm.*AI 重新估算 · 按折叠后厚度估算/s)
   assert.match(packaging, /包装重估记录（2 轮）.*参考 4 张原图.*包装估值仍超限.*参考 6 张原图.*通过包装校验 1\/1 款/s)
-  const issue = 'SKU 生日帽材积重量 108.33 g，须小于毛重 100 g，请核对妙手原值。'
+  const oldShortage = '图片预检未通过，当前选中 3 张合格主图，还缺 2 张。请逐张审核或补充图片。'
+  const shortage = writeback({ status: 'review', message: oldShortage, issues: [oldShortage] })
+  assert.match(shortage, /图片预检未通过.*还缺 2 张/s)
+  assert.doesNotMatch(shortage, /逐张审核|预检发现待确认项/)
+  const issue = 'SKU 生日帽包装毛重 1 g 超出妙手允许范围 2–99999 g，请核实。'
   const review = writeback({ status: 'review', issues: [issue] }, { result: { ...result, sku_submission: { error: issue } } })
   assert.match(review, /预检发现待确认项/)
   assert.equal(review.split(issue).length, 2)

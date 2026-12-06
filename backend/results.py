@@ -1,6 +1,7 @@
 """Present workflow suggestions and verify explicitly acknowledged writes."""
 
 import json
+import re
 from decimal import Decimal, InvalidOperation
 from unicodedata import normalize
 from urllib.parse import urlparse
@@ -355,6 +356,12 @@ def generation_preview(result, before):
     for item in _list(result.get("review_questions")) + _list(result.get("conflicts")):
         if isinstance(item, dict):
             item = item.get("message") or item.get("reason") or item.get("description") or _text(item)
+        # The product flow queues raw picture tasks before the separate image pass.
+        # Its old counters are no longer work for the operator. Keep other conflicts.
+        if ("image_plan" in result and isinstance(item, str) and re.fullmatch(
+                r"(?:图片待逐张质检，共\s*\d+\s*项|本次最多审核\s*\d+\s*张，余下\s*\d+\s*项图片保留待办"
+                r"|有\s*\d+\s*项图片需人工复核，详情见对应图片的\s*image_report)[。.]?", item.strip())):
+            continue
         if isinstance(item, str) and item.strip() and item not in reviews:
             reviews.append(item)
 

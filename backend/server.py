@@ -102,11 +102,15 @@ def make_handler(app, dist, token_path, env_managed=False):
                     is_resolve = match and match.group(2) == "/resolve"
                     images = match and match.group(2) == "/images"
                     limit = 7 * 1024 * 1024 if images else 2 * 1024 * 1024 if is_resolve else 4096
+                    if path == "/api/guide-settings":
+                        limit = 16 * 1024
                     if not 0 <= size <= limit:
                         raise RequestError("请求体过大", 413)
                     body = json.loads(self.rfile.read(size)) if size else {}
                     if path == "/api/config/coze":
                         return self.reply(configure(body))
+                    if path == "/api/guide-settings":
+                        return self.reply(app.configure_guide(body))
                     if path == "/api/image-settings":
                         return self.reply(app.configure_images(body))
                     if images:
@@ -128,21 +132,15 @@ def make_handler(app, dist, token_path, env_managed=False):
                         return self.reply(app.run(uid, body) if body else app.run(uid), 202)
                     if path == "/api/template-audit/open":
                         return self.reply(app.open_editor(body))
-                    if path == "/api/template-audit":
-                        if (not isinstance(body, dict) or set(body) - {"refresh_all", "refresh_categories"}
-                                or any(type(v) is not bool for v in body.values())
-                                or (body.get("refresh_categories") and not body.get("refresh_all"))):
-                            raise RequestError("无效的模板检查选项。")
-                        if app.recheck_templates(**body) is False:
-                            return self.reply({"accepted": False, "up_to_date": True})
-                        return self.reply({"accepted": True}, 202)
-                    if body != {}:
-                        raise RequestError("此操作无需参数")
                     if path == "/api/sync":
+                        if body != {}:
+                            raise RequestError("此操作无需参数")
                         app.sync()
                         return self.reply({"accepted": True}, 202)
                 elif path == "/api/products":
                     return self.reply({**app.listing(), "coze_env_managed": env_managed})
+                elif path == "/api/guide-settings":
+                    return self.reply(app.guide_settings())
                 elif path == "/api/image-settings":
                     return self.reply(app.image_settings())
                 elif match and match.group(2) == "/original":

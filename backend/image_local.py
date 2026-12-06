@@ -348,3 +348,157 @@ def edit_image(data, inspection, *, translate=False, targets=None):
     if stream.tell()>MAX_BYTES:
         raise ValueError("无损候选图过大，需人工核对。")
     return stream.getvalue()
+
+
+def _caption_mask(rgb, row, cv, np):
+    """Use only a locally recognised line. Include its shadow, not a remote rectangle."""
+    h, w = rgb.shape[:2]
+    x, y, r, b = _rect(row, (w, h))
+    height = b-y
+    if height < 4 or r-x < 3 or height > h*.28:
+        raise ValueError("文字区域尺寸不适合局部去字。")
+    pad = max(3, min(20, round(height*.21)))
+    side = min(32, max(pad, round(height*.44)))
+    left, top = max(0, x-side), max(0, y-pad)
+    right, bottom = min(w, r+side), min(h, b+pad)
+    crop = rgb[top:bottom, left:right]
+    patch = rgb[y:b, x:r]
+    # Inspect the natural background around the letters. Inpainting a caption
+    # across fabric, stitching or other intricate detail can destroy the product.
+    gray = cv.cvtColor(crop, cv.COLOR_RGB2GRAY)
+    edges = np.maximum(np.abs(cv.Sobel(gray, cv.CV_16S, 1, 0)),
+                       np.abs(cv.Sobel(gray, cv.CV_16S, 0, 1)))
+    rim = np.concatenate((edges[:3].ravel(), edges[-3:].ravel(),
+                          edges[:, :3].ravel(), edges[:, -3:].ravel()))
+    frame = np.concatenate((crop[0], crop[-1], crop[:, 0], crop[:, -1]))
+    span = np.ptp(np.percentile(frame, [4, 96], axis=0), axis=0).max()
+    if (np.mean(rim > 55) > .26 or np.median(rim) > 22
+            or (span > 180 and np.mean(rim > 55) > .1)
+            or (np.max(np.std(patch, axis=(0, 1))) < 3
+                and np.max(np.abs(np.median(frame, axis=0) - np.median(patch, axis=(0, 1)))) < 12)):
+        raise ValueError("叠字覆盖复杂纹理，无法安全修复。")
+    # A dark object entering a bright heading must not be flattened along
+    # with the text. Limit such edits to the high-key glyph strokes.
+    if span > 155 and np.percentile(gray, 1) < 108:
+        white = np.min(crop, axis=2) > 246
+        if np.mean(white) < .05 or np.mean(white) > .6:
+            raise ValueError("文字与主体轮廓交叠，无法安全修复。")
+        radius = max(3, min(12, round(height*.1)))
+        return left, top, cv.dilate(white.astype("uint8")*255,
+                                    cv.getStructuringElement(cv.MORPH_ELLIPSE, (2*radius+1,)*2))
+    # Vision can omit a separated colour bullet at the start of a label.
+    # Extend only for a fully enclosed, saturated, circular component.
+    start = max(0, x-round(height*1.3))
+    if start < left:
+        gutter = rgb[top:bottom, start:x]
+        solid = (np.ptp(gutter, axis=2) > 145).astype("uint8")
+        contours, _ = cv.findContours(solid, cv.RETR_EXTERNAL, cv.CHAIN_APPROX_SIMPLE)
+        for contour in contours:
+            px, py, width, depth = cv.boundingRect(contour)
+            if (0 < px and 0 < py and py+depth < len(gutter) and px+width < x-start
+                    and .45*height < depth < height and .85 < width/depth < 1.15
+                    and .65 < cv.contourArea(contour)/(width*depth) < .86):
+                left = min(left, max(0, start+px-4))
+    return left, top, np.full((bottom-top, right-left), 255, "uint8")
+
+
+def _interpolate(rgb, mask, cv):
+    # Diffuse only within the caption. Never sample the product from far
+    # outside a smooth strip, which would create a shadow in the repaired area.
+    out = cv.inpaint(rgb, mask, 3, cv.INPAINT_NS)
+    for sigma in (8, 5, 3, 2):
+        soft = cv.GaussianBlur(out, (0, 0), sigma)
+        cv.copyTo(soft, mask, out)
+    return out
+
+
+def edit_overlays(data, inspection, erase_rows, protected_rows):
+    """Erase classified overlays only. Both lists must partition this image's OCR rows."""
+    try:
+        import cv2 as cv
+        import numpy as np
+        from PIL import Image
+    except ImportError as exc:
+        raise ValueError("本机缺少局部去字组件。") from exc
+    if inspection.get("digest") != sha256(data).hexdigest():
+        raise ValueError("文字定位与原图不一致。")
+    rows = inspection.get("regions")
+    if (not isinstance(rows, list) or not isinstance(erase_rows, (list, tuple))
+            or not isinstance(protected_rows, (list, tuple)) or not erase_rows or len(rows) > 48
+            or len(erase_rows)+len(protected_rows) != len(rows)):
+        raise ValueError("没有完整的文字分类结果。")
+    remaining = rows.copy()
+    for row in [*erase_rows, *protected_rows]:
+        if row not in remaining:
+            raise ValueError("文字分类与本机识别位置不一致。")
+        remaining.remove(row)
+    image = _open(data)
+    if image.width * image.height > 12_000_000 or image.mode != "RGB":
+        raise ValueError("图片过大或包含透明图层，已跳过。")
+    rgb = np.asarray(image)
+    mask = np.zeros(rgb.shape[:2], "uint8")
+    for row in erase_rows:
+        x, y, m = _caption_mask(rgb, row, cv, np)
+        mask[y:y+m.shape[0], x:x+m.shape[1]] |= m
+    for row in protected_rows:
+        x, y, r, b = _rect(row, image.size)
+        pad = max(4, (b-y)//3)
+        if np.any(mask[max(0, y-pad):b+pad, max(0, x-pad):r+pad]):
+            raise ValueError("叠字与实物印字保护区重叠，已跳过。")
+    if not 0 < np.count_nonzero(mask) < mask.size*.24:
+        raise ValueError("叠字范围过大或为空，已跳过。")
+    output = _interpolate(rgb, mask, cv)
+    stream = BytesIO()
+    Image.fromarray(output).save(stream, format="PNG", compress_level=3)
+    if stream.tell() > MAX_BYTES:
+        raise ValueError("无损候选图过大，已跳过。")
+    return stream.getvalue()
+
+
+def has_diagonal_overlay(data, protected_rows=()):
+    """Detect a faint line of repeated glyph strokes missed by upright OCR.
+
+    Only a rejection signal. Never use inferred watermark locations for editing.
+    """
+    try:
+        import cv2 as cv
+        import numpy as np
+    except ImportError as exc:
+        raise ValueError("本机缺少水印检测组件。") from exc
+    img = _open(data).convert("L")
+    w, h = [max(1, round(v*900/max(img.size))) for v in img.size]
+    gray = cv.resize(np.asarray(img), (w, h), interpolation=cv.INTER_AREA)
+    smooth = cv.GaussianBlur(gray.astype(np.float32), (0, 0), 1.6)
+    delta = smooth - cv.GaussianBlur(smooth, (0, 0), 10)
+    kernel = np.ones((15, 15), "uint8")
+    contrast = cv.dilate(smooth, kernel) - cv.erode(smooth, kernel)
+    # Suppress fur, stitching, labels and other high-contrast physical features.
+    weak = contrast < 14
+    for row in protected_rows:
+        x, y, right, bottom = _rect(row, (w, h))
+        pad = max(8, (bottom-y)//3)
+        weak[max(0, y-pad):bottom+pad, max(0, x-pad):right+pad] = False
+    strokes = ((delta > 1.05) & weak).astype("uint8") * 255
+    if np.count_nonzero(strokes) < 1200:
+        return False
+    # A watermark has repeated vertical strokes along a long, narrow band.
+    # Compare row density with adjacent bands to exclude general texture.
+    side = int(np.ceil(np.hypot(w, h)))
+    for angle in (30, -30, 45, -45):
+        matrix = cv.getRotationMatrix2D((w/2, h/2), angle, 1)
+        matrix[:, 2] += ((side-w)/2, (side-h)/2)
+        rotated = cv.warpAffine(strokes, matrix, (side, side))
+        mask = cv.morphologyEx((rotated > 128).astype("uint8"), cv.MORPH_OPEN,
+                               np.ones((3, 3), "uint8"))
+        starts = (mask[:, 1:] > mask[:, :-1]).astype(np.float32)
+        for height in (38, 55, 70):
+            hits = cv.boxFilter(starts, -1, (7*height, height), normalize=False,
+                                borderType=cv.BORDER_CONSTANT) / height
+            _, peak, _, (x, y) = cv.minMaxLoc(hits)
+            if peak < 11.5:
+                continue
+            above = hits[max(0, y-height), x]
+            below = hits[min(side-1, y+height), x]
+            if above + below < .85 * peak:
+                return True
+    return False

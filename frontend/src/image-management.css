@@ -22,16 +22,6 @@
 .image-modal .action-product { display: flex; align-items: center; gap: 12px; margin-bottom: 12px; color: var(--muted); overflow-wrap: anywhere; }
 .action-product .picture-frame { width: 34%; flex: none; }
 .template-prompt.image-modal footer { margin-top: 16px; }
-.template-prompt.image-modal.scene-review { width: min(960px, calc(100vw - 24px)); }
-.scene-pair { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; margin-bottom: 14px; }
-.scene-pair figcaption { margin-bottom: 6px; font-weight: 600; }
-.scene-pair .picture-frame { height: min(52dvh, 43vw, 450px); aspect-ratio: auto; cursor: zoom-in; }
-.scene-pair img { min-height: 0; max-height: min(52dvh, 43vw, 450px); }
-.image-modal .scene-confirm { display: flex; align-items: baseline; gap: 9px; margin: 12px 0 4px; font-weight: 600; }
-.image-modal .scene-confirm input { flex-shrink: 0; }
-.template-prompt.scene-review footer { flex-wrap: wrap; align-items: center; gap: 8px 16px; }
-.scene-review footer .reject-scene { margin-right: auto; color: #993c26; }
-.run-btn.review-scene { margin-top: 5px; width: 100%; white-space: normal; }
 .image-manager { container-type: inline-size; min-width: 0; }
 .image-tools, .image-tools > div, .image-counts, .managed-label, .managed-actions, .image-save-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 5px 12px; }
 .image-tools, .managed-label { justify-content: space-between; }
@@ -53,7 +43,6 @@
 .managed-label { margin: 7px 0 3px; color: var(--muted); }
 .managed-label strong { font-weight: 600; color: var(--green); }
 .rejected .managed-label strong { color: #993c26; }
-.review .managed-label strong { color: #8c5218; }
 .pending .managed-label strong { color: var(--muted); }
 .managed-actions { gap: 0 10px; min-height: 24px; color: var(--muted); }
 .managed-actions .text-btn { padding: 4px 0; }
@@ -78,9 +67,6 @@
   .managed-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px 9px; }
 }
 @media (max-width: 560px) {
-  .scene-pair { gap: 8px; }
-  .template-prompt.scene-review footer { gap: 8px; }
-  .scene-review footer .text-btn { padding: 3px 0; }
   .bar-inner:has(.image-settings-entry) { flex-wrap: wrap; padding: 9px 0; gap: 5px; }
   .header-tools:has(.image-settings-entry) { width: 100%; justify-content: space-between; gap: 6px; }
   .image-limits { grid-template-columns: 1fr; }

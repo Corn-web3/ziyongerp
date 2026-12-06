@@ -3,7 +3,7 @@ import { api, displayValue } from './ui'
 import ResultGallery, { FailedEdits } from './ResultGallery'
 import WritebackPanel from './WritebackPanel'
 import ImageManager from './ImageManager'
-import { needsSceneReview, target } from './imagePlan'
+import { target } from './imagePlan'
 import AttributeReview from './AttributeReview'
 import './result-content.css'
 
@@ -135,10 +135,8 @@ function ResultRevision({ result, raw, product, onReload, onSaved, feedback }) {
   const required = attributes?.filter(row => row.required && row.status !== 'inactive') ?? historical?.rows
   const failedEdits = images.filter(image => image.erase_failure)
   const originalCount = previewImages.filter(image => image.kind === '补充原图').length
-  const waitingScenes = Array.isArray(result.image_plan?.items) ? result.image_plan.items.filter(needsSceneReview).length : 0
   const imageShortfall = previewImages.length < target && product?.has_generation
-    ? `回传需要 ${target} 张主图，当前有 ${previewImages.length} 张，还缺 ${target - previewImages.length} 张。` +
-      (waitingScenes ? `请前往「图片」核对 ${waitingScenes} 张待确认的 AI 场景图。` : '') : ''
+    ? `回传需要 ${target} 张主图，当前有 ${previewImages.length} 张，还缺 ${target - previewImages.length} 张。` : ''
   const counts = {
     titles: titles.length,
     images: previewImages.length,

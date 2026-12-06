@@ -39,6 +39,17 @@ class ServerTests(unittest.TestCase):
         head, result = bytes(sock.sent).split(b"\r\n\r\n", 1)
         return int(head.split()[1]), json.loads(result)
 
+    def test_guide_settings_use_local_json_api(self):
+        settings = {"shops": [], "categories": []}
+        self.app.guide_settings = Mock(return_value=settings)
+        self.app.configure_guide = Mock(return_value=settings)
+        path = "/api/guide-settings"
+        self.assertEqual(self.request("GET", path), (200, settings))
+        body = dict(shop_id="1", cid="3", name="说明书.pdf", url="https://example.org/manual.pdf")
+        self.assertEqual(self.request("POST", path, body, origin="https://example.org")[0], 403)
+        self.assertEqual(self.request("POST", path, body), (200, settings))
+        self.app.configure_guide.assert_called_once_with(body)
+
     def test_token_is_write_only_persistent_and_replaceable(self):
         for value in ("first-test-token", "second-test-token"):
             status, result = self.request("POST", "/api/config/coze", {"token": value})
@@ -58,18 +69,11 @@ class ServerTests(unittest.TestCase):
                                       origin="https://example.org")[0], 403)
         self.assertFalse(self.token_path.exists())
 
-    def test_template_actions_require_local_posts(self):
-        self.app.recheck_templates = Mock()
+    def test_batch_template_audit_is_removed_and_editor_requires_local_post(self):
         self.app.open_editor = Mock(return_value={"opened": True, "selected": True})
         path = "/api/template-audit"
-        self.assertEqual(self.request("POST", path, {"cid": "1"})[0], 400)
-        self.assertEqual(self.request("POST", path, {}), (202, {"accepted": True}))
-        self.app.recheck_templates.assert_called_once_with()
-        for bad in ({"refresh_categories": True}, {"refresh_all": 1}, {"refresh_all": "false"}, []):
-            self.assertEqual(self.request("POST", path, bad)[0], 400)
-        options = {"refresh_all": True, "refresh_categories": True}
-        self.assertEqual(self.request("POST", path, options)[0], 202)
-        self.app.recheck_templates.assert_called_with(**options)
+        for body in ({}, {"refresh_all": True}):
+            self.assertEqual(self.request("POST", path, body)[0], 404)
         body = {"cid": "40284"}
         self.assertEqual(self.request("GET", path + "/open")[0], 404)
         self.assertEqual(self.request("POST", path + "/open", body, origin="https://example.org")[0], 403)
@@ -109,13 +113,10 @@ class ServerTests(unittest.TestCase):
     def test_conflicting_requests_and_browser_failure_have_distinct_responses(self):
         from backend.workbench import RequestError
         path = "/api/template-audit"
-        self.app.recheck_templates = Mock(return_value=False)
-        self.assertEqual(self.request("POST", path, {}), (200, {"accepted": False, "up_to_date": True}))
         conflict = RequestError("请稍后再试", 409)
-        self.app.recheck_templates.side_effect = conflict
         self.app.sync = Mock(side_effect=conflict)
         self.app.open_editor = Mock(side_effect=conflict)
-        for route, body in ((path, {"refresh_all": True}), ("/api/sync", {}), (path + "/open", {"cid": "1"})):
+        for route, body in (("/api/sync", {}), (path + "/open", {"cid": "1"})):
             self.assertEqual(self.request("POST", route, body), (409, {"error": "请稍后再试"}))
         self.app.open_editor.side_effect = RequestError("无法打开", 502, code="template_editor_unavailable")
         self.assertEqual(self.request("POST", path + "/open", {"cid": "1"}),

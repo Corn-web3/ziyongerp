@@ -2,54 +2,16 @@ import React, { useRef, useState } from 'react'
 import { api, Icon } from './ui'
 import { ImageViewer, Picture } from './ResultGallery'
 import { ImageModal, useImageSettings } from './ImageSettings'
-import { imageGroups, imageLock, imageFeedback, hasReference as hasSceneReference, importPayload, moveImage, needsSceneReview, target } from './imagePlan'
+import { imageGroups, imageLock, imageFeedback, hasReference as hasSceneReference, importPayload, moveImage, target } from './imagePlan'
 
 const categories = { product: '商品图', scene: '场景图', detail: '细节图', dimensions: '尺寸图', ad: '广告图' }
-const groups = { main: '回传主图', spare: '备用图片', review: '待人工复核', rejected: '已淘汰', pending: '未审核' }
+const groups = { main: '回传主图', spare: '备用图片', rejected: '未采用', pending: '未处理' }
 const commands = {
   process: '仅重新处理图片', generate: '生成场景图', review: '重新审核', edit: '重新去字',
-  select: '保存选图', approve: '人工确认', reject: '淘汰场景图', upload: '上传并审核',
+  select: '保存选图', upload: '上传并审核',
 }
 const http = url => typeof url === 'string' && /^https?:\/\//i.test(url)
 const displayUrl = item => item.generated && http(item.failed_candidate) ? item.failed_candidate : item.url || item.original
-
-export function SceneReviewDialog({ item, full, onCancel, onSubmit, busy }) {
-  const [loaded, setLoaded] = useState({})
-  const [checked, setChecked] = useState(false)
-  const ready = loaded.original && loaded.url
-  const failed = loaded.original === false || loaded.url === false
-  const mark = (key, value) => setLoaded(old => ({ ...old, [key]: value }))
-  if (!needsSceneReview(item)) return null
-  return <ImageModal title="核对 AI 场景图" className="scene-review" onClose={onCancel} busy={busy}>
-    <div className="scene-pair">
-      {['original', 'url'].map(key => {
-        const label = key === 'original' ? '参考图' : 'AI 场景图'
-        return <figure key={key}>
-          <figcaption>{label}</figcaption>
-          <a className="picture-frame" href={item[key]} target="_blank" rel="noopener noreferrer">
-            <img src={item[key]} alt={label} referrerPolicy="no-referrer"
-              onLoad={() => mark(key, true)} onError={() => mark(key, false)} />
-          </a>
-        </figure>
-      })}
-    </div>
-    {failed ? <p className="notice warn" role="alert">图片加载失败，暂时无法确认。请关闭后重新打开，或重新生成场景图。</p>
-      : <p>点击图片可查看大图。请核对轮廓、底座、孔洞、配件数量和颜色。商品有改动或画面有残字时，请淘汰这张图。</p>}
-    <label className="scene-confirm">
-      <input type="checkbox" disabled={busy || !ready} checked={checked}
-        onChange={event => setChecked(event.target.checked)} />
-      <span>我已逐项核对，商品与参考图一致，画面无多余文字。</span>
-    </label>
-    <p className="muted">{full ? '确认后将放入备用图片。' : '确认后将加入回传主图。'}更新后需重新预检。</p>
-    <footer>
-      <button type="button" className="text-btn" disabled={busy} onClick={onCancel}>稍后核对</button>
-      <button type="button" className="text-btn reject-scene" disabled={busy}
-        onClick={() => onSubmit('reject', { id: item.id })}>淘汰此图</button>
-      <button type="button" className="sync-btn" disabled={busy || !ready || !checked}
-        onClick={() => onSubmit('approve', { id: item.id })}>确认使用</button>
-    </footer>
-  </ImageModal>
-}
 
 function ActionDialog({ action, item, onCancel, onSubmit, busy, error }) {
   const [file, setFile] = useState(null)
@@ -87,12 +49,11 @@ function ActionDialog({ action, item, onCancel, onSubmit, busy, error }) {
         </label>
         <p className="muted">图片会发送到扣子处理。审核通过后才能选用。</p>
       </div>}
-      {action === 'approve' && <p>确认已核对原图，商品与规格一致，且没有待清理的促销字、广告或水印。主图不足时会自动选用这张图。</p>}
       {action === 'process' && <p>将从原始商品资料重新筛选图片。已上传的图片、手动选图及生成的场景图将被替换，标题、属性和 SKU 等资料保持不变。</p>}
-      {action === 'generate' && <p>将用审核通过的实拍图作为参考，生成并检查一张场景图。{item?.manual && '已确认的场景图会保留。'}生成后仍需逐张核对，确认后才能选用。</p>}
+      {action === 'generate' && <p>将参考合格实拍图生成一张场景图。系统自动检查商品细节和文字，只选用通过检查的图片。</p>}
       {action === 'review' && <p>将重新审核{item.status === 'approved' && item.url !== item.original ? '当前修图' : '原图'}，保留其他商品资料。</p>}
-      {action === 'edit' && <p>将从原图局部处理文字并复检，保留其他商品资料。</p>}
-      <p className="muted">{action !== 'approve' && '本次操作会消耗扣子额度。'}更新图片后需重新预检，不会直接回传妙手。</p>
+      {action === 'edit' && <p>将自动去除中英文叠字和后加的尺寸标注，保留商品本身的印字。无法安全处理时会跳过这张图。</p>}
+      <p className="muted">本次操作会消耗扣子额度。更新图片后会重新预检，不会直接回传妙手。</p>
       {(issue || error) && <p role="alert" className="notice warn">{issue || error}</p>}
       <footer><button type="button" className="text-btn" disabled={locked} onClick={onCancel}>取消</button>
         <button className="sync-btn" disabled={locked}>{locked ? '处理中…' : label}</button></footer>
@@ -106,7 +67,6 @@ function ImageCard({ item, index, group, count, disabled, busy, onAction, onSele
   const [hover, setHover] = useState(false)
   const compare = item.failed_candidate || item.url
   const label = categories[item.category] || item.role || '商品图'
-  const sceneReview = group === 'review' && needsSceneReview(item)
   return <article className={'managed-card ' + group + (hover ? ' drop-target' : '')}
     draggable={main && !disabled}
     onDragStart={e => {
@@ -131,9 +91,8 @@ function ImageCard({ item, index, group, count, disabled, busy, onAction, onSele
       <span className="picture-frame"><Picture key={item.url} item={{ url: displayUrl(item), label }} /></span>
       {main && <span className="managed-order">{index + 1}</span>}
     </button>
-    <div className="managed-label"><strong>{sceneReview ? 'AI 场景图 · 待确认' : item.kind}</strong>
-      {item.generated && item.manual && item.status === 'approved' && <span>已人工核对</span>}
-      {Number.isFinite(item.score) && item.status === 'approved' && !item.manual && !item.generated && <span>{item.score} 分</span>}</div>
+    <div className="managed-label"><strong>{item.kind}</strong>
+      {Number.isFinite(item.score) && item.status === 'approved' && !item.generated && <span>{item.score} 分</span>}</div>
     <div className="managed-actions">
       <span>{label}</span>
       {http(item.original) && http(compare) && item.original !== compare &&
@@ -156,8 +115,6 @@ function ImageCard({ item, index, group, count, disabled, busy, onAction, onSele
       </select>}
     </div>}
     {!main && !spare && item.reason && <p className="managed-reason">{item.reason}</p>}
-    {sceneReview && !disabled && <button className="run-btn review-scene" type="button" disabled={busy}
-      onClick={() => onAction('sceneReview', item)}>对照审核场景图</button>}
     {((!disabled && (!item.generated || hasReference)) || ((main || spare) && item.reason)) && <details>
       <summary>{disabled ? '审核说明' : '单张处理'}</summary>
       {(main || spare) && item.reason && <p className="managed-reason">{item.reason}</p>}
@@ -166,7 +123,6 @@ function ImageCard({ item, index, group, count, disabled, busy, onAction, onSele
           : <>
             <button className="text-btn" disabled={busy} onClick={() => onAction('review', item)}>{group === 'pending' ? '审核原图' : '重新审核'}</button>
             <button className="text-btn" disabled={busy} onClick={() => onAction('edit', item)}>重新去字</button>
-            {group === 'review' && item.can_approve && <button className="text-btn" disabled={busy} onClick={() => onAction('approve', item)}>人工确认</button>}
           </>}
       </div>}
     </details>}
@@ -186,7 +142,6 @@ export default function ImageManager({ plan, product, onSaved, onReload, draft, 
     plan.items.some(item => !item?.id || !http(item.url || item.original)))
   const buckets = plan && !malformed && imageGroups(plan, draft || plan.selected)
   const ids = buckets ? buckets.main.map(item => item.id) : []
-  const waitingScenes = buckets ? buckets.review.filter(needsSceneReview).length : 0
   const hasReference = plan && !malformed && hasSceneReference(plan.items)
   const stats = plan?.stats || {}
   function request(action, item) {
@@ -251,7 +206,7 @@ export default function ImageManager({ plan, product, onSaved, onReload, draft, 
       <button type="button" className="text-btn" onClick={config.open}>图片设置</button>
     </div>}
     {config && !busy && <p className="image-helper">{lock || (!smart ? '在图片设置中启用新版后，可以单独处理图片。' : !plan
-      ? '保留标题、属性和规格，仅用新版重新筛选这件商品的图片。' : '拖动主图可以排序。点击图片放大，展开单张处理可重审或修图。')}</p>}
+      ? '保留标题、属性和规格，仅用新版重新筛选这件商品的图片。' : '系统自动去除后加文字，保留商品本身的印字。拖动主图可调整顺序。')}</p>}
     {busy && <p className="notice" role="status"><Icon name="sync" className="spin" size={15} />正在{busy === 'process' ? '重新处理图片' : commands[busy]}，完成后会更新预览。可先查看其他商品。</p>}
     {feedback && !busy && !draft && !error && <p role="status" className="notice">{feedback}</p>}
     {error && !prompt && <p className="notice warn" role="alert">{error}</p>}
@@ -259,13 +214,13 @@ export default function ImageManager({ plan, product, onSaved, onReload, draft, 
     {malformed && <p role="alert" className="notice warn">图片审核记录不完整，请重新处理图片。</p>}
     {plan && !malformed && <>
       <div className="image-counts"><span>本次审核 <b>{stats.reviewed ?? 0}</b></span>
-        {stats.cached > 0 && <span>复用已审核图片 <b>{stats.cached}</b></span>}<span>修图 <b>{stats.edited ?? 0}</b></span>
-        <span>AI 生成 <b>{stats.generated ?? 0}</b></span><span>待复核 <b>{buckets.review.length}</b></span>
-        <span>已淘汰 <b>{buckets.rejected.length}</b></span></div>
+        {stats.cached > 0 && <span>复用已审核图片 <b>{stats.cached}</b></span>}<span>尝试修图 <b>{stats.edited ?? 0}</b></span>
+        <span>AI 生成 <b>{stats.generated ?? 0}</b></span>
+        <span>未采用 <b>{buckets.rejected.length}</b></span></div>
       {(plan.error || plan.message) && !busy && product.job_status !== 'running' && <p className="notice warn">{plan.error || plan.message}</p>}
-      {buckets.main.length < target && <p className="notice warn" role="status">还缺 {target - buckets.main.length} 张合格主图，暂停回传。
-        {waitingScenes > 0 ? `有 ${waitingScenes} 张场景图待核对，请到「待人工复核」逐张查看。`
-          : !hasReference && smart && '需要先有审核通过的商品主图或场景图才能生成场景图。'}</p>}
+      {buckets.main.length < target && <p className="notice warn" role="status">
+        {draft ? '调整后' : '当前'}还缺 {target - buckets.main.length} 张合格主图，暂停回传。
+        {!draft && buckets.rejected.length > 0 && '未通过检查的图片已自动跳过。'}</p>}
       {draft && <div className="image-save-bar"><strong>选图尚未保存</strong>
         <button className="text-btn" disabled={!!busy} onClick={() => { setDraft(null); setError('') }}>撤销调整</button>
         <button className="sync-btn" disabled={disabled} onClick={() => save('select', { ids })}>
@@ -275,15 +230,13 @@ export default function ImageManager({ plan, product, onSaved, onReload, draft, 
         <h3>回传主图 <small className="section-count">{buckets.main.length} / {target}</small></h3>
         {groupCards('main')}
       </section>
-      {['spare', 'review', 'rejected', 'pending'].map(group => buckets[group].length > 0 &&
-        <details key={group} className="image-bucket" open={['spare', 'review'].includes(group) || undefined}>
+      {['spare', 'rejected', 'pending'].map(group => buckets[group].length > 0 &&
+        <details key={group} className="image-bucket" open={group === 'spare' || undefined}>
           <summary>{groups[group]} <small className="section-count">{buckets[group].length} 张</small></summary>
           {groupCards(group)}
         </details>)}
     </>}
     {viewer && <ImageViewer {...viewer} onClose={() => setViewer(null)} />}
-    {prompt?.action === 'sceneReview'
-      ? <SceneReviewDialog item={prompt.item} busy={!!busy} full={ids.length >= target} onSubmit={save} onCancel={() => setPrompt(null)} />
-      : prompt && <ActionDialog {...prompt} busy={busy} error={error} onSubmit={save} onCancel={() => { setError(''); setPrompt(null) }} />}
+    {prompt && <ActionDialog {...prompt} busy={busy} error={error} onSubmit={save} onCancel={() => { setError(''); setPrompt(null) }} />}
   </div>
 }
