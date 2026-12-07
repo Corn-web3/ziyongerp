@@ -51,11 +51,13 @@ class ManualWritebackStoreTests(unittest.TestCase):
         row = self.store.get(self.uid, self.scope)
         self.assertIsNone(self.store.resolve(row, status="running", job="conflicting-resolution"))
         receipt = self.store.finish_writeback(self.uid, sends[0], "success", "已保存")
+        self.assertEqual(self.store.listing(self.scope)[0][0]["writeback_status"], "success")
         attempt, current = self.claim_write()
         self.assertIsNone(attempt)
         self.assertEqual(current["writeback"], receipt)
         self.generate("second")
         self.assertIsNone(self.store.get(self.uid, self.scope)["writeback"])
+        self.assertEqual(self.store.listing(self.scope)[0][0]["writeback_status"], "")
         with self.assertRaises(ValueError):
             self.store.claim_writeback(self.uid, self.scope, generation_id="first")
         self.assertIsNotNone(self.claim_write()[0])

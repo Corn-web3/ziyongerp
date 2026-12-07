@@ -19,7 +19,7 @@ from .image_vision import ImageVisionError
 from .results import MAIN_IMAGE_COUNT, _draft_image_sources, _list, _mapping, _original_url
 
 DEFAULT_SETTINGS = {
-    "mode": "stable",
+    "mode": "smart",
     "review_limit": 15,
     "edit_limit": 12,
     "scene_limit": 2,
@@ -93,7 +93,8 @@ def validate_settings(settings):
         raise ValueError("图片处理设置包含未知字段。")
     values = {**DEFAULT_SETTINGS, **{k: v for k, v in settings.items() if k in DEFAULT_SETTINGS}}
     if values["mode"] not in ("stable", "smart"):
-        raise ValueError("请选择稳定版或新版图片处理。")
+        raise ValueError("图片处理模式设置无效。")
+    values["mode"] = "smart"
     for key, (low, high) in _LIMITS.items():
         if type(values[key]) is not int or not low <= values[key] <= high:
             raise ValueError(f"图片设置 {key} 应为 {low} 至 {high} 的整数。")

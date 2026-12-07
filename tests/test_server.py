@@ -187,3 +187,28 @@ class ServerTests(unittest.TestCase):
         self.app.writeback.side_effect = RequestError(receipt["message"], 502, receipt)
         self.assertEqual(self.request("POST", path, body), (502, {"error": receipt["message"], "writeback": receipt}))
         self.app.writeback.assert_called_with(uid, body)
+
+    def test_miaoshou_account_routes_are_local_json_only(self):
+        aid = "c" * 32
+        state = {"active_id": aid, "configured": True, "can_switch": True, "busy_reason": "", "accounts": []}
+        self.app.miaoshou_accounts_state = Mock(return_value=state)
+        self.app.create_miaoshou_account = Mock(return_value=state)
+        self.app.update_miaoshou_account = Mock(return_value=state)
+        self.app.activate_miaoshou_account = Mock(return_value=state)
+        self.app.delete_miaoshou_account = Mock(return_value=state)
+        self.app.test_miaoshou_account = Mock(return_value={"ok": True, "total": 2, "message": "连接成功"})
+        self.assertEqual(self.request("GET", "/api/miaoshou/accounts"), (200, state))
+        body = {"name": "二号账号", "app_key": "k2", "app_secret": "s2", "activate": True}
+        self.assertEqual(self.request("POST", "/api/miaoshou/accounts", body, origin="https://example.org")[0], 403)
+        self.assertEqual(self.request("POST", "/api/miaoshou/accounts", body), (200, state))
+        self.app.create_miaoshou_account.assert_called_once_with(body)
+        self.assertEqual(self.request("POST", "/api/miaoshou/accounts/test", {"app_key": "k2", "app_secret": "s2"}),
+                         (200, {"ok": True, "total": 2, "message": "连接成功"}))
+        self.assertEqual(self.request("POST", f"/api/miaoshou/accounts/{aid}", {"name": "改名"}), (200, state))
+        self.app.update_miaoshou_account.assert_called_once_with(aid, {"name": "改名"})
+        self.assertEqual(self.request("POST", f"/api/miaoshou/accounts/{aid}/activate", {"extra": 1})[0], 400)
+        self.assertEqual(self.request("POST", f"/api/miaoshou/accounts/{aid}/activate", {}), (200, state))
+        self.app.activate_miaoshou_account.assert_called_once_with(aid)
+        self.assertEqual(self.request("POST", f"/api/miaoshou/accounts/{aid}/delete", {"extra": 1})[0], 400)
+        self.assertEqual(self.request("POST", f"/api/miaoshou/accounts/{aid}/delete", {}), (200, state))
+        self.app.delete_miaoshou_account.assert_called_once_with(aid)

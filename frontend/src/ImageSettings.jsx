@@ -37,15 +37,14 @@ export function SettingsForm({ config, onClose, onSaved }) {
   const [values, setValues] = useState(config.settings)
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState('')
-  const smart = values.mode === 'smart'
   const update = (name, value) => setValues(old => ({ ...old, [name]: value }))
   async function save(e) {
     e.preventDefault()
-    if (saving || (smart && !config.ready)) return
+    if (saving || !config.ready) return
     setSaving(true)
     setError('')
     try {
-      const reply = await api('/api/image-settings', 'POST', undefined, smart ? values : { mode: 'stable' })
+      const reply = await api('/api/image-settings', 'POST', undefined, { ...values, mode: 'smart' })
       if (!reply.settings) throw new Error('未收到新设置，请刷新核对。')
       onSaved(reply)
     } catch (err) {
@@ -55,28 +54,21 @@ export function SettingsForm({ config, onClose, onSaved }) {
   }
   return <ImageModal title="图片处理设置" onClose={onClose} busy={saving}>
     <form onSubmit={save}>
-      <fieldset disabled={saving} className="image-versions">
-        <legend>工作流版本</legend>
-        <label><input type="radio" name="mode" checked={!smart} onChange={() => update('mode', 'stable')} />
-          <span><strong>稳定版</strong>沿用商品工作流，候选图不足时用原图补齐，可能含未审核的图片。</span></label>
-        <label><input type="radio" name="mode" checked={smart} disabled={!config.ready} onChange={() => update('mode', 'smart')} />
-          <span><strong>新版 · 自动去中文选图</strong>优先选无中文原图，缺额调用 AI 图像编辑去除中文，自动凑齐 5 张合规主图。</span></label>
-      </fieldset>
       {!config.ready && <p className="notice warn">{config.reason || '请先配置图像编辑工作流与视觉模型。'}</p>}
-      {smart && <fieldset className="image-rules" disabled={saving}>
-        <legend>每件商品的自动处理预算</legend>
+      <fieldset className="image-rules" disabled={saving || !config.ready}>
+        <legend>每件商品的自动去中文与选图预算</legend>
         <div className="image-limits">{limits.map(([name, label, min, max]) =>
           <label key={name}>{label}<span><input type="number" required step="1" min={min} max={max}
             value={values[name]} onChange={e => update(name, e.target.value === '' ? '' : e.target.valueAsNumber)} />
             {name === 'retries' ? '次' : '张'}</span></label>)}</div>
         <div className="image-options">{options.map(([name, label]) =>
           <label key={name}><input type="checkbox" checked={values[name]} onChange={e => update(name, e.target.checked)} />{label}</label>)}</div>
-        <p className="muted">只去除中文文字，保留英文和数字；AI 去字与场景图均自动过无中文和商品一致性终检，无需人工审核。</p>
-      </fieldset>}
-      <p className="muted">切换版本仅影响后续执行，不改动已生成的结果，也不会回传妙手。</p>
+        <p className="muted">所有账号统一走自动去中文选图流程：优先选无中文原图，缺额调用 AI 去除中文或补场景图，保留英文和数字，无需人工审核。</p>
+      </fieldset>
+      <p className="muted">修改设置仅影响后续执行，不改动已生成的结果，也不会回传妙手。</p>
       {error && <p role="alert" className="notice warn">{error}</p>}
       <footer><button type="button" className="text-btn" onClick={onClose} disabled={saving}>取消</button>
-        <button className="sync-btn" disabled={saving || (smart && !config.ready)}>{saving ? '保存中…' : '保存设置'}</button></footer>
+        <button className="sync-btn" disabled={saving || !config.ready}>{saving ? '保存中…' : '保存设置'}</button></footer>
     </form>
   </ImageModal>
 }
@@ -93,6 +85,6 @@ export function ImageSettingsProvider({ config, onSaved, children }) {
 export default function ImageSettingsButton() {
   const config = useImageSettings()
   return config && <button type="button" className="text-btn image-settings-entry" aria-haspopup="dialog" onClick={config.open}>
-    <Icon name="image" size={15} />图片设置<span>{config.settings.mode === 'smart' ? '新版' : '稳定版'}</span>
+    <Icon name="image" size={15} />图片设置
   </button>
 }

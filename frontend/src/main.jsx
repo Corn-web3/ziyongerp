@@ -5,6 +5,7 @@ import ProductDrawer, { OriginalDrawer } from './ProductDrawer'
 import ResultsPage from './ResultsPage'
 import GuideSettingsButton, { GuideSettingsProvider } from './GuideSettings'
 import ImageSettingsButton, { ImageSettingsProvider } from './ImageSettings'
+import MiaoshouSidebar from './MiaoshouSidebar'
 import Pagination, { usePagination } from './Pagination'
 import TemplatePrompt, { submitGeneration } from './TemplatePrompt'
 import { api, displayStatus, formatTime, Icon, isGenerating, isQueued, isRunning, ProductImage, RerunButton, statuses, Status, useRequestError } from './ui'
@@ -292,6 +293,11 @@ export function App({ initialData = null }) {
     pending: items.filter(p => p.status === 'pending').length,
     running: runningItems.length, completed: completedItems.length }
   const isSyncing = busySync || data?.syncing
+  const miaoshou = data?.mode === 'live' ? data?.miaoshou : null
+  const showSidebar = Boolean(miaoshou)
+  const activeAccount = miaoshou?.accounts?.find(a => a.active) || null
+  const accountScope = miaoshou?.scope || 'default'
+  const needsMiaoshou = Boolean(miaoshou && !miaoshou.configured)
   const error = loadError || syncError
   const empty = !shown.length
   const initialLoading = !data && !error || isSyncing && !items.length
@@ -299,6 +305,8 @@ export function App({ initialData = null }) {
   const selected = items.find(p => p.id === opened?.id)
   const emptyHeading = initialLoading
     ? '正在读取商品'
+    : needsMiaoshou
+    ? '请先配置妙手账号'
     : error && !items.length
     ? '暂时无法读取商品'
     : !term && filter === 'running' && runFilter === 'queued'
@@ -308,22 +316,34 @@ export function App({ initialData = null }) {
     : isFiltered
     ? '没有符合条件的商品'
     : '还没有商品'
-  return <GuideSettingsProvider onSaved={refresh}><ImageSettingsProvider config={data?.image_settings} onSaved={image_settings => {
-    setData(current => ({ ...current, image_settings }))
-    refresh()
-  }}>
-    <header className="app-bar"><div className="bar-inner">
-      <div className="brand"><span className="brand-mark"><Icon name="layers" size={23} /></span>妙手商品工作流</div>
-      <div className="header-tools">
-        {data?.mode === 'live' && <GuideSettingsButton />}
-        <ImageSettingsButton />
-        {data?.mode === 'live' && data.coze_ready && <CozeSetup configured envManaged={data.coze_env_managed} onSaved={refresh} />}
-        <div className="mode">{data && <><span className={'connection-dot ' + (data.mode === 'demo' ? 'demo' : '')} />{data.mode === 'demo' ? '演示数据' : '妙手实盘'}</>}</div>
-      </div>
-    </div></header>
-    <main>
+
+  async function handleAccountSwitched(nextMiaoshou) {
+    setOpened(null)
+    setPrompts([])
+    setRowErrors({})
+    setStopNotice(null)
+    setSyncError(null)
+    setQuery('')
+    pagination.onChange(1)
+    setSelection(current => ({ ...current, productId: null }))
+    setData(current => current ? { ...current, items: [], synced_at: null, sync_error: '', miaoshou: nextMiaoshou } : current)
+    await refresh()
+  }
+
+  async function handleAccountUpdated(nextMiaoshou) {
+    setData(current => current ? { ...current, miaoshou: nextMiaoshou } : current)
+    await refresh()
+  }
+
+  const mainContent = <main>
       <div className="page-heading">
-        <div><div className="collection"><Icon name="box" size={15} />Temu 全托管采集箱</div><h1>商品生成工作台</h1></div>
+        <div>
+          <div className="collection">
+            <Icon name="box" size={15} />Temu 全托管采集箱
+            {activeAccount && <span className="collection-account">{activeAccount.name}</span>}
+          </div>
+          <h1>商品生成工作台</h1>
+        </div>
         <div className="sync-area">
           <div className="workbench-actions">
             <button type="button" className="sync-btn stop-all-btn" onClick={stopAll} disabled={stopping || !cozeActive}
@@ -333,7 +353,7 @@ export function App({ initialData = null }) {
               <Icon name={stopping ? 'sync' : 'stop'} size={16} className={stopping ? 'spin' : ''} />
               {stopping ? '正在停止' : '全部停止'}
             </button>
-            <button className="sync-btn" onClick={sync} disabled={isSyncing}>
+            <button className="sync-btn" onClick={sync} disabled={isSyncing || needsMiaoshou}>
               <Icon name="sync" size={16} className={isSyncing ? 'spin' : ''} />{isSyncing ? '正在同步' : '刷新商品'}
             </button>
           </div>
@@ -353,7 +373,7 @@ export function App({ initialData = null }) {
         queueBreakdown={{ generating: generatingCount, queued: queuedCount }} onChange={selectFilter} />
       <div role="tabpanel" id="status-panel" aria-labelledby={'tab-' + filter}>
         {filter === 'completed'
-          ? <ResultsPage items={completedItems} loading={initialLoading} error={loadError}
+          ? <ResultsPage key={accountScope} items={completedItems} loading={initialLoading} error={loadError}
               productId={productId} onSelectProduct={previewProduct} onOpenDetails={openExecution}
               pendingActions={pendingActions} rowErrors={rowErrors} onRun={run}
               onGoToProducts={() => selectFilter('all')} onChanged={refresh} />
@@ -394,9 +414,11 @@ export function App({ initialData = null }) {
               <thead><tr><th scope="col">商品信息</th><th scope="col">店铺</th><th scope="col">AI 生成状态</th><th scope="col">最近执行</th><th scope="col" className="right">操作</th></tr></thead>
               <tbody>{pagination.rows.map(p => <ProductRow key={p.id} p={p} pendingAction={pendingActions[p.id]} error={rowErrors[p.id]} onPreview={previewProduct} onOpen={openExecution} onOriginal={openOriginal} onRun={run} />)}</tbody>
             </table>}
-            {empty && <div className="empty" role="status"><div className="empty-symbol"><Icon name={initialLoading ? 'sync' : isFiltered ? 'search' : 'box'} size={26} className={initialLoading ? 'spin' : ''} /></div>
+            {empty && <div className="empty" role="status"><div className="empty-symbol"><Icon name={initialLoading ? 'sync' : needsMiaoshou ? 'key' : isFiltered ? 'search' : 'box'} size={26} className={initialLoading ? 'spin' : ''} /></div>
               <h3>{emptyHeading}</h3>
-              {!initialLoading && (isFiltered
+              {!initialLoading && (needsMiaoshou
+                ? <p>请在左侧填写妙手 AppKey 与 AppSecret 并保存，工作台将自动读取该账号的商品。</p>
+                : isFiltered
                 ? <button className="text-btn" onClick={() => {
                     if (term) { setQuery(''); return }
                     if (filter === 'running' && runFilter !== 'all' && counts.running > 0) { selectFilter('running', 'all'); return }
@@ -407,6 +429,26 @@ export function App({ initialData = null }) {
           </section>}
       </div>
     </main>
+
+  return <GuideSettingsProvider key={accountScope} onSaved={refresh}><ImageSettingsProvider config={data?.image_settings} onSaved={image_settings => {
+    setData(current => ({ ...current, image_settings }))
+    refresh()
+  }}>
+    <header className={'app-bar' + (showSidebar ? ' with-sidebar' : '')}><div className="bar-inner">
+      <div className="brand"><span className="brand-mark"><Icon name="layers" size={23} /></span>妙手商品工作流</div>
+      <div className="header-tools">
+        {data?.mode === 'live' && <GuideSettingsButton />}
+        <ImageSettingsButton />
+        {data?.mode === 'live' && data.coze_ready && <CozeSetup configured envManaged={data.coze_env_managed} onSaved={refresh} />}
+        <div className="mode">{data && <><span className={'connection-dot ' + (data.mode === 'demo' ? 'demo' : '')} />{data.mode === 'demo' ? '演示数据' : activeAccount ? `妙手实盘 · ${activeAccount.name}` : '妙手实盘'}</>}</div>
+      </div>
+    </div></header>
+    {showSidebar
+      ? <div className="workspace-shell">
+          <MiaoshouSidebar config={miaoshou} onSwitched={handleAccountSwitched} onUpdated={handleAccountUpdated} />
+          {mainContent}
+        </div>
+      : mainContent}
     {opened?.type === 'execution' && <ProductDrawer key={opened.id} id={opened.id} row={selected} onChanged={refresh}
       pendingAction={pendingActions[opened.id]} onRun={run} onClose={() => setOpened(null)} />}
     {opened?.type === 'original' && <OriginalDrawer key={opened.id} row={selected || opened.row} opener={opened.opener} onClose={() => setOpened(null)} />}

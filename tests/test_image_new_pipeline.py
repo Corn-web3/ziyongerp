@@ -418,6 +418,34 @@ class NewImagePipelineTests(TestCase):
             coze_provider = CozeImageEditProvider(mock_coze, workflow_id="7716113443350593590", cooldown=0)
             self.assertEqual(coze_provider.edit("https://a.com/1.jpg", "去中文"), "https://p26.byteimg.com/result.png")
 
+    def test_default_and_legacy_stable_always_normalize_to_smart(self):
+        import tempfile
+        from pathlib import Path
+        from backend.coze import Coze
+        from backend.storage import Store
+        from backend.workbench import Workbench
+
+        self.assertEqual(DEFAULT_SETTINGS["mode"], "smart")
+        normalized = validate_settings({"mode": "stable", "review_limit": 20})
+        self.assertEqual(normalized["mode"], "smart")
+        self.assertEqual(normalized["review_limit"], 20)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = Store(Path(tmp) / "live.sqlite3")
+            catalog = Mock()
+            catalog.scope.return_value = "new-account-scope"
+            catalog.configured = True
+            workflow = Coze()
+            app = Workbench(store, catalog, workflow, "live", image_vision=FakeVision())
+            self.addCleanup(app.pool.shutdown)
+            self.assertEqual(app.image_settings()["settings"]["mode"], "smart")
+            self.assertTrue(app._use_smart_images())
+            # Even if an old DB row stored mode="stable", it always resolves to smart.
+            store.save_image_settings("new-account-scope", {"mode": "stable", "edit_limit": 9})
+            loaded = app.image_settings()["settings"]
+            self.assertEqual(loaded["mode"], "smart")
+            self.assertEqual(loaded["edit_limit"], 9)
+
     def test_vision_client_parses_responses_and_chat_styles(self):
         client = ImageVisionClient(api_key="k", base_url="https://llm.example.com/v1", model="gpt-6", api_style="responses")
         fake_resp = BytesIO(json.dumps({

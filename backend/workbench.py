@@ -20,8 +20,9 @@ from .image_actions import image_action
 from .image_pipeline import process_images, validate_settings
 from .image_provider import ImageProviderError, build_image_provider
 from .image_vision import ImageVisionClient, ImageVisionError
-from .miaoshou import (MiaoshouError, MiaoshouMissingTemplate, MiaoshouWriteUncertain,
-                       ReturnValidationError, SizeChartRepairNeeded)
+from .miaoshou import (Miaoshou, MiaoshouError, MiaoshouMissingTemplate, MiaoshouWriteUncertain,
+                       ReturnValidationError, SizeChartRepairNeeded, account_scope)
+from .miaoshou_accounts import _validate_ascii_token
 from .package_evidence import collect_package_evidence
 from .preflight import public_preflight, simulate
 from .writeback_repair import apply_pre_sku_patches
@@ -168,10 +169,12 @@ def _needs_generation_slot(row):
 
 class Workbench:
     def __init__(self, store, catalog, workflow, mode, *, repair_agent=None,
-                 image_provider=None, image_vision=None):
+                 image_provider=None, image_vision=None, accounts=None, catalog_factory=None):
         self.store = store
         self.catalog = catalog
         self.workflow = workflow
+        self.accounts = accounts
+        self._catalog_factory = catalog_factory or (Miaoshou if mode == "live" else None)
         self.scope = catalog.scope()
         self._guide_names = {}
         self.mode = mode
@@ -190,6 +193,7 @@ class Workbench:
         self._coze_slots = threading.Semaphore(self._gen_limit)
         self._coze_cooldown_lock = threading.Lock()
         self._last_coze_finished = 0.0
+        self._account_lock = threading.RLock()
         self._gen_lock = threading.RLock()
         self._batch = StopToken()
         self._coze_jobs = set()
@@ -199,7 +203,8 @@ class Workbench:
         self._gen_starting = set()
         self._preflighting = set()
         self.sync_lock = threading.Lock()
-        self.sync_started = store.has_synced(self.scope)
+        configured = getattr(self.catalog, "configured", True)
+        self.sync_started = (not configured) or store.has_synced(self.scope)
         self.syncing = False
         self.sync_error = ""
         # Only a live generation check may authorize a template editor for a draft.
@@ -282,8 +287,10 @@ class Workbench:
         row["_batch"] = self._batch
         self._coze_jobs.add(job)
         if _needs_generation_slot(row):
-            # Freeze the policy at enqueue time so a later switch cannot change a queued job.
-            row["_image_settings"] = self.image_settings()["settings"]
+            # Freeze the policy at enqueue time so a later edit cannot change a queued job.
+            state = self.image_settings()
+            row["_image_settings"] = state["settings"]
+            row["_smart_images"] = self._use_smart_images(state)
             start_now = False
             with self._gen_lock:
                 if len(self._gen_active) < self._gen_limit:
@@ -382,30 +389,323 @@ class Workbench:
         with self.sync_lock:
             if initial and self.sync_started:
                 return
+            if self.mode == "live" and not getattr(self.catalog, "configured", True):
+                if initial:
+                    return
+                raise RequestError("请先在左侧配置并选择妙手账号（AppKey 与 AppSecret）。", 409)
             if self.syncing:
                 raise RequestError("正在刷新商品，请稍后再试。", 409)
             self.syncing = self.sync_started = True
             self.sync_error = ""
-            self.pool.submit(self._sync)
+            catalog, scope = self.catalog, self.scope
+            self.pool.submit(self._sync, catalog, scope)
 
-    def _sync(self):
+    def _sync(self, catalog=None, scope=None):
+        catalog = self.catalog if catalog is None else catalog
+        scope = self.scope if scope is None else scope
         rows = None
+        error = ""
         try:
-            products = self.catalog.list_products()
-            self.store.synchronize(self.scope, products)
+            products = catalog.list_products()
+            self.store.synchronize(scope, products)
             rows = products
         except MiaoshouError as exc:
-            self.sync_error = str(exc)
+            error = str(exc)
         except Exception as exc:
             logging.error("Catalog synchronization failed (%s)", type(exc).__name__)
-            self.sync_error = "读取商品列表失败，请检查服务端配置并刷新"
+            error = "读取商品列表失败，请检查服务端配置并刷新"
         finally:
             with self.sync_lock:
                 self.syncing = False
-                if rows is not None and self._editor_targets:
-                    listed = {(item["shop_id"], item["draft_id"]) for item in rows}
-                    self._editor_targets = {key: target for key, target in self._editor_targets.items()
-                                            if key in listed}
+                if scope == self.scope:
+                    self.sync_error = error
+                    if rows is not None and self._editor_targets:
+                        listed = {(item["shop_id"], item["draft_id"]) for item in rows}
+                        self._editor_targets = {key: target for key, target in self._editor_targets.items()
+                                                if key in listed}
+
+    def _require_live_accounts(self):
+        if self.mode != "live" or self.accounts is None:
+            raise RequestError("当前模式不支持管理妙手账号。", 409)
+
+    def _switch_busy_reason_locked(self):
+        if self.syncing:
+            return "正在同步当前账号商品，请稍后再切换。"
+        if (self._coze_jobs or self._chart_jobs or self._preflighting
+                or self._gen_queue or self._gen_active or self._gen_starting):
+            return "当前账号有进行中的生成、预检或图片任务，请等待完成或先点击「全部停止」后再切换。"
+        counts = self.store.active_work_counts(self.scope)
+        if counts["running_writebacks"] > 0:
+            return "当前账号有商品正在回传妙手，请等待回传完成后再切换。"
+        if counts["running_preflights"] > 0:
+            return "当前账号有商品正在回传预检，请等待预检完成后再切换。"
+        if counts["running_products"] > 0:
+            return "当前账号仍有进行中的任务，请等待完成或先点击「全部停止」后再切换。"
+        return ""
+
+    def _apply_account_locked(self, account):
+        factory = self._catalog_factory or Miaoshou
+        if account is None:
+            new_catalog = factory(app_key="", app_secret="", sub_account_id="")
+        else:
+            new_catalog = factory(
+                app_key=account["app_key"],
+                app_secret=account["app_secret"],
+                sub_account_id=account["sub_account_id"],
+            )
+        new_scope = new_catalog.scope()
+        self.catalog = new_catalog
+        self.scope = new_scope
+        self._guide_names = {}
+        self._editor_targets = {}
+        self.sync_error = ""
+        configured = getattr(new_catalog, "configured", True)
+        self.sync_started = (not configured) or self.store.has_synced(new_scope)
+        self.store.recover(new_scope)
+        return configured and not self.sync_started
+
+    def miaoshou_accounts_state(self):
+        if self.mode != "live" or self.accounts is None:
+            return None
+        active_id, items = self.accounts.list_public()
+        summaries = self.store.scope_summaries([item["scope"] for item in items])
+        default_stats = {"total": 0, "completed": 0, "running": 0, "pending": 0,
+                         "archived_generated": 0, "synced_at": None, "shops": []}
+        enriched = [{**item, "stats": summaries.get(item["scope"], default_stats)} for item in items]
+        with self.sync_lock:
+            with self._gen_lock:
+                busy_reason = self._switch_busy_reason_locked()
+                configured = bool(getattr(self.catalog, "configured", False))
+                current_scope = self.scope
+        return {
+            "active_id": active_id,
+            "configured": configured,
+            "scope": current_scope,
+            "can_switch": not busy_reason,
+            "busy_reason": busy_reason,
+            "accounts": enriched,
+        }
+
+    def create_miaoshou_account(self, body):
+        self._require_live_accounts()
+        if not isinstance(body, dict) or set(body) - {"name", "app_key", "app_secret", "sub_account_id", "activate"}:
+            raise RequestError("妙手账号配置参数有误。")
+        activate = body.get("activate", True)
+        if not isinstance(activate, bool):
+            raise RequestError("activate 参数应为布尔值。")
+        should_sync = False
+        with self._account_lock:
+            will_activate = activate or self.accounts.active_account() is None
+            if will_activate:
+                with self.sync_lock:
+                    with self._gen_lock:
+                        busy = self._switch_busy_reason_locked()
+                        if busy:
+                            raise RequestError(busy, 409)
+                        try:
+                            account = self.accounts.create(
+                                name=body.get("name"),
+                                app_key=body.get("app_key"),
+                                app_secret=body.get("app_secret"),
+                                sub_account_id=body.get("sub_account_id", ""),
+                                activate=True,
+                            )
+                        except ValueError as exc:
+                            raise RequestError(str(exc), 400) from exc
+                        except LookupError as exc:
+                            raise RequestError(str(exc), 409) from exc
+                        except OSError as exc:
+                            raise RequestError(str(exc), 500) from exc
+                        should_sync = self._apply_account_locked(account)
+            else:
+                try:
+                    self.accounts.create(
+                        name=body.get("name"),
+                        app_key=body.get("app_key"),
+                        app_secret=body.get("app_secret"),
+                        sub_account_id=body.get("sub_account_id", ""),
+                        activate=False,
+                    )
+                except ValueError as exc:
+                    raise RequestError(str(exc), 400) from exc
+                except LookupError as exc:
+                    raise RequestError(str(exc), 409) from exc
+                except OSError as exc:
+                    raise RequestError(str(exc), 500) from exc
+        if should_sync:
+            self.sync(initial=True)
+        return self.miaoshou_accounts_state()
+
+    def update_miaoshou_account(self, account_id, body):
+        self._require_live_accounts()
+        if not isinstance(body, dict) or set(body) - {"name", "app_key", "app_secret", "sub_account_id", "activate"}:
+            raise RequestError("妙手账号配置参数有误。")
+        activate = body.get("activate", False)
+        if not isinstance(activate, bool):
+            raise RequestError("activate 参数应为布尔值。")
+        should_sync = False
+        with self._account_lock:
+            existing = self.accounts.get_secret_account(account_id)
+            if existing is None:
+                raise RequestError("未找到该妙手账号配置。", 404)
+            active = self.accounts.active_account()
+            is_active = active is not None and active["id"] == account_id
+            next_key = (body.get("app_key") or "").strip() if isinstance(body.get("app_key"), str) else ""
+            next_secret = (body.get("app_secret") or "").strip() if isinstance(body.get("app_secret"), str) else ""
+            sub_changed = "sub_account_id" in body and str(body.get("sub_account_id") or "").strip() != existing["sub_account_id"]
+            creds_changed = (
+                (bool(next_key) and next_key != existing["app_key"])
+                or (bool(next_secret) and next_secret != existing["app_secret"])
+                or sub_changed
+            )
+            affects_live = (is_active and creds_changed) or (activate and not is_active)
+            if affects_live:
+                with self.sync_lock:
+                    with self._gen_lock:
+                        busy = self._switch_busy_reason_locked()
+                        if busy:
+                            raise RequestError(busy, 409)
+                        try:
+                            updated = self.accounts.update(
+                                account_id,
+                                name=body.get("name"),
+                                app_key=body.get("app_key"),
+                                app_secret=body.get("app_secret"),
+                                sub_account_id=body["sub_account_id"] if "sub_account_id" in body else None,
+                                activate=activate,
+                            )
+                        except KeyError as exc:
+                            raise RequestError(str(exc), 404) from exc
+                        except ValueError as exc:
+                            raise RequestError(str(exc), 400) from exc
+                        except LookupError as exc:
+                            raise RequestError(str(exc), 409) from exc
+                        except OSError as exc:
+                            raise RequestError(str(exc), 500) from exc
+                        should_sync = self._apply_account_locked(updated)
+            else:
+                try:
+                    self.accounts.update(
+                        account_id,
+                        name=body.get("name"),
+                        app_key=body.get("app_key"),
+                        app_secret=body.get("app_secret"),
+                        sub_account_id=body["sub_account_id"] if "sub_account_id" in body else None,
+                        activate=activate,
+                    )
+                except KeyError as exc:
+                    raise RequestError(str(exc), 404) from exc
+                except ValueError as exc:
+                    raise RequestError(str(exc), 400) from exc
+                except LookupError as exc:
+                    raise RequestError(str(exc), 409) from exc
+                except OSError as exc:
+                    raise RequestError(str(exc), 500) from exc
+        if should_sync:
+            self.sync(initial=True)
+        return self.miaoshou_accounts_state()
+
+    def activate_miaoshou_account(self, account_id):
+        self._require_live_accounts()
+        should_sync = False
+        with self._account_lock:
+            target = self.accounts.get_secret_account(account_id)
+            if target is None:
+                raise RequestError("未找到该妙手账号配置。", 404)
+            active = self.accounts.active_account()
+            target_scope = account_scope(target["app_key"], target["sub_account_id"])
+            if active is not None and active["id"] == account_id and self.scope == target_scope:
+                return self.miaoshou_accounts_state()
+            with self.sync_lock:
+                with self._gen_lock:
+                    busy = self._switch_busy_reason_locked()
+                    if busy:
+                        raise RequestError(busy, 409)
+                    try:
+                        activated = self.accounts.activate(account_id)
+                    except KeyError as exc:
+                        raise RequestError(str(exc), 404) from exc
+                    except OSError as exc:
+                        raise RequestError(str(exc), 500) from exc
+                    should_sync = self._apply_account_locked(activated)
+        if should_sync:
+            self.sync(initial=True)
+        return self.miaoshou_accounts_state()
+
+    def delete_miaoshou_account(self, account_id):
+        self._require_live_accounts()
+        should_sync = False
+        with self._account_lock:
+            target = self.accounts.get_secret_account(account_id)
+            if target is None:
+                raise RequestError("未找到该妙手账号配置。", 404)
+            active = self.accounts.active_account()
+            is_active = active is not None and active["id"] == account_id
+            if is_active:
+                with self.sync_lock:
+                    with self._gen_lock:
+                        busy = self._switch_busy_reason_locked()
+                        if busy:
+                            raise RequestError(busy, 409)
+                        try:
+                            _, next_active = self.accounts.delete(account_id)
+                        except KeyError as exc:
+                            raise RequestError(str(exc), 404) from exc
+                        except OSError as exc:
+                            raise RequestError(str(exc), 500) from exc
+                        should_sync = self._apply_account_locked(next_active)
+            else:
+                try:
+                    self.accounts.delete(account_id)
+                except KeyError as exc:
+                    raise RequestError(str(exc), 404) from exc
+                except OSError as exc:
+                    raise RequestError(str(exc), 500) from exc
+        if should_sync:
+            self.sync(initial=True)
+        return self.miaoshou_accounts_state()
+
+    def test_miaoshou_account(self, body):
+        self._require_live_accounts()
+        if not isinstance(body, dict) or set(body) - {"account_id", "app_key", "app_secret", "sub_account_id"}:
+            raise RequestError("连接测试参数有误。")
+        account_id = body.get("account_id")
+        existing = None
+        if account_id is not None:
+            if not isinstance(account_id, str) or not account_id:
+                raise RequestError("账号标识无效。")
+            existing = self.accounts.get_secret_account(account_id)
+            if existing is None:
+                raise RequestError("未找到该妙手账号配置。", 404)
+        try:
+            raw_key = body.get("app_key")
+            raw_secret = body.get("app_secret")
+            if existing is not None and (raw_key is None or (isinstance(raw_key, str) and not raw_key.strip())):
+                app_key = existing["app_key"]
+            else:
+                app_key = _validate_ascii_token(raw_key, "妙手 AppKey", max_len=256, required=True)
+            if existing is not None and (raw_secret is None or (isinstance(raw_secret, str) and not raw_secret.strip())):
+                app_secret = existing["app_secret"]
+            else:
+                app_secret = _validate_ascii_token(raw_secret, "妙手 AppSecret", max_len=512, required=True)
+            if "sub_account_id" in body:
+                sub_account_id = _validate_ascii_token(body.get("sub_account_id"), "子账号 ID", max_len=100, required=False)
+            elif existing is not None:
+                sub_account_id = existing["sub_account_id"]
+            else:
+                sub_account_id = ""
+        except ValueError as exc:
+            raise RequestError(str(exc), 400) from exc
+        factory = self._catalog_factory or Miaoshou
+        try:
+            client = factory(app_key=app_key, app_secret=app_secret, sub_account_id=sub_account_id)
+            probe = client.test_connection()
+        except MiaoshouError as exc:
+            raise RequestError(str(exc), 502) from exc
+        total = probe.get("total") if isinstance(probe, dict) else None
+        message = (f"连接成功，采集箱当前共有 {total} 件未发布草稿。"
+                   if isinstance(total, int) else "连接成功，妙手接口鉴权正常。")
+        return {"ok": True, "total": total, "message": message}
 
     def _template_available(self, cid):
         # A template found for this category also resolves prompts for other drafts.
@@ -487,14 +787,20 @@ class Workbench:
         return dict(settings=validate_settings(self.store.image_settings(self.scope)),
                     ready=not problem, reason=problem)
 
+    def _use_smart_images(self, state=None):
+        """Always run the automated Chinese-removal pipeline on live Coze workflows or whenever ready."""
+        if type(self.workflow) is Coze:
+            return True
+        if state is None:
+            state = self.image_settings()
+        return bool(state["ready"])
+
     def configure_images(self, body):
         state = self.image_settings()
         try:
             settings = validate_settings({**state["settings"], **body} if isinstance(body, dict) else body)
         except ValueError as exc:
             raise RequestError(str(exc)) from exc
-        if settings["mode"] == "smart" and not state["ready"]:
-            raise RequestError(state["reason"], 409)
         self.store.save_image_settings(self.scope, settings)
         return {**state, "settings": settings}
 
@@ -504,8 +810,8 @@ class Workbench:
         except ValueError as exc:
             raise RequestError(str(exc)) from exc
         state = self.image_settings()
-        if state["settings"]["mode"] != "smart" or not state["ready"]:
-            raise RequestError(state["reason"] or "请先启用新版图片处理。", 409)
+        if not state["ready"]:
+            raise RequestError(state["reason"] or "请先配置图片处理工作流与视觉模型。", 409)
         job = uuid4().hex
         try:
             with self._gen_lock:
@@ -576,6 +882,9 @@ class Workbench:
         with self._gen_lock:
             result["coze_active"] = len(self._coze_jobs) + len(self._preflighting) + len(self._chart_jobs)
         result["image_settings"] = self.image_settings()
+        miaoshou = self.miaoshou_accounts_state()
+        if miaoshou is not None:
+            result["miaoshou"] = miaoshou
         return result
 
     def detail(self, uid):
@@ -1158,15 +1467,20 @@ class Workbench:
         raw = json.loads(row["raw_json"] or "null")
         before = json.loads(row["before_json"] or "null")
         payload = json.loads(row["input_json"] or "null")
-        image_settings = row.get("_image_settings") or (payload or {}).get("_image_settings") or {}
-        smart = image_settings.get("mode") == "smart"
+        image_settings = row.get("_image_settings") or (payload or {}).get("_image_settings") or self.image_settings()["settings"]
+        if "_smart_images" in row:
+            smart = bool(row["_smart_images"])
+        elif isinstance(payload, dict) and payload.get("_smart_id"):
+            smart = True
+        else:
+            smart = self._use_smart_images()
         try:
             new_response = raw is None
             process_new_images = smart and new_response and not row["manual_receipt"]
             if new_response:
                 if row["action"] == "check" and row["execute_id"]:
                     save(stage="查询扣子运行结果", phase="dispatch")
-                    if smart:
+                    if isinstance(payload, dict) and payload.get("_smart_id"):
                         raw = self.workflow.resume(row["execute_id"], workflow_id=payload["_smart_id"])
                     else:
                         raw = self.workflow.resume(row["execute_id"])

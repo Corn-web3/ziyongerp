@@ -71,6 +71,22 @@ try {
   assert.match(results, /aria-current="page"[^>]*>2</)
   assert.match(results, /分页商品11.*aria-pressed="true".*分页商品12/s)
   assert.doesNotMatch(results, /分页商品10/)
+  const wbProducts = [
+    { id: 'w1', draft_id: '1001', title: '已回传猫窝', status: 'completed', has_generation: true, writeback_status: 'success', preflight_status: 'passed' },
+    { id: 'w2', draft_id: '1002', title: '未回传猫碗', status: 'completed', has_generation: true, writeback_status: '', preflight_status: 'passed' },
+    { id: 'w3', draft_id: '1003', title: '失败待重传猫包', status: 'completed', has_generation: true, writeback_status: 'failed', preflight_status: 'passed' },
+  ]
+  const wbAll = render(ResultsPage, { items: wbProducts, pendingActions: {}, rowErrors: {} })
+  assert.match(wbAll, /按回传妙手状态筛选.*全部<span>3<\/span>.*未回传<span>2<\/span>.*已回传妙手<span>1<\/span>/s)
+  assert.match(wbAll, /已回传猫窝.*已回传妙手.*未回传猫碗.*预检通过.*失败待重传猫包.*回传失败/s)
+  const wbPending = render(ResultsPage, { items: wbProducts, initialWritebackFilter: 'pending', pendingActions: {}, rowErrors: {} })
+  assert.match(wbPending, /未回传商品<\/h2><span>2 件.*未回传猫碗.*失败待重传猫包/s)
+  assert.doesNotMatch(wbPending, /已回传猫窝/)
+  const wbDone = render(ResultsPage, { items: wbProducts, initialWritebackFilter: 'written', pendingActions: {}, rowErrors: {} })
+  assert.match(wbDone, /已回传妙手<\/h2><span>1 件.*已回传猫窝/s)
+  assert.doesNotMatch(wbDone, /未回传猫碗|失败待重传猫包/)
+  const wbEmptyDone = render(ResultsPage, { items: [wbProducts[1]], initialWritebackFilter: 'written', pendingActions: {}, rowErrors: {} })
+  assert.match(wbEmptyDone, /还没有已回传妙手的商品.*查看全部已完成商品/s)
   // Three of the 47 successful drafts are rerunning, including one still queued.
   const collection = Array.from({ length: 62 }, (_, i) => ({
     id: String(i), title: '草稿' + i, status: i < 15 ? 'pending' : 'completed', has_generation: i >= 15,
@@ -193,12 +209,14 @@ try {
     mode: 'smart', review_limit: 15, edit_limit: 8, scene_limit: 2, retries: 1, auto_edit: true,
     translate_dimensions: true, generate_scenes: true, filter_ads: true, deduplicate: true,
   } }
-  const stable = { ready: false, settings: { ...smart.settings, mode: 'stable' }, reason: '测试用未配置' }
+  const unready = { ready: false, settings: { ...smart.settings }, reason: '测试用未配置' }
   const settingView = render(SettingsForm, { config: smart })
-  assert.match(settingView, /自动去中文选图.*筛选原图上限.*AI 去中文上限.*AI 场景图上限.*只去除中文文字.*保存设置/s)
-  assert.doesNotMatch(settingView, /待复核|尺寸单位转英文|逐张确认|直接淘汰广告图/)
-  assert.match(render(SettingsForm, { config: stable }), /disabled.*测试用未配置/)
-  assert.match(render(App, { initialData: { items: [], image_settings: smart } }), /图片设置.*新版/)
+  assert.match(settingView, /自动去中文与选图预算.*筛选原图上限.*AI 去中文上限.*AI 场景图上限.*自动去中文选图流程.*保存设置/s)
+  assert.doesNotMatch(settingView, /工作流版本|稳定版|待复核|尺寸单位转英文|逐张确认|直接淘汰广告图/)
+  assert.match(render(SettingsForm, { config: unready }), /测试用未配置.*disabled/s)
+  const settingsBtn = render(App, { initialData: { items: [], image_settings: smart } })
+  assert.match(settingsBtn, /图片设置/)
+  assert.doesNotMatch(settingsBtn, /稳定版/)
   const photo = { id: '1', url: 'https://example.org/1.jpg', status: 'approved', verified: true,
     kind: '去字通过', original: 'https://example.org/base.jpg', category: 'product', score: 88 }
   const cards = [
@@ -218,9 +236,9 @@ try {
   assert.doesNotMatch(gallery(smart), /人工复核|待复核|人工确认|对照审核场景图/)
   assert.match(gallery(smart), /AI 去中文/)
   assert.match(gallery(smart, { draft: ['2', '1'] }), /保存选图.*AI 场景图.*去字通过/s)
-  assert.doesNotMatch(gallery(stable), /仅重新处理图片|添加图片链接|AI 去中文|替换主图/)
+  assert.doesNotMatch(gallery(unready), /仅重新处理图片|添加图片链接|AI 去中文|替换主图/)
   assert.match(gallery(smart, { plan: null }), /仅重新处理图片.*旧版数据/s)
-  assert.match(gallery(stable, { plan: null }), /稳定版结果.*旧版数据/s)
+  assert.match(gallery(unready, { plan: null }), /历史原图结果.*测试用未配置.*旧版数据/s)
   assert.doesNotMatch(gallery(smart, { product: { ...sample, writeback: { status: 'success' } } }), /人工确认|替换主图/)
   assert.equal(imageLock(sample), '')
   assert.ok(imageLock({ ...sample, preflight: { status: 'running' } }))
@@ -349,6 +367,23 @@ try {
   assert.match(review, /预检发现待确认项/)
   assert.equal(review.split(issue).length, 2)
   assert.match(writeback({ status: 'failed', message: '读取草稿失败' }), /读取草稿失败/)
+
+  const miaoshouConfig = {
+    active_id: 'a1', configured: true, scope: 'scope-1', can_switch: true, busy_reason: '',
+    accounts: [
+      { id: 'a1', name: '一号宠物店', app_key_masked: 'ms11••••9999', has_secret: true, sub_account_id: '',
+        scope: 'scope-1', active: true, stats: { total: 61, completed: 61, running: 0, pending: 0, shops: ['店铺 19148391'], synced_at: '2026-12-07T03:41:00+00:00' } },
+      { id: 'a2', name: '二号家居店', app_key_masked: 'ms22••••8888', has_secret: true, sub_account_id: '108',
+        scope: 'scope-2', active: false, stats: { total: 12, completed: 3, running: 0, pending: 9, shops: ['店铺 22001'], synced_at: null } },
+    ],
+  }
+  const withSidebar = render(App, { initialData: { items: [], mode: 'live', miaoshou: miaoshouConfig } })
+  assert.match(withSidebar, /class="workspace-shell".*妙手账号.*2 个.*一号宠物店.*当前使用.*ms11••••9999.*店铺 19148391.*二号家居店.*切换.*子账号 108.*店铺 22001.*独立隔离存储/s)
+  assert.match(withSidebar, /妙手实盘 · 一号宠物店/)
+  const emptyAccounts = render(App, { initialData: { items: [], mode: 'live', miaoshou: { active_id: null, configured: false, scope: '', can_switch: true, busy_reason: '', accounts: [] } } })
+  assert.match(emptyAccounts, /配置新的妙手账号.*妙手 AppKey（API）.*妙手 AppSecret（Token \/ 密钥）.*测试连接.*请先配置妙手账号/s)
+  const demoView = render(App, { initialData: { items: [], mode: 'demo', miaoshou: miaoshouConfig } })
+  assert.doesNotMatch(demoView, /class="account-sidebar"/)
 } finally {
   await vite.close()
 }

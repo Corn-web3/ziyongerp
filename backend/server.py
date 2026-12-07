@@ -18,6 +18,7 @@ from .writeback_repair import WritebackRepairAgent
 
 ROOT = Path(__file__).resolve().parents[1]
 PRODUCT = re.compile(r"/api/products/([0-9a-f]{32})(/run|/rerun|/resolve|/original|/attributes|/writeback|/preflight|/images)?")
+ACCOUNT = re.compile(r"/api/miaoshou/accounts/([0-9a-f]{32})(/activate|/delete)?")
 LOOPBACK = {"localhost", "127.0.0.1", "::1"}
 
 
@@ -89,6 +90,7 @@ def make_handler(app, dist, token_path, env_managed=False):
                     raise RequestError("工作台仅支持本机访问", 403)
                 path = unquote(urlsplit(self.path).path)
                 match = PRODUCT.fullmatch(path)
+                account_match = ACCOUNT.fullmatch(path)
                 if self.command == "POST":
                     origin = self.headers.get("Origin")
                     if origin and urlsplit(origin).hostname not in LOOPBACK:
@@ -115,6 +117,21 @@ def make_handler(app, dist, token_path, env_managed=False):
                         return self.reply(app.stop_all())
                     if path == "/api/config/coze":
                         return self.reply(configure(body))
+                    if path == "/api/miaoshou/accounts":
+                        return self.reply(app.create_miaoshou_account(body))
+                    if path == "/api/miaoshou/accounts/test":
+                        return self.reply(app.test_miaoshou_account(body))
+                    if account_match:
+                        aid, sub = account_match.group(1), account_match.group(2)
+                        if sub == "/activate":
+                            if body != {}:
+                                raise RequestError("此操作无需参数")
+                            return self.reply(app.activate_miaoshou_account(aid))
+                        if sub == "/delete":
+                            if body != {}:
+                                raise RequestError("此操作无需参数")
+                            return self.reply(app.delete_miaoshou_account(aid))
+                        return self.reply(app.update_miaoshou_account(aid, body))
                     if path == "/api/guide-settings":
                         return self.reply(app.configure_guide(body))
                     if path == "/api/image-settings":
@@ -145,6 +162,11 @@ def make_handler(app, dist, token_path, env_managed=False):
                         return self.reply({"accepted": True}, 202)
                 elif path == "/api/products":
                     return self.reply({**app.listing(), "coze_env_managed": env_managed})
+                elif path == "/api/miaoshou/accounts":
+                    state = app.miaoshou_accounts_state()
+                    if state is None:
+                        raise RequestError("当前模式不支持管理妙手账号。", 409)
+                    return self.reply(state)
                 elif path == "/api/guide-settings":
                     return self.reply(app.guide_settings())
                 elif path == "/api/image-settings":
@@ -216,16 +238,29 @@ def main():
             from .demo import DemoCatalog, DemoWorkflow
             catalog = DemoCatalog(db)
             workflow = DemoWorkflow(catalog)
+            accounts = None
             env_managed = False
         else:
             from .miaoshou import Miaoshou
+            from .miaoshou_accounts import MiaoshouAccountStore
             from .coze import Coze
-            catalog, workflow = Miaoshou(), Coze()
+            accounts = MiaoshouAccountStore(args.data_dir / "miaoshou_accounts.json")
+            active = accounts.active_account()
+            if active is not None:
+                catalog = Miaoshou(
+                    app_key=active["app_key"],
+                    app_secret=active["app_secret"],
+                    sub_account_id=active["sub_account_id"],
+                )
+            else:
+                catalog = Miaoshou(app_key="", app_secret="", sub_account_id="")
+            workflow = Coze()
             env_managed = bool(workflow.token)
             if not workflow.token and token_path.exists():
                 workflow.token = token_path.read_text().strip()
         app = Workbench(Store(db), catalog, workflow, mode,
-                        repair_agent=None if args.demo else WritebackRepairAgent.from_config())
+                        repair_agent=None if args.demo else WritebackRepairAgent.from_config(),
+                        accounts=accounts)
         try:
             server = ThreadingHTTPServer(("127.0.0.1", args.port),
                                          make_handler(app, (ROOT / "frontend/dist").resolve(), token_path, env_managed))

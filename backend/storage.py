@@ -257,6 +257,68 @@ class Store:
         with self.transaction() as db:
             return db.execute("SELECT 1 FROM syncs WHERE scope=?", (scope,)).fetchone() is not None
 
+    def active_work_counts(self, scope):
+        with self.transaction() as db:
+            self._recover_preflights(db, scope)
+            running_products = db.execute(
+                "SELECT COUNT(*) FROM products WHERE scope=? AND status='running'", (scope,)
+            ).fetchone()[0]
+            running_preflights = db.execute("""
+                SELECT COUNT(*) FROM generated_results g JOIN products p ON p.id=g.product_id
+                WHERE p.scope=? AND g.preflight_status='running'
+            """, (scope,)).fetchone()[0]
+            running_writebacks = db.execute("""
+                SELECT COUNT(*) FROM manual_writebacks w JOIN products p ON p.id=w.product_id
+                WHERE p.scope=? AND w.status='running'
+            """, (scope,)).fetchone()[0]
+        return {
+            "running_products": running_products,
+            "running_preflights": running_preflights,
+            "running_writebacks": running_writebacks,
+        }
+
+    def scope_summaries(self, scopes):
+        unique = list(dict.fromkeys(s for s in scopes if s))
+        if not unique:
+            return {}
+        placeholders = ",".join("?" for _ in unique)
+        result = {
+            s: {"total": 0, "completed": 0, "running": 0, "pending": 0,
+                "archived_generated": 0, "synced_at": None, "shops": []}
+            for s in unique
+        }
+        with self.transaction() as db:
+            for row in db.execute(f"""
+                SELECT p.scope,
+                       SUM(CASE WHEN p.listed=1 THEN 1 ELSE 0 END) AS total,
+                       SUM(CASE WHEN p.listed=1 AND g.product_id IS NOT NULL THEN 1 ELSE 0 END) AS completed,
+                       SUM(CASE WHEN p.listed=1 AND p.status='running' THEN 1 ELSE 0 END) AS running,
+                       SUM(CASE WHEN p.listed=1 AND g.product_id IS NULL AND p.status!='running' THEN 1 ELSE 0 END) AS pending,
+                       SUM(CASE WHEN p.listed=0 AND g.product_id IS NOT NULL THEN 1 ELSE 0 END) AS archived_generated
+                FROM products p LEFT JOIN generated_results g ON g.product_id=p.id
+                WHERE p.scope IN ({placeholders})
+                GROUP BY p.scope
+            """, unique):
+                entry = result[row["scope"]]
+                entry["total"] = row["total"] or 0
+                entry["completed"] = row["completed"] or 0
+                entry["running"] = row["running"] or 0
+                entry["pending"] = row["pending"] or 0
+                entry["archived_generated"] = row["archived_generated"] or 0
+            for row in db.execute(f"""
+                SELECT scope, shop_id, MAX(shop_name) AS shop_name, MAX(listed) AS any_listed
+                FROM products WHERE scope IN ({placeholders})
+                GROUP BY scope, shop_id
+                ORDER BY any_listed DESC, shop_id
+            """, unique):
+                label = row["shop_name"] or f"店铺 {row['shop_id']}"
+                shops = result[row["scope"]]["shops"]
+                if label not in shops:
+                    shops.append(label)
+            for row in db.execute(f"SELECT scope, synced_at FROM syncs WHERE scope IN ({placeholders})", unique):
+                result[row["scope"]]["synced_at"] = row["synced_at"]
+        return result
+
     def synchronize(self, scope, rows):
         with self.transaction() as db:
             db.execute("UPDATE products SET listed=0 WHERE scope=?", (scope,))
@@ -291,6 +353,7 @@ class Store:
                 "status": status, "job_status": row["status"], "phase": "images" if image_action else phase,
                 "stage": "正在处理商品图片" if image_action else row["stage"],
                 "preflight_status": row["preflight_status"] or "", "preflight_id": row["preflight_id"],
+                "writeback_status": row["writeback_status"] or "",
                 "run_state": run_state, "queue_position": None, "has_generation": generated,
                 "has_result": generated or bool(row["has_result"]), "can_rerun": Store.can_rerun(row)}
 
@@ -298,12 +361,13 @@ class Store:
         with self.transaction() as db:
             self._recover_preflights(db, scope)
             rows = db.execute("""
-                SELECT id,shop_id,draft_id,shop_name,title,image_url,status,stage,error,last_run_at,
-                       listed,action,phase,view_json IS NOT NULL AS has_result,
+                SELECT p.id,p.shop_id,p.draft_id,p.shop_name,p.title,p.image_url,p.status,p.stage,p.error,p.last_run_at,
+                       p.listed,p.action,p.phase,p.view_json IS NOT NULL AS has_result,
                        g.product_id IS NOT NULL AS has_generation,g.returned_at AS generated_at,g.preflight_status,
-                       g.preflight_attempt AS preflight_id,
+                       g.preflight_attempt AS preflight_id,w.status AS writeback_status,
                        EXISTS(SELECT 1 FROM manual_writebacks WHERE product_id=p.id AND status='running') AS write_in_progress
                 FROM products p LEFT JOIN generated_results g ON g.product_id=p.id
+                LEFT JOIN manual_writebacks w ON w.product_id=p.id AND w.generation_id=g.generation_id
                 WHERE p.scope=? AND p.listed=1
                 ORDER BY p.list_order,p.id
             """, (scope,)).fetchall()
@@ -331,6 +395,7 @@ class Store:
         receipt = dict(status=result.pop("write_status"), message=result.pop("write_message"),
                        updated_at=result.pop("write_time"))
         result["writeback"] = receipt if receipt["status"] else None
+        result["writeback_status"] = receipt["status"] or ""
         result["preflight"] = json.loads(result.pop("preflight_json") or "null")
         return result
 

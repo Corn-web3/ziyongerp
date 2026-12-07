@@ -1,3 +1,48 @@
+.results-toolbar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: -13px 0 12px;
+}
+
+.results-writeback-tabs {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 2px;
+  padding: 3px;
+  border-radius: 10px;
+  background: #edf1eb;
+  border: 1px solid #dfe6dc;
+}
+
+.writeback-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  border: 0;
+  border-radius: 7px;
+  padding: 6px 12px;
+  background: transparent;
+  color: #54655d;
+  font-size: 12px;
+  font-weight: 560;
+  line-height: 1.4;
+  white-space: nowrap;
+  transition: background .12s, color .12s, box-shadow .12s;
+}
+
+.writeback-tab:hover { color: var(--ink); }
+.writeback-tab[aria-selected="true"] { background: #fff; color: var(--ink); box-shadow: 0 1px 2px #1c302d14; }
+.writeback-tab.pending[aria-selected="true"] { color: #8c4c10; }
+.writeback-tab.written[aria-selected="true"] { color: var(--green); }
+.writeback-tab i { width: 6px; height: 6px; border-radius: 50%; flex: none; }
+.writeback-tab.pending i { background: #b4691c; }
+.writeback-tab.written i { background: #2e7d52; }
+.writeback-tab span { font-size: 11px; color: var(--muted); font-variant-numeric: tabular-nums; }
+.writeback-tab[aria-selected="true"] span { color: inherit; opacity: .82; }
+
 .results-browser {
   display: grid;
   grid-template-columns: minmax(250px, 29%) minmax(0, 1fr);
@@ -52,6 +97,11 @@
 .preflight-state { white-space: nowrap; color: var(--green); }
 .preflight-state.running { color: #385d89; }
 .preflight-state.review, .preflight-state.failed { color: #8c5218; }
+.writeback-state { white-space: nowrap; font-weight: 550; }
+.writeback-state.success { color: #276948; }
+.writeback-state.running { color: #385d89; }
+.writeback-state.failed { color: #a13a21; }
+.writeback-state.unknown, .writeback-state.pending { color: #8c5218; }
 .results-index-item-text strong {
   display: -webkit-box;
   overflow: hidden;
@@ -116,6 +166,7 @@
 .results-blank.empty p { max-width: 44em; overflow-wrap: anywhere; }
 
 @media (max-width: 760px) {
+  .results-toolbar { margin: -6px 0 10px; }
   .results-browser { grid-template-columns: minmax(0, 1fr); gap: 12px; }
   .results-index-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; padding: 12px; }
   .results-index-head .search { width: min(50%, 220px); }

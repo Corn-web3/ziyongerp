@@ -141,31 +141,80 @@ def _sku_mapping(detail, source):
     return mapping if len(set(mapping.values())) == len(mapping) else {}
 
 
+def account_scope(app_key, sub_account_id=""):
+    account = json.dumps([str(app_key or "").strip(), str(sub_account_id or "").strip()], ensure_ascii=False)
+    return hashlib.sha256(account.encode("utf-8")).hexdigest()
+
+
+def load_default_credentials():
+    settings = {}
+    use_env = any(os.getenv(key) for key in ("MIAOSHOU_APP_KEY", "MIAOSHOU_APP_SECRET"))
+    if not use_env:
+        path = Path(os.getenv("MIAOSHOU_SETTINGS_PATH") or DEFAULT_SETTINGS).expanduser()
+        if path.is_file():
+            try:
+                settings = json.loads(path.read_text(encoding="utf-8"))
+                if not isinstance(settings, dict):
+                    raise ValueError
+            except (OSError, ValueError):
+                raise MiaoshouGlobalError("无法读取妙手配置，请检查 MIAOSHOU_SETTINGS_PATH。") from None
+    key = os.getenv("MIAOSHOU_APP_KEY") or settings.get("miaoshou_app_key") or ""
+    secret = os.getenv("MIAOSHOU_APP_SECRET") or settings.get("miaoshou_app_secret") or ""
+    if not isinstance(key, str) or not isinstance(secret, str):
+        raise MiaoshouGlobalError("妙手应用 Key 与密钥应为文本。")
+    sub_account = str(os.getenv("MIAOSHOU_SUB_ACCOUNT_ID", settings.get("miaoshou_sub_account_id") or "")).strip()
+    try:
+        interval = float(os.getenv("MIAOSHOU_REQUEST_INTERVAL", settings.get("request_interval", 1.0)))
+        if not math.isfinite(interval) or interval < 0:
+            raise ValueError
+    except (TypeError, ValueError):
+        raise MiaoshouGlobalError("妙手请求间隔必须是非负秒数。") from None
+    return dict(app_key=key.strip(), app_secret=secret.strip(), sub_account_id=sub_account, request_interval=interval)
+
+
+def _default_request_interval():
+    raw = os.getenv("MIAOSHOU_REQUEST_INTERVAL")
+    if raw is None:
+        path = Path(os.getenv("MIAOSHOU_SETTINGS_PATH") or DEFAULT_SETTINGS).expanduser()
+        if path.is_file():
+            try:
+                settings = json.loads(path.read_text(encoding="utf-8"))
+                if isinstance(settings, dict) and "request_interval" in settings:
+                    raw = settings["request_interval"]
+            except (OSError, ValueError):
+                raw = None
+    try:
+        interval = float(1.0 if raw is None else raw)
+        if not math.isfinite(interval) or interval < 0:
+            raise ValueError
+        return interval
+    except (TypeError, ValueError):
+        return 1.0
+
+
 class Miaoshou:
-    def __init__(self):
-        settings = {}
-        use_env = any(os.getenv(key) for key in ("MIAOSHOU_APP_KEY", "MIAOSHOU_APP_SECRET"))
-        if not use_env:
-            path = Path(os.getenv("MIAOSHOU_SETTINGS_PATH") or DEFAULT_SETTINGS).expanduser()
-            if path.is_file():
-                try:
-                    settings = json.loads(path.read_text(encoding="utf-8"))
-                    if not isinstance(settings, dict):
-                        raise ValueError
-                except (OSError, ValueError):
-                    raise MiaoshouGlobalError("无法读取妙手配置，请检查 MIAOSHOU_SETTINGS_PATH。") from None
-        key = os.getenv("MIAOSHOU_APP_KEY") or settings.get("miaoshou_app_key") or ""
-        secret = os.getenv("MIAOSHOU_APP_SECRET") or settings.get("miaoshou_app_secret") or ""
-        if not isinstance(key, str) or not isinstance(secret, str):
-            raise MiaoshouGlobalError("妙手应用 Key 与密钥应为文本。")
-        self._key, self._secret = key.strip(), secret.strip()
-        self._account = str(os.getenv("MIAOSHOU_SUB_ACCOUNT_ID", settings.get("miaoshou_sub_account_id") or "")).strip()
-        try:
-            self._interval = float(os.getenv("MIAOSHOU_REQUEST_INTERVAL", settings.get("request_interval", 1.0)))
-            if not math.isfinite(self._interval) or self._interval < 0:
-                raise ValueError
-        except (TypeError, ValueError):
-            raise MiaoshouGlobalError("妙手请求间隔必须是非负秒数。") from None
+    def __init__(self, *, app_key=None, app_secret=None, sub_account_id=None, request_interval=None):
+        if app_key is None and app_secret is None and sub_account_id is None:
+            defaults = load_default_credentials()
+            self._key = defaults["app_key"]
+            self._secret = defaults["app_secret"]
+            self._account = defaults["sub_account_id"]
+            self._interval = defaults["request_interval"] if request_interval is None else float(request_interval)
+        else:
+            key = "" if app_key is None else app_key
+            secret = "" if app_secret is None else app_secret
+            if not isinstance(key, str) or not isinstance(secret, str):
+                raise MiaoshouGlobalError("妙手应用 Key 与密钥应为文本。")
+            self._key = key.strip()
+            self._secret = secret.strip()
+            self._account = "" if sub_account_id is None else str(sub_account_id).strip()
+            interval = _default_request_interval() if request_interval is None else request_interval
+            try:
+                self._interval = float(interval)
+                if not math.isfinite(self._interval) or self._interval < 0:
+                    raise ValueError
+            except (TypeError, ValueError):
+                raise MiaoshouGlobalError("妙手请求间隔必须是非负秒数。") from None
         self._lock = threading.Lock()
         self._last_call = 0.0
         self._tree_lock = threading.Lock()
@@ -176,8 +225,12 @@ class Miaoshou:
         return bool(self._key and self._secret)
 
     def scope(self):
-        account = json.dumps([self._key, self._account], ensure_ascii=False)
-        return hashlib.sha256(account.encode("utf-8")).hexdigest()
+        return account_scope(self._key, self._account)
+
+    def test_connection(self):
+        data = self._call(LIST, {"pageNo": 1, "pageSize": 1, "filter": {"status": "notPublished"}})
+        total = data.get("total") if isinstance(data, dict) and isinstance(data.get("total"), int) else None
+        return {"ok": True, "total": total}
 
     def _call(self, path, payload):
         if not self.configured:

@@ -1,14 +1,8 @@
-.image-settings-entry span { font-size: 11px; font-weight: 500; padding: 2px 5px; background: #edf4ed; border-radius: 4px; }
 .template-prompt.image-modal { width: min(490px, calc(100vw - 28px)); padding: clamp(16px, 4vw, 24px); font-size: 13px; line-height: 1.6; }
 .image-modal header { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 16px; }
 .image-modal h2 { margin: 0; }
 .image-modal fieldset { border: 0; margin: 0 0 16px; padding: 0; min-width: 0; }
 .image-modal legend { font-weight: 600; margin-bottom: 7px; padding: 0; }
-.image-modal .image-versions label { display: flex; align-items: baseline; gap: 10px; border: 1px solid var(--line); border-radius: 9px; color: var(--muted); padding: 10px 12px; cursor: pointer; }
-.image-modal .image-versions label:has(:checked) { background: #eff5ee; border-color: #96b3a1; }
-.image-modal .image-versions label:has(:disabled) { cursor: not-allowed; }
-.image-versions label + label { margin-top: 7px; }
-.image-versions strong { color: var(--ink); display: block; margin-bottom: 2px; }
 .image-modal input { min-width: 0; margin: 0; accent-color: var(--green); }
 .image-limits, .image-options { display: grid; grid-template-columns: 1fr 1fr; gap: 9px 15px; margin-bottom: 12px; }
 .image-modal .image-limits label, .image-modal .image-options label { display: flex; align-items: center; }

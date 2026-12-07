@@ -119,7 +119,9 @@ export default function WritebackPanel({ product, onReload, imageShortfall, view
       setRecord(currentGeneration ? detail.writeback : null)
       const latest = preflightSnapshot(detail)
       setObserved(latest)
-      if (currentGeneration && latest !== snapshot) onReload()
+      const nextStatus = currentGeneration ? (detail.writeback?.status || '') : ''
+      const prevStatus = product.writeback?.status || ''
+      if (currentGeneration && (latest !== snapshot || nextStatus !== prevStatus)) onReload()
       if (currentGeneration) setViewedId(previous => previous || detail.preflight?.preflight_id)
       setChecking(false)
       setReadError('')

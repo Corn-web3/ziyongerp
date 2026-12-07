@@ -131,7 +131,7 @@ export default function ImageManager({ plan, product, onSaved, onReload, draft, 
   const [prompt, setPrompt] = useState(null)
   const [error, setError] = useState('')
   const submitting = useRef(false)
-  const smart = config?.settings.mode === 'smart' && config.ready
+  const smart = Boolean(config?.ready)
   const lock = imageLock(product)
   const disabled = !!lock || !smart || !!busy
   const malformed = plan && (!Array.isArray(plan.items) || !Array.isArray(plan.selected) ||
@@ -193,7 +193,7 @@ export default function ImageManager({ plan, product, onSaved, onReload, draft, 
   }
   return <div className="image-manager">
     {config && <div className="image-tools">
-      <strong>{plan ? '新版选图' : '稳定版结果'}</strong>
+      <strong>{plan ? '自动去中文选图' : '历史原图结果'}</strong>
       {smart && <div>
           {plan && !malformed && <button className="text-btn" disabled={disabled || !!draft} onClick={() => request('upload')}>添加图片链接</button>}
           {plan && hasReference && <button className="text-btn" disabled={disabled || !!draft} onClick={() => request('generate')}>生成场景图</button>}
@@ -201,8 +201,9 @@ export default function ImageManager({ plan, product, onSaved, onReload, draft, 
       </div>}
       <button type="button" className="text-btn" onClick={config.open}>图片设置</button>
     </div>}
-    {config && !busy && <p className="image-helper">{lock || (!smart ? '在图片设置中启用新版后，可以自动去中文并处理图片。' : !plan
-      ? '保留标题、属性和规格，仅用新版自动筛选并去中文凑齐 5 张主图。' : '自动优先选无中文原图，不足时调用 AI 去中文或补场景图。拖动主图可调整顺序。')}</p>}
+    {config && !busy && <p className="image-helper">{lock || (!smart ? (config.reason || '请先在服务端配置图像编辑工作流与视觉模型。') : !plan
+      ? '该商品为早期未走自动去中文流程的结果，可点击「仅重新处理图片」筛选并去中文凑齐 5 张主图（保留标题、属性和规格）。'
+      : '自动优先选无中文原图，不足时调用 AI 去中文或补场景图。拖动主图可调整顺序。')}</p>}
     {busy && <p className="notice" role="status"><Icon name="sync" className="spin" size={15} />正在{busy === 'process' ? '重新处理图片' : commands[busy]}，完成后会更新预览。可先查看其他商品。</p>}
     {feedback && !busy && !draft && !error && <p role="status" className="notice">{feedback}</p>}
     {error && !prompt && <p className="notice warn" role="alert">{error}</p>}
