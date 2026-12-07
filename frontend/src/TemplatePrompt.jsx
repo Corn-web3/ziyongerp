@@ -5,6 +5,88 @@ import { Icon } from './ui'
 const templatesUrl = 'https://erp.91miaoshou.com/pddkj/move_collect/template_management/sizeChart'
 const miaoshouErpUrl = 'https://erp.91miaoshou.com/'
 
+function validateSaleSizeRows(rows, { editableColor, colorAxisName, axisName, chooseMax }) {
+  if (!rows.length) return `当前草稿缺少可配置的 SKU。`
+  const seenPairs = new Set()
+  const distinctSizes = new Set()
+  for (const row of rows) {
+    if (!row.size_vid) return `请为所有 SKU 选择【${axisName}】。`
+    distinctSizes.add(row.size_vid)
+    const color = editableColor ? String(row.color || '').trim() : ''
+    if (editableColor) {
+      if (!color) return `请填写每个 SKU 的【${colorAxisName || '颜色'}】名称。`
+      if (color.length > 40) return `【${colorAxisName || '颜色'}】名称「${color}」不能超过 40 字。`
+    }
+    const pairKey = editableColor ? color.toLowerCase() + '\0' + row.size_vid : String(row.size_vid)
+    if (seenPairs.has(pairKey)) {
+      return editableColor
+        ? `存在重复的「${colorAxisName || '颜色'} + ${axisName}」组合，请调整颜色名或尺码。`
+        : `存在重复的【${axisName}】选项，请为不同 SKU 选择不同尺码。`
+    }
+    seenPairs.add(pairKey)
+  }
+  if (typeof chooseMax === 'number' && chooseMax > 0 && distinctSizes.size > chooseMax) {
+    return `当前类目【${axisName}】最多只能选择 ${chooseMax} 个尺码（当前选了 ${distinctSizes.size} 个）。`
+  }
+  return ''
+}
+
+function SaleSizeMapper({ rows, setRows, allowedSizeOptions, editableColor, colorAxisName, axisName, chooseMax }) {
+  const options = Array.isArray(allowedSizeOptions) ? allowedSizeOptions : []
+  const [batchVid, setBatchVid] = useState('')
+  function applyAll(vidValue) {
+    setBatchVid(vidValue)
+    const vid = Number(vidValue)
+    if (!vid) return
+    setRows(current => current.map(row => ({ ...row, size_vid: vid })))
+  }
+  function updateRow(skuKey, patch) {
+    setRows(current => current.map(row => row.sku_key === skuKey ? { ...row, ...patch } : row))
+  }
+  return <div className="sale-size-mapper">
+    <div className="sale-size-batch">
+      <span>批量设为同一【{axisName}】</span>
+      <select aria-label={`批量设置${axisName}`} value={batchVid} onChange={e => applyAll(e.target.value)}>
+        <option value="">按行分别选择…</option>
+        {options.map(opt => <option key={opt.vid} value={opt.vid}>{opt.name}</option>)}
+      </select>
+    </div>
+    {typeof chooseMax === 'number' && chooseMax > 0 &&
+      <p className="muted sale-size-hint">该类目【{axisName}】最多可选 {chooseMax} 个尺码；提交后将按以下映射生成并在回传妙手时自动拆分。</p>}
+    <div className="sale-size-table-wrap">
+      <table className="sale-size-table">
+        <thead>
+          <tr>
+            <th>原 SKU 规格</th>
+            {editableColor && <th>{colorAxisName || '颜色/款式'}</th>}
+            <th>{axisName}</th>
+          </tr>
+        </thead>
+        <tbody>
+          {rows.map(row => <tr key={row.sku_key}>
+            <td className="sale-size-orig">
+              <span>{row.original_name}</span>
+              {row.price != null && <small>¥{row.price}</small>}
+            </td>
+            {editableColor && <td>
+              <input type="text" maxLength={40} value={row.color}
+                aria-label={`${row.original_name} 的${colorAxisName || '颜色'}`}
+                onChange={e => updateRow(row.sku_key, { color: e.target.value })} />
+            </td>}
+            <td>
+              <select value={row.size_vid || ''} aria-label={`${row.original_name} 的${axisName}`}
+                onChange={e => updateRow(row.sku_key, { size_vid: e.target.value ? Number(e.target.value) : null })}>
+                <option value="">请选择</option>
+                {options.map(opt => <option key={opt.vid} value={opt.vid}>{opt.name}</option>)}
+              </select>
+            </td>
+          </tr>)}
+        </tbody>
+      </table>
+    </div>
+  </div>
+}
+
 function SaleSizeGuide({ draftId, axisName, kind, embeddedSizes, existingVariants, allowedOptions }) {
   const embedded = Array.isArray(embeddedSizes) ? embeddedSizes : []
   const variants = Array.isArray(existingVariants) ? existingVariants : []
@@ -69,6 +151,10 @@ export async function submitGeneration(product, action, ask) {
         || !Array.isArray(template.choices) || !template.choices.length))) throw error
       const choice = await ask({ product, template, missing, incompatible, saleSizeBlocked })
       if (choice === 'retry') continue
+      if (choice && typeof choice === 'object' && choice.sale_size_choice) {
+        payload.sale_size_choice = choice.sale_size_choice
+        continue
+      }
       if (needsCreate || saleSizeBlocked || !choice) return false
       payload.template_choice = { cid: template.cid, sizeTemplateId: choice.sizeTemplateId, sizeTemplateSource: choice.sizeTemplateSource }
     }
@@ -82,40 +168,80 @@ export default function TemplatePrompt({ prompt, onClose }) {
     cid, category_name: name, category_path: path, choices, reason,
     axis_name: axisName = '尺码', kind, embedded_sizes: embeddedSizes,
     existing_variants: existingVariants, allowed_options: allowedOptions,
+    can_configure: canConfigure, choose_max: chooseMax,
+    color_axis_name: colorAxisName = '颜色', editable_color: editableColor = false,
+    allowed_size_options: allowedSizeOptions, sku_rows: skuRows,
     recommended_columns: recommendedColumns, compatible_columns: compatibleColumns,
     incompatible_columns: incompatibleColumns, existing_templates: existingTemplates,
   } = template
+  const configurableSaleSize = Boolean(
+    saleSizeBlocked && canConfigure && Array.isArray(skuRows) && skuRows.length > 0
+    && Array.isArray(allowedSizeOptions) && allowedSizeOptions.length > 0
+  )
   const label = path || name || '类目 ' + cid
   const dialog = useRef(null)
   const [index, setIndex] = useState('')
   const [opened, setOpened] = useState(false)
+  const [mappedRows, setMappedRows] = useState(() => (Array.isArray(skuRows) ? skuRows.map(row => ({
+    sku_key: row.sku_key,
+    original_name: row.original_name,
+    price: row.price,
+    color: row.suggested_color || '',
+    size_vid: row.suggested_size_vid ?? null,
+  })) : []))
   useEffect(() => {
     const el = dialog.current
     el.showModal()
     return () => el.close()
   }, [])
 
-  const title = saleSizeBlocked ? `需先在妙手调整必填规格【${axisName}】`
-    : incompatible ? '当前没有兼容的尺码模板'
-      : missing ? '缺少必填尺码表模板' : '选择尺码表模板'
-  const description = saleSizeBlocked
-    ? '本次生成尚未启动。当前草稿的必填销售规格无法自动补填，请先到妙手草稿手动调整并保存，再回来重新检查。'
-    : incompatible
-      ? '本次生成尚未启动。当前类目下的尺码模板与本商品不兼容，请先到妙手创建并保存兼容模板，再回来执行。'
-      : missing
-        ? '本次生成尚未启动。请先到妙手创建并保存模板，再回来执行。'
-        : '这个类目有多个可用模板，请选择本次生成要使用的模板。'
+  const mappingError = configurableSaleSize
+    ? validateSaleSizeRows(mappedRows, { editableColor, colorAxisName, axisName, chooseMax })
+    : ''
 
-  return <dialog className="template-prompt" ref={dialog} aria-labelledby="template-prompt-title"
+  function submitSaleSize() {
+    if (mappingError) return
+    onClose({
+      sale_size_choice: {
+        cid: String(cid),
+        axis_name: axisName,
+        rows: mappedRows.map(row => ({
+          sku_key: row.sku_key,
+          size_vid: row.size_vid,
+          ...(editableColor ? { color: row.color.trim() } : {}),
+        })),
+      },
+    })
+  }
+
+  const title = configurableSaleSize ? `确认必填规格【${axisName}】映射`
+    : saleSizeBlocked ? `需先在妙手调整必填规格【${axisName}】`
+      : incompatible ? '当前没有兼容的尺码模板'
+        : missing ? '缺少必填尺码表模板' : '选择尺码表模板'
+  const description = configurableSaleSize
+    ? `本次生成尚未启动，无需打开妙手。请直接为下列 SKU 指定官方【${axisName}】，确认后即可生成并在回传妙手时自动拆分写入。`
+    : saleSizeBlocked
+      ? '本次生成尚未启动。当前草稿的必填销售规格无法自动补填，请先到妙手草稿手动调整并保存，再回来重新检查。'
+      : incompatible
+        ? '本次生成尚未启动。当前类目下的尺码模板与本商品不兼容，请先到妙手创建并保存兼容模板，再回来执行。'
+        : missing
+          ? '本次生成尚未启动。请先到妙手创建并保存模板，再回来执行。'
+          : '这个类目有多个可用模板，请选择本次生成要使用的模板。'
+
+  return <dialog className={'template-prompt' + (configurableSaleSize ? ' wide' : '')} ref={dialog} aria-labelledby="template-prompt-title"
     aria-describedby="template-prompt-description" onCancel={event => { event.preventDefault(); onClose() }}>
     <h2 id="template-prompt-title">{title}</h2>
     <p className="muted" id="template-prompt-description">{description}</p>
     <dl className="metadata">
       <div><dt>商品 · 草稿 ID {product.draft_id}</dt><dd>{product.title || '无标题商品'}</dd></div>
       <div><dt>类目 ID {cid}</dt><dd>{label}</dd></div>
-      {(incompatible || saleSizeBlocked) && reason && <div><dt>{saleSizeBlocked ? '拦截原因' : '不兼容原因'}</dt><dd>{reason}</dd></div>}
+      {(incompatible || saleSizeBlocked) && reason && <div><dt>{saleSizeBlocked ? '说明' : '不兼容原因'}</dt><dd>{reason}</dd></div>}
     </dl>
-    {saleSizeBlocked && <SaleSizeGuide draftId={product.draft_id} axisName={axisName} kind={kind}
+    {configurableSaleSize && <SaleSizeMapper rows={mappedRows} setRows={setMappedRows}
+      allowedSizeOptions={allowedSizeOptions} editableColor={editableColor}
+      colorAxisName={colorAxisName} axisName={axisName} chooseMax={chooseMax} />}
+    {configurableSaleSize && mappingError && <p className="notice warn" role="alert">{mappingError}</p>}
+    {saleSizeBlocked && !configurableSaleSize && <SaleSizeGuide draftId={product.draft_id} axisName={axisName} kind={kind}
       embeddedSizes={embeddedSizes} existingVariants={existingVariants} allowedOptions={allowedOptions} />}
     {needsCreate && <TemplateCreationGuide label={label} recommendedColumns={recommendedColumns}
       compatibleColumns={compatibleColumns} incompatibleColumns={incompatibleColumns} existingTemplates={existingTemplates} />}
@@ -129,25 +255,33 @@ export default function TemplatePrompt({ prompt, onClose }) {
     </label>}
     {opened && <div className="notice" role="status">
       <span>{saleSizeBlocked
-        ? '已打开妙手后台，按上方步骤修改并保存草稿后，点击下方「已修改，重新检查」即可继续执行。'
+        ? '已打开妙手后台，如已在妙手手动修改并保存草稿，可直接关闭弹窗或重新点击「执行」。'
         : '已打开妙手尺码表模板页，按上方说明创建并保存后，回到本页重新点击「执行」即可。'}</span>
     </div>}
     <footer>
       <button className="text-btn" onClick={() => onClose()}>{opened ? '关闭' : '取消'}</button>
-      {saleSizeBlocked
+      {configurableSaleSize
         ? <>
             <a className="text-btn template-link" href={miaoshouErpUrl} target="_blank" rel="noopener noreferrer" onClick={() => setOpened(true)}>
               <Icon name="external" size={14} />
-              去妙手修改草稿
+              去妙手修改
             </a>
-            <button className="sync-btn" onClick={() => onClose('retry')}>已修改，重新检查</button>
+            <button className="sync-btn" disabled={Boolean(mappingError)} onClick={submitSaleSize}>按此规格生成</button>
           </>
-        : needsCreate
-          ? <a className="sync-btn" href={templatesUrl} target="_blank" rel="noopener noreferrer" onClick={() => setOpened(true)}>
-              <Icon name="external" size={14} />
-              去妙手创建模板
-            </a>
-          : <button className="sync-btn" disabled={index === ''} onClick={() => onClose(choices[index])}>继续执行</button>}
+        : saleSizeBlocked
+          ? <>
+              <a className="text-btn template-link" href={miaoshouErpUrl} target="_blank" rel="noopener noreferrer" onClick={() => setOpened(true)}>
+                <Icon name="external" size={14} />
+                去妙手修改草稿
+              </a>
+              <button className="sync-btn" onClick={() => onClose('retry')}>已修改，重新检查</button>
+            </>
+          : needsCreate
+            ? <a className="sync-btn" href={templatesUrl} target="_blank" rel="noopener noreferrer" onClick={() => setOpened(true)}>
+                <Icon name="external" size={14} />
+                去妙手创建模板
+              </a>
+            : <button className="sync-btn" disabled={index === ''} onClick={() => onClose(choices[index])}>继续执行</button>}
     </footer>
   </dialog>
 }

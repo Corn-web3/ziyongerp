@@ -116,7 +116,7 @@ class ServerTests(unittest.TestCase):
         body = {"generation_id": "old", "action": "upload", "file": "x" * 6000}
         self.assertEqual(self.request("GET", path)[0], 404)
         self.assertEqual(self.request("POST", path, body, origin="https://wrong.example")[0], 403)
-        self.assertEqual(self.request("POST", f"/api/products/{uid}/run", body)[0], 413)
+        self.assertEqual(self.request("POST", f"/api/products/{uid}/run", {"file": "x" * 70000})[0], 413)
         self.app.change_images.assert_not_called()
         self.assertEqual(self.request("POST", path, body), (200, {"generation_id": "new"}))
         self.app.change_images.assert_called_once_with(uid, body)
@@ -170,6 +170,9 @@ class ServerTests(unittest.TestCase):
         choice = {"template_choice": {"cid": "3", "sizeTemplateId": "4", "sizeTemplateSource": "erp"}}
         self.assertEqual(self.request("POST", path, choice)[0], 202)
         self.app.run.assert_called_with(uid, choice)
+        sale_choice = {"sale_size_choice": {"cid": "3", "axis_name": "尺码", "rows": [{"sku_key": ";a;", "size_vid": 1}]}}
+        self.assertEqual(self.request("POST", path, sale_choice)[0], 202)
+        self.app.run.assert_called_with(uid, sale_choice)
         self.assertEqual(self.request("POST", path, {**choice, "skip": True})[0], 400)
 
     def test_writeback_route_preserves_business_receipt_and_error(self):

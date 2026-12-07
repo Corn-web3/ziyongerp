@@ -232,8 +232,12 @@ export default function WritebackPanel({ product, onReload, imageShortfall, view
     {!outdated && status !== 'success' && imageShortfall && <p className="notice warn" role="status">{imageShortfall}</p>}
     {!outdated && status !== 'success' && saleSizeAutofill && <div className={'notice' + (saleSizeAutofill.warning ? ' warn' : '')} role="status">
       <Icon name="info" size={17} />
-      <div><strong>回传时将自动补填销售规格「{saleSizeAutofill.axis_name} = {saleSizeAutofill.option_name}」</strong>
-        <p>原草稿该必填规格为空，本次回传将自动补填为 {saleSizeAutofill.option_name}，并同步更新 {saleSizeAutofill.sku_count} 个 SKU。</p>
+      <div><strong>{saleSizeAutofill.mode === 'split'
+        ? `回传时将自动拆分销售规格「${saleSizeAutofill.axis_name}：${saleSizeAutofill.option_name}」`
+        : `回传时将自动补填销售规格「${saleSizeAutofill.axis_name} = ${saleSizeAutofill.option_name}」`}</strong>
+        <p>{saleSizeAutofill.mode === 'split'
+          ? `原草稿该必填规格为空，本次回传将${saleSizeAutofill.source === 'manual' ? '按已确认的映射' : '自动'}拆分规格并同步更新 ${saleSizeAutofill.sku_count} 个 SKU。`
+          : `原草稿该必填规格为空，本次回传将自动补填为 ${saleSizeAutofill.option_name}，并同步更新 ${saleSizeAutofill.sku_count} 个 SKU。`}</p>
         {saleSizeAutofill.warning && <p>{saleSizeAutofill.warning}</p>}
       </div>
     </div>}

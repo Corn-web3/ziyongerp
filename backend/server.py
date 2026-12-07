@@ -104,6 +104,8 @@ def make_handler(app, dist, token_path, env_managed=False):
                     limit = 7 * 1024 * 1024 if images else 2 * 1024 * 1024 if is_resolve else 4096
                     if path == "/api/guide-settings":
                         limit = 16 * 1024
+                    elif match and match.group(2) in ("/run", "/rerun"):
+                        limit = 64 * 1024
                     if not 0 <= size <= limit:
                         raise RequestError("请求体过大", 413)
                     body = json.loads(self.rfile.read(size)) if size else {}
@@ -130,7 +132,7 @@ def make_handler(app, dist, token_path, env_managed=False):
                     if match and match.group(2) == "/rerun":
                         return self.reply(app.rerun(match.group(1), body), 202)
                     if match and match.group(2) == "/run":
-                        if not isinstance(body, dict) or set(body) - {"template_choice"}:
+                        if not isinstance(body, dict) or set(body) - {"template_choice", "sale_size_choice"}:
                             raise RequestError("执行参数有误。")
                         uid = match.group(1)
                         return self.reply(app.run(uid, body) if body else app.run(uid), 202)

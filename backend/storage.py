@@ -95,6 +95,8 @@ class Store:
                 db.execute("ALTER TABLE generated_results ADD COLUMN price_bases_json TEXT")
             if "template_choice_json" not in result_columns:
                 db.execute("ALTER TABLE generated_results ADD COLUMN template_choice_json TEXT")
+            if "sale_size_plan_json" not in result_columns:
+                db.execute("ALTER TABLE generated_results ADD COLUMN sale_size_plan_json TEXT")
             # Replacing a generation atomically discards its report and invalidates its worker.
             for column in ("preflight_status", "preflight_attempt", "preflight_json"):
                 if column not in result_columns:
@@ -315,7 +317,7 @@ class Store:
                    g.product_id IS NOT NULL AS has_generation,g.returned_at AS generated_at,
                    g.raw_json AS generated_raw,g.before_json AS generated_before,
                    g.verification_json AS generated_verification,g.generation_id,g.attribute_review_json,
-                   g.price_bases_json,g.template_choice_json,w.approved_attributes_json,
+                   g.price_bases_json,g.template_choice_json,g.sale_size_plan_json,w.approved_attributes_json,
                    g.preflight_status,g.preflight_attempt AS preflight_id,g.preflight_json,
                    w.status AS write_status,w.message AS write_message,w.updated_at AS write_time,
                    EXISTS(SELECT 1 FROM manual_writebacks WHERE product_id=p.id AND status='running') AS write_in_progress
@@ -588,7 +590,7 @@ class Store:
         return dict(status=status, message=message, updated_at=updated_at)
 
     def received(self, uid, job, raw, before, shop, draft, *, attribute_review=None, price_bases=None,
-                 template_choice=None):
+                 template_choice=None, sale_size_plan=None):
         """Commit the worker response and its preview together before any read-back."""
         response = encode(raw)
         with self.transaction() as db:
@@ -600,12 +602,13 @@ class Store:
                 db.execute("""
                     INSERT OR REPLACE INTO generated_results
                         (product_id,returned_at,raw_json,before_json,verification_json,generation_id,
-                         attribute_review_json,price_bases_json,template_choice_json)
-                    VALUES(?,?,?,?,NULL,?,?,?,?)
+                         attribute_review_json,price_bases_json,template_choice_json,sale_size_plan_json)
+                    VALUES(?,?,?,?,NULL,?,?,?,?,?)
                 """, (uid, now(), response, encode(before), job,
                       encode(attribute_review) if attribute_review is not None else None,
                       encode(price_bases) if price_bases else None,
-                      encode(template_choice) if template_choice is not None else None))
+                      encode(template_choice) if template_choice is not None else None,
+                      encode(sale_size_plan) if sale_size_plan is not None else None))
 
     def claim(self, uid, scope, job, expected_action=None):
         with self.transaction() as db:

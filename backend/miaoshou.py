@@ -20,7 +20,8 @@ from .guides import binding, guide_info, missing_message, platform_flag
 from .return_checks import return_gaps
 from .results import native_size_charts, populated_native_chart, required_chart_error
 from .sale_attributes import (apply_autofilled_size_to_draft, inject_autofilled_size_axis,
-                              migrated_sku_key_map, plan_required_sale_size, sync_size_chart_names)
+                              inject_sale_size_notes, migrated_sku_key_map, plan_required_sale_size,
+                              sync_size_chart_names)
 from .size_chart_return import coze_size_rows, mapped_size_chart
 from .size_templates import (AmbiguousSizeTemplateError, IncompatibleSizeTemplateError,
                              NoSizeTemplateError, resolve_size_template)
@@ -263,7 +264,7 @@ class Miaoshou:
 
     def _prepare_return(self, shop_id, draft_id, before, result, *, approved_attribute_pids=(),
                         price_bases=None, preferred_template=None, template_choice=None, repair_patches=(),
-                        context=None, guide_config=None):
+                        context=None, guide_config=None, sale_size_choice=None, saved_sale_plan=None):
         shop_id, draft_id = _id(shop_id, "店铺"), _id(draft_id, "草稿")
         # Only dry runs can supply a per-task snapshot. A real save always
         # re-reads the live draft, rules and template independently.
@@ -272,10 +273,11 @@ class Miaoshou:
         if context.get("identity") != (shop_id, draft_id):
             context.clear()
             context["identity"] = (shop_id, draft_id)
-        if "current" not in context:
+        if "raw_current" not in context:
             self.unpublished(shop_id, draft_id)
-            context["current"] = self.detail(shop_id, draft_id)
-        current = context["current"]
+            context["raw_current"] = self.detail(shop_id, draft_id)
+            context["current"] = context["raw_current"]
+        current = context["raw_current"]
         if str(current.get("cid")) != str(before.get("cid")):
             raise ReturnValidationError("妙手草稿类目已变化，请重新生成后再回传。")
         if template_choice is not None and (not isinstance(template_choice, dict)
@@ -295,14 +297,35 @@ class Miaoshou:
         template_unsupported = False
         receipt = {}
         autofilled_size = ""
+        split_summary = ""
         try:
-            sale_plan = plan_required_sale_size(current, category_rules)
+            sale_plan = plan_required_sale_size(current, category_rules, sale_size_choice=sale_size_choice)
             if sale_plan.get("status") == "blocked":
                 raise ValueError(sale_plan.get("reason") or "妙手必填销售规格为空，请先在妙手补选后再回传。")
+            is_split = sale_plan.get("status") == "split"
             if sale_plan.get("status") == "autofill":
                 autofilled_size = str((sale_plan.get("option") or {}).get("name") or "")
+            elif is_split:
+                if (current.get("saleAttributes") != before.get("saleAttributes")
+                        or set(current.get("skuMap") or {}) != set(before.get("skuMap") or {})):
+                    raise ValueError("妙手商品的销售规格或 SKU 在生成后已修改，请重新生成后再回传。")
+                split_summary = " / ".join(
+                    str(opt.get("name") or "").strip() for opt in (sale_plan.get("size_options") or [])
+                    if isinstance(opt, dict) and str(opt.get("name") or "").strip()
+                )
+            elif isinstance(saved_sale_plan, dict) and saved_sale_plan.get("status") == "split":
+                expected = apply_autofilled_size_to_draft(before, saved_sale_plan)
+                if set(current.get("skuMap") or {}) != set(expected.get("skuMap") or {}):
+                    raise ValueError("妙手商品的销售规格或 SKU 已变化，请重新生成后再回传。")
             effective_current = apply_autofilled_size_to_draft(current, sale_plan)
             effective_before = apply_autofilled_size_to_draft(before, sale_plan)
+            if is_split:
+                context["current"] = effective_current
+            elif isinstance(saved_sale_plan, dict) and saved_sale_plan.get("status") == "split":
+                effective_before = apply_autofilled_size_to_draft(before, saved_sale_plan)
+                context["current"] = current
+            else:
+                context["current"] = current
             chart = result.get("size_chart") or {}
             if not allow_estimated_net_weight() and any(
                     cell.get("basis") == "estimated" and ("g" in cell or cell.get("field") in ("净重", "净重量"))
@@ -311,7 +334,7 @@ class Miaoshou:
                 raise ValueError("当前配置已关闭净重推断，请补充商品实际净重后再回传。")
             chart_rows = coze_size_rows(result)
             selected_template = None
-            chart_rules = {**category_rules, **({"saleSizeAutofill": sale_plan} if autofilled_size else {})}
+            chart_rules = {**category_rules, **({"saleSizeAutofill": sale_plan} if (autofilled_size or is_split) else {})}
             required = category_rules.get("requiredSizeChart") is True or chart.get("required") is True
             template_required = category_rules.get("requiredSizeTemplate")
             if not isinstance(template_required, bool):
@@ -366,7 +389,9 @@ class Miaoshou:
                     raise SizeChartRepairNeeded(chart_error, effective_current, chart_rules)
                 raise ValueError(chart_error)
             context["package_estimates"] = {}
-            payload = build_return_draft(shop_id, draft_id, before, current, result,
+            draft_before = effective_before if (is_split or (isinstance(saved_sale_plan, dict) and saved_sale_plan.get("status") == "split")) else before
+            draft_current = effective_current if is_split else current
+            payload = build_return_draft(shop_id, draft_id, draft_before, draft_current, result,
                                          attribute_rules=rules, approved_attribute_pids=approved_attribute_pids,
                                          price_bases=price_bases, repair_patches=repair_patches,
                                          live_fingerprints=context.setdefault("image_fingerprints", {}),
@@ -378,7 +403,7 @@ class Miaoshou:
             context["sku_key_map"] = sku_key_map
             if chart_rows:
                 size_rows = result["size_chart"].get("size_rows")
-                product_level = (not result["size_chart"].get("rows")) or (bool(autofilled_size) and bool(size_rows))
+                product_level = (not result["size_chart"].get("rows")) or (bool(autofilled_size or is_split) and bool(size_rows))
                 payload["sizeCharts"] = mapped_size_chart(
                     size_rows if product_level and size_rows else chart_rows,
                     effective_before, effective_current, template, definition,
@@ -396,18 +421,21 @@ class Miaoshou:
             raise ReturnValidationError(str(exc)) from exc
         except (KeyError, TypeError, AttributeError) as exc:
             raise ReturnValidationError("生成结果或妙手草稿的字段格式不完整，无法组装回传数据。") from exc
+        size_note_label = f"补填尺码：{autofilled_size}" if autofilled_size else (f"拆分尺码：{split_summary}" if split_summary else "")
         return ({"detailId": int(draft_id), "shopId": int(shop_id), "shopCollectItemInfo": payload},
-                receipt, category_rules.get("requiredSizeChart") is True, autofilled_size, sku_key_map)
+                receipt, category_rules.get("requiredSizeChart") is True, size_note_label, sku_key_map)
 
     def prepare_return(self, shop_id, draft_id, before, result, *, approved_attribute_pids=(),
-                       price_bases=None, preferred_template=None, template_choice=None, repair_patches=()):
+                       price_bases=None, preferred_template=None, template_choice=None, repair_patches=(),
+                       sale_size_choice=None, saved_sale_plan=None):
         return self.dry_run_return(shop_id, draft_id, before, result, approved_attribute_pids=approved_attribute_pids,
                                    price_bases=price_bases, preferred_template=preferred_template,
-                                   template_choice=template_choice, repair_patches=repair_patches)
+                                   template_choice=template_choice, repair_patches=repair_patches,
+                                   sale_size_choice=sale_size_choice, saved_sale_plan=saved_sale_plan)
 
     def dry_run_return(self, shop_id, draft_id, before, result, *, approved_attribute_pids=(),
                        price_bases=None, preferred_template=None, template_choice=None, repair_patches=(),
-                       context=None, guide_config=None):
+                       context=None, guide_config=None, sale_size_choice=None, saved_sale_plan=None):
         """Build the complete outgoing request without dispatching a save.
 
         Pass the same empty dict across one repair loop to reuse its read-only
@@ -419,7 +447,8 @@ class Miaoshou:
             body, _, _, _, _ = self._prepare_return(
                 shop_id, draft_id, before, result, approved_attribute_pids=approved_attribute_pids,
                 price_bases=price_bases, preferred_template=preferred_template, template_choice=template_choice,
-                repair_patches=repair_patches, context=context, guide_config=guide_config)
+                repair_patches=repair_patches, context=context, guide_config=guide_config,
+                sale_size_choice=sale_size_choice, saved_sale_plan=saved_sale_plan)
         except MiaoshouError as exc:
             exc.repair_draft = context.get("current")
             exc.repair_rules = context.get("rules")
@@ -428,14 +457,15 @@ class Miaoshou:
 
     def return_generated(self, shop_id, draft_id, before, result, *, approved_attribute_pids=(),
                          price_bases=None, preferred_template=None, template_receipt=None, template_choice=None,
-                         repair_patches=(), guide_config=None):
+                         repair_patches=(), guide_config=None, sale_size_choice=None, saved_sale_plan=None):
         # Never reuse a preflight snapshot for a real save.
         current = {}
-        body, receipt, chart_required, autofilled_size, sku_key_map = self._prepare_return(
+        body, receipt, chart_required, size_note_label, sku_key_map = self._prepare_return(
             shop_id, draft_id, before, result,
             approved_attribute_pids=approved_attribute_pids,
             price_bases=price_bases, preferred_template=preferred_template, template_choice=template_choice,
-            repair_patches=repair_patches, context=current, guide_config=guide_config)
+            repair_patches=repair_patches, context=current, guide_config=guide_config,
+            sale_size_choice=sale_size_choice, saved_sale_plan=saved_sale_plan)
         try:
             draft = validation_draft(body["shopCollectItemInfo"], sku_key_map)
             _, issues = return_gaps(draft, current["rules"], result, package_estimates=current["package_estimates"])
@@ -451,7 +481,7 @@ class Miaoshou:
                 template_receipt["skuKeyMap"] = sku_key_map
         tables = body["shopCollectItemInfo"].get("sizeCharts") or []
         row_count = sum(len(table.get("sizeItems") or []) for table in tables)
-        size_note = f"（已自动补填尺码：{autofilled_size}）" if autofilled_size else ""
+        size_note = f"（已自动{size_note_label}）" if size_note_label else ""
         if row_count:
             return f"妙手已确认保存当前商品草稿{size_note}，本次提交尺码表共 {row_count} 行。"
         if receipt.get("sizeChartTemplate", {}).get("status") == "unsupported":
@@ -601,7 +631,7 @@ class Miaoshou:
         except (AttributeError, TypeError, KeyError):
             return {"status": "unavailable", "reason": "妙手尺码模板格式异常。"}
 
-    def generation_rules(self, shop_id, detail, *, preferred_template=None, template_choice=None):
+    def generation_rules(self, shop_id, detail, *, preferred_template=None, template_choice=None, sale_size_choice=None):
         """Check category requirements without fetching the source product or starting generation."""
         shop_id = _id(shop_id, "店铺")
         if str(detail.get("shopId")) != shop_id:
@@ -611,13 +641,14 @@ class Miaoshou:
         context_rules = {k: rules[k] for k in ("requiredSizeChart", "requiredSizeTemplate") if k in rules}
         if any(type(value) is not bool for value in context_rules.values()):
             raise MiaoshouError("妙手类目规则中的尺码表或模板必填标志格式异常，请重新检查后再生成。")
-        sale_plan = plan_required_sale_size(detail, rules)
-        if sale_plan.get("status") in ("autofill", "blocked"):
+        sale_plan = plan_required_sale_size(detail, rules, sale_size_choice=sale_size_choice)
+        if sale_plan.get("status") in ("autofill", "split", "blocked"):
             context_rules["saleSizeAutofill"] = sale_plan
+        template_detail = apply_autofilled_size_to_draft(detail, sale_plan) if sale_plan.get("status") == "split" else detail
         if (context_rules.get("requiredSizeChart") or context_rules.get("requiredSizeTemplate")
                 or detail.get("sizeTemplateId") or detail.get("sizeCharts") or template_choice is not None):
             template = self._workflow_size_template(
-                cid, detail, preferred_template=preferred_template, template_choice=template_choice,
+                cid, template_detail, preferred_template=preferred_template, template_choice=template_choice,
                 required_template=context_rules.get("requiredSizeTemplate"))
             if template_choice is not None and template["status"] == "selected":
                 template["_userSelected"] = True
@@ -627,7 +658,7 @@ class Miaoshou:
             context_rules["productAttributeRules"] = attribute_generation_rules(rules["productAttributeRules"])
         return context_rules
 
-    def workflow_input(self, shop_id, draft_id, detail, *, preferred_template=None, prepared_rules=None):
+    def workflow_input(self, shop_id, draft_id, detail, *, preferred_template=None, prepared_rules=None, sale_size_choice=None):
         shop_id, draft_id = _id(shop_id, "店铺"), _id(draft_id, "草稿")
         if str(detail.get("shopId")) != shop_id or str(detail.get("detailId")) != draft_id:
             raise MiaoshouError("工作流输入与所选店铺草稿不一致。")
@@ -647,16 +678,28 @@ class Miaoshou:
             if source:
                 source = {**source, "commonCollectBoxDetailId": common_id}
         context_rules = (prepared_rules if prepared_rules is not None else
-                         self.generation_rules(shop_id, detail, preferred_template=preferred_template))
+                         self.generation_rules(shop_id, detail, preferred_template=preferred_template,
+                                               sale_size_choice=sale_size_choice))
         sale_plan = context_rules.get("saleSizeAutofill") or {}
-        coze_detail = inject_autofilled_size_axis(detail, sale_plan) if sale_plan.get("status") == "autofill" else detail
+        raw_sku_map = _sku_mapping(detail, source)
+        if sale_plan.get("status") == "split":
+            coze_detail = apply_autofilled_size_to_draft(detail, sale_plan)
+            source = inject_sale_size_notes(source, sale_plan)
+            key_map = sale_plan.get("sku_key_map") or {}
+            sku_map = {key_map.get(k, k): v for k, v in raw_sku_map.items()}
+        elif sale_plan.get("status") == "autofill":
+            coze_detail = inject_autofilled_size_axis(detail, sale_plan)
+            sku_map = raw_sku_map
+        else:
+            coze_detail = detail
+            sku_map = raw_sku_map
         categories = source.get("cateList")
         category = detail.get("category") or detail.get("categoryName") or ""
         if not category and isinstance(categories, list) and categories and isinstance(categories[-1], str):
             category = categories[-1]
         return {
             "detail": coze_detail, "source": source, "common_id": common_id or None,
-            "sku_mapping": _sku_mapping(detail, source),
+            "sku_mapping": sku_map,
             "rules": context_rules,
             "category": category, "image_mode": "edit", "image_limit": 5,
         }

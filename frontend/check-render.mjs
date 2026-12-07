@@ -135,18 +135,29 @@ try {
     const saleBlockedTemplate = {
       cid: '3500', category_name: '宠物项圈', category_path: '宠物用品 > 宠物项圈',
       axis_name: '尺码', kind: 'embedded_sizes',
-      embedded_sizes: ['S', '18cm', 'M', '23cm'],
-      existing_variants: ['蓝色 S 18cm', '蓝色 M 23cm'],
+      embedded_sizes: ['18cm', '23cm'],
+      existing_variants: ['蓝色 18cm', '蓝色 23cm'],
       allowed_options: ['S', 'M', 'L'],
-      reason: '生成前发现必填销售规格【尺码】为空，且现有规格名称已包含多个尺码字样（S、18cm、M、23cm），不能自动补为均码。',
+      can_configure: true, choose_max: 10, color_axis_name: '颜色', editable_color: true,
+      allowed_size_options: [{ vid: 1, name: 'S' }, { vid: 2, name: 'M' }, { vid: 3, name: 'L' }],
+      sku_rows: [
+        { sku_key: ';a;', original_name: '蓝色 18cm', price: 12, suggested_color: '蓝色', suggested_size_vid: 1 },
+        { sku_key: ';b;', original_name: '蓝色 23cm', price: 15, suggested_color: '蓝色', suggested_size_vid: 2 },
+      ],
+      reason: '无法全自动唯一拆分。请在弹窗中确认各 SKU 对应的尺码后直接生成。',
     }
     const saleMarkup = render(TemplatePrompt, {
       prompt: { product: { ...collection[0], draft_id: '3586732358' }, template: saleBlockedTemplate, saleSizeBlocked: true },
     })
     assert.match(saleMarkup,
-      /需先在妙手调整必填规格【尺码】.*3586732358.*检测到的混写尺码.*S、18cm、M、23cm.*妙手可选【尺码】.*S、M、L.*去妙手修改草稿.*已修改，重新检查/s)
+      /确认必填规格【尺码】映射.*3586732358.*批量设为同一【尺码】.*蓝色 18cm.*按此规格生成/s)
+    const fallbackMarkup = render(TemplatePrompt, {
+      prompt: { product: { ...collection[0], draft_id: '3586732358' }, template: { ...saleBlockedTemplate, can_configure: false }, saleSizeBlocked: true },
+    })
+    assert.match(fallbackMarkup, /需先在妙手调整必填规格【尺码】.*去妙手修改草稿.*已修改，重新检查/s)
     let calls = 0
-    globalThis.fetch = async () => {
+    let secondBody = null
+    globalThis.fetch = async (url, init) => {
       calls += 1
       if (calls === 1) {
         return {
@@ -154,14 +165,22 @@ try {
           json: async () => ({ error: saleBlockedTemplate.reason, code: 'sale_size_blocked', template: saleBlockedTemplate }),
         }
       }
+      secondBody = JSON.parse(init?.body || '{}')
       return { ok: true, status: 202, json: async () => ({ job_status: 'running' }) }
     }
     let saleAsked = null
-    const retried = await submitGeneration(collection[0], 'run', async req => { saleAsked = req; return 'retry' })
+    const submittedChoice = {
+      cid: '3500', axis_name: '尺码',
+      rows: [{ sku_key: ';a;', size_vid: 1, color: '蓝色' }, { sku_key: ';b;', size_vid: 2, color: '蓝色' }],
+    }
+    const retried = await submitGeneration(collection[0], 'run', async req => {
+      saleAsked = req
+      return { sale_size_choice: submittedChoice }
+    })
     assert.equal(retried, true)
     assert.equal(calls, 2)
     assert.equal(saleAsked?.saleSizeBlocked, true)
-    assert.equal(saleAsked?.template?.cid, '3500')
+    assert.deepEqual(secondBody?.sale_size_choice, submittedChoice)
   } finally {
     globalThis.fetch = prevFetch
   }

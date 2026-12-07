@@ -212,7 +212,7 @@ def repair_required_chart(result, draft, rules, estimate=None):
                 complete_native = len(labels) == len(names) and names == set(labels)
             if not names:
                 return _incomplete(result, chart, "草稿原表缺少必填值，无法与在售尺码唯一对应")
-        autofill_active = isinstance(rules.get("saleSizeAutofill"), dict) and rules["saleSizeAutofill"].get("status") == "autofill"
+        autofill_active = isinstance(rules.get("saleSizeAutofill"), dict) and rules["saleSizeAutofill"].get("status") in ("autofill", "split")
         source_chart = {} if reuse else ({**chart, "rows": []} if autofill_active and chart.get("size_rows") else chart)
         columns, scope, sku_sizes, bounds, existing = _chart_inputs(source_chart, draft, template)
         if complete_native:

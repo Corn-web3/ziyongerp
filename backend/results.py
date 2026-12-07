@@ -301,7 +301,7 @@ def required_chart_error(result, before, rules=None):
             return "扣子返回的尺码模板与本次妙手所选模板不一致，请重新执行。"
         rows = chart.get("rows")
         size_rows = chart.get("size_rows")
-        autofill_active = _mapping(rules.get("saleSizeAutofill")).get("status") == "autofill"
+        autofill_active = _mapping(rules.get("saleSizeAutofill")).get("status") in ("autofill", "split")
         product_level = (not rows) or (autofill_active and bool(size_rows))
         try:
             mapped_size_items(size_rows if product_level and size_rows else rows, _mapping(before), selected,

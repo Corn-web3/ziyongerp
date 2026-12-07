@@ -70,6 +70,39 @@ def _template_choice(body):
     return choice
 
 
+def _sale_size_choice(body):
+    if "sale_size_choice" not in body:
+        return None
+    choice = body["sale_size_choice"]
+    if not isinstance(choice, dict) or set(choice) - {"cid", "axis_name", "rows"}:
+        raise RequestError("尺码拆分参数有误。")
+    cid = choice.get("cid")
+    if not isinstance(cid, str) or not cid.isascii() or not cid.isdigit() or cid.startswith("0") or len(cid) > 100:
+        raise RequestError("尺码拆分参数缺少有效的类目 ID。")
+    rows = choice.get("rows")
+    if not isinstance(rows, list) or not 1 <= len(rows) <= 500:
+        raise RequestError("请为所有 SKU 指定有效尺码。")
+    cleaned_rows = []
+    for item in rows:
+        if not isinstance(item, dict) or set(item) - {"sku_key", "size_vid", "color"}:
+            raise RequestError("尺码拆分行参数有误。")
+        sku_key, size_vid = item.get("sku_key"), item.get("size_vid")
+        if not isinstance(sku_key, str) or not sku_key or len(sku_key) > 200:
+            raise RequestError("尺码拆分行缺少有效的 SKU 键。")
+        if type(size_vid) is not int or size_vid <= 0:
+            raise RequestError("请为每个 SKU 选择有效的尺码选项。")
+        cleaned = {"sku_key": sku_key, "size_vid": size_vid}
+        if "color" in item and item["color"] is not None:
+            if not isinstance(item["color"], str) or len(item["color"].strip()) > 200:
+                raise RequestError("颜色/款式名称无效或过长。")
+            cleaned["color"] = item["color"].strip()
+        cleaned_rows.append(cleaned)
+    axis_name = choice.get("axis_name")
+    if axis_name is not None and (not isinstance(axis_name, str) or len(axis_name.strip()) > 40):
+        raise RequestError("尺码规格名称无效。")
+    return {"cid": cid, "axis_name": (axis_name or "尺码").strip(), "rows": cleaned_rows}
+
+
 def _package_evidence(row, before, result):
     # A failed regeneration can leave newer supplier input beside an older successful result.
     payload = {}
@@ -554,23 +587,26 @@ class Workbench:
         before = json.loads(row["generated_before"] or "{}")
         report = row.get("preflight") if self.repair_pool else None
         if raw is not None:
+            saved_rules = {}
+            if row.get("input_json") and row.get("raw_json") == row.get("generated_raw"):
+                saved_rules = (json.loads(row["input_json"]) or {}).get("rules") or {}
+            saved_sale_plan = json.loads(row.get("sale_size_plan_json") or "null") or saved_rules.get("saleSizeAutofill")
+            preview_before = (apply_autofilled_size_to_draft(before, saved_sale_plan)
+                              if isinstance(saved_sale_plan, dict) and saved_sale_plan.get("status") == "split" else before)
             preview = {**raw, "size_chart": report["repaired_chart"]} if report and report.get("repaired_chart") else raw
-            result = preview_result(preview, before,
+            result = preview_result(preview, preview_before,
                                     json.loads(row["generated_verification"] or "null"),
                                     row["shop_id"], row["draft_id"])
             if row["attribute_review_json"] is not None:
                 result["attribute_review"] = json.loads(row["attribute_review_json"])
-            if matches_product(raw, before, row["shop_id"], row["draft_id"]):
+            if matches_product(raw, preview_before, row["shop_id"], row["draft_id"]):
                 result["sku_submission"] = _sku_submission_preview(
-                    raw, before, json.loads(row["price_bases_json"] or "{}"), report)
+                    raw, preview_before, json.loads(row["price_bases_json"] or "{}"), report)
             chart_view = result.get("size_chart")
-            saved_rules = {}
-            if row.get("input_json") and row.get("raw_json") == row.get("generated_raw"):
-                saved_rules = (json.loads(row["input_json"]) or {}).get("rules") or {}
             if (isinstance(chart_view, dict) and chart_view.get("template_required") is None
                     and "requiredSizeTemplate" in saved_rules):
                 chart_view["template_required"] = saved_rules["requiredSizeTemplate"]
-            autofill_notice = public_autofill_notice(saved_rules.get("saleSizeAutofill"), raw, before)
+            autofill_notice = public_autofill_notice(saved_sale_plan, raw, before)
             if autofill_notice:
                 result["sale_size_autofill"] = autofill_notice
         detail = {**self.store.public(row), "result": result, "raw_result": raw,
@@ -633,6 +669,11 @@ class Workbench:
             options["price_bases"] = json.loads(row["price_bases_json"])
         if self.mode == "live" and before.get("cid"):
             options["guide_config"] = self.store.guide_binding(self.scope, row["shop_id"], str(before["cid"]))
+        saved_sale_plan = json.loads(row.get("sale_size_plan_json") or "null")
+        if isinstance(saved_sale_plan, dict) and saved_sale_plan.get("status") == "split":
+            options["saved_sale_plan"] = saved_sale_plan
+            if saved_sale_plan.get("choice") is not None:
+                options["sale_size_choice"] = saved_sale_plan["choice"]
         return result, options
 
     def _recover_failed_checks(self):
@@ -698,8 +739,11 @@ class Workbench:
                     return self.catalog.dry_run_return(row["shop_id"], row["draft_id"], before, result,
                                                        **options, **kwargs)
 
+            saved_sale_plan = options.get("saved_sale_plan")
+            evidence_before = (apply_autofilled_size_to_draft(before, saved_sale_plan)
+                               if isinstance(saved_sale_plan, dict) and saved_sale_plan.get("status") == "split" else before)
             report = simulate(dry_run, self.repair_agent, result, previous=confirmed,
-                              package_evidence=_package_evidence(row, before, result))
+                              package_evidence=_package_evidence(row, evidence_before, result))
             if repaired_chart and report["status"] == "passed":
                 report["repaired_chart"] = repaired_chart
         except Stopped:
@@ -800,11 +844,11 @@ class Workbench:
         return {}
 
     @contextmanager
-    def _before_generation(self, row, choice):
+    def _before_generation(self, row, choice, sale_size_choice=None):
         """Validate live template data before claiming a job or changing a prior result."""
         if self.mode != "live":
-            if choice:
-                raise RequestError("演示模式不支持选用妙手模板。")
+            if choice or sale_size_choice:
+                raise RequestError("演示模式不支持选用妙手模板或尺码拆分。")
             yield None
             return
         uid, shop, draft = row["id"], row["shop_id"], row["draft_id"]
@@ -824,7 +868,10 @@ class Workbench:
                 if batch.cancelled:
                     raise RequestError("本次生成已停止，未提交扣子。", 409)
                 rules = self.catalog.generation_rules(shop, before, template_choice=choice,
+                                                      sale_size_choice=sale_size_choice,
                                                       **self._template_options(shop, before))
+            except ValueError as exc:
+                raise RequestError(str(exc), 400) from exc
             except MiaoshouError as exc:
                 raise RequestError(str(exc), 502) from exc
             if batch.cancelled:
@@ -843,8 +890,10 @@ class Workbench:
                     axis_name=str(sale_plan.get("axis_name") or "尺码"),
                     kind=str(sale_plan.get("kind") or "other"),
                 )
-                for key in ("embedded_sizes", "existing_variants", "allowed_options"):
-                    if sale_plan.get(key):
+                for key in ("embedded_sizes", "existing_variants", "allowed_options",
+                            "can_configure", "choose_max", "color_axis_name",
+                            "editable_color", "allowed_size_options", "sku_rows"):
+                    if key in sale_plan and sale_plan[key] is not None:
                         detail[key] = sale_plan[key]
                 raise RequestError(reason, 409, code="sale_size_blocked", template=detail)
             template = rules.get("sizeChartTemplate") or {}
@@ -988,8 +1037,11 @@ class Workbench:
         if resolution not in ("receipt", "no_write", "regenerate"):
             raise RequestError("不支持此核对方式")
         expected_keys = {"resolution", "result"} if resolution == "receipt" else {"resolution"}
-        if resolution == "regenerate" and "template_choice" in body:
-            expected_keys.add("template_choice")
+        if resolution == "regenerate":
+            if "template_choice" in body:
+                expected_keys.add("template_choice")
+            if "sale_size_choice" in body:
+                expected_keys.add("sale_size_choice")
         if set(body) != expected_keys:
             raise RequestError("核对参数有误")
         row = self.store.get(uid, self.scope)
@@ -998,7 +1050,9 @@ class Workbench:
             raise RequestError("当前商品状态不支持此操作，请刷新详情", 409)
 
         if resolution == "regenerate":
-            return self._start_regeneration(row, review_view=row["view_json"], choice=_template_choice(body))
+            return self._start_regeneration(row, review_view=row["view_json"],
+                                            choice=_template_choice(body),
+                                            sale_size_choice=_sale_size_choice(body))
         fields = dict(error="", execute_id=None)
         if resolution == "no_write":
             fields.update(action="run", phase="", stage="已人工确认上次未写入，可重新执行",
@@ -1020,18 +1074,20 @@ class Workbench:
         return self._resolve_attempt(row, **fields)
 
     def rerun(self, uid, body):
-        if (not isinstance(body, dict) or "last_run_at" not in body or set(body) - {"last_run_at", "template_choice"}
+        if (not isinstance(body, dict) or "last_run_at" not in body
+                or set(body) - {"last_run_at", "template_choice", "sale_size_choice"}
                 or (body["last_run_at"] is not None and not isinstance(body["last_run_at"], str))):
             raise RequestError("请从商品当前的执行记录重新执行。")
         row = self.store.get(uid, self.scope)
         if body["last_run_at"] != row["last_run_at"] or not self.store.can_rerun(row):
             raise RequestError("商品状态已更新或正在执行，请刷新后再试。", 409)
-        return self._start_regeneration(row, choice=_template_choice(body))
+        return self._start_regeneration(row, choice=_template_choice(body),
+                                        sale_size_choice=_sale_size_choice(body))
 
-    def _start_regeneration(self, row, *, review_view=None, choice=None):
+    def _start_regeneration(self, row, *, review_view=None, choice=None, sale_size_choice=None):
         if not self.workflow.ready:
             raise RequestError("请先配置扣子令牌，再重新执行", 409)
-        with self._before_generation(row, choice) as prepared:
+        with self._before_generation(row, choice, sale_size_choice) as prepared:
             return self._resolve_attempt(row, prepared=prepared, error="", execute_id=None, job=uuid4().hex,
                                          status="running", action="run", phase="queued", stage="等候重新生成",
                                          last_run_at=now(timespec="microseconds"), before_json=None,
@@ -1053,9 +1109,10 @@ class Workbench:
     def run(self, uid, body=None):
         if body is None:
             body = {}
-        if not isinstance(body, dict) or set(body) - {"template_choice"}:
+        if not isinstance(body, dict) or set(body) - {"template_choice", "sale_size_choice"}:
             raise RequestError("执行参数有误。")
         choice = _template_choice(body)
+        sale_size_choice = _sale_size_choice(body)
         state = self.store.get(uid, self.scope)
         if state["status"] in ("running", "completed") or state["action"] == "review":
             return self.detail(uid)
@@ -1063,12 +1120,12 @@ class Workbench:
             raise RequestError("请先在服务端配置 COZE_API_TOKEN，再执行商品工作流", 409)
         job = uuid4().hex
         if _needs_generation_slot(state) and self.mode == "live":
-            with self._before_generation(state, choice) as prepared:
+            with self._before_generation(state, choice, sale_size_choice) as prepared:
                 # Compare the original attempt again after the remote reads.
                 return self._resolve_attempt(state, prepared=prepared, job=job, status="running", error="",
                                              phase="queued", stage="等候处理", last_run_at=now(timespec="microseconds"))
-        if choice:
-            raise RequestError("该操作不需要选择尺码模板。", 409)
+        if choice or sale_size_choice:
+            raise RequestError("该操作不需要选择尺码模板或拆分尺码。", 409)
         with self._gen_lock:
             row = self.store.claim(uid, self.scope, job, expected_action=state["action"])
             if row:
@@ -1146,6 +1203,9 @@ class Workbench:
                         raise MiaoshouError("生成前未能确定妙手必填尺码模板。" + str(template.get("reason") or "请核对类目模板。"))
                     bases = reusable_price_bases(before, json.loads(row["applied_prices_json"] or "null"))
                     if bases:
+                        if sale_plan.get("status") == "split":
+                            kmap = sale_plan.get("sku_key_map") or {}
+                            bases = {kmap.get(k, k): v for k, v in bases.items()}
                         payload["detail"] = pricing_input(payload["detail"], bases)
                     saved_payload = payload
                     if smart:
@@ -1200,9 +1260,15 @@ class Workbench:
                     # Crash-safe checkpoint: never present unchecked originals as approved images.
                     raw = {**raw, "image_plan": {"items": [], "selected": [], "stats": {},
                                                  "error": "图片处理未完成，请重新处理图片。"}}
+                rules = (payload or {}).get("rules") or {}
+                saved_sale_plan = rules.get("saleSizeAutofill")
+                price_before = (apply_autofilled_size_to_draft(before, saved_sale_plan)
+                                if isinstance(saved_sale_plan, dict) and saved_sale_plan.get("status") == "split" else before)
+                stored_sale_plan = saved_sale_plan if isinstance(saved_sale_plan, dict) and saved_sale_plan.get("status") == "split" else None
                 check_stop()
                 self.store.received(uid, job, raw, before, shop, draft, attribute_review=attributes,
-                                    price_bases=input_price_bases(payload, before), template_choice=choice)
+                                    price_bases=input_price_bases(payload, price_before), template_choice=choice,
+                                    sale_size_plan=stored_sale_plan)
                 if run_images:
                     save(stage="正在自动筛选并去除图片中文", phase="images")
                     try:
@@ -1220,6 +1286,15 @@ class Workbench:
             def read_result():
                 save(stage="核对妙手草稿", phase="verify")
                 current = self.catalog.detail(shop, draft)
+                rules_now = (payload or {}).get("rules") or {}
+                plan_now = rules_now.get("saleSizeAutofill")
+                if isinstance(plan_now, dict) and plan_now.get("status") == "split":
+                    return verify_result(
+                        raw,
+                        apply_autofilled_size_to_draft(before, plan_now),
+                        apply_autofilled_size_to_draft(current, plan_now),
+                        shop, draft,
+                    )
                 return verify_result(raw, before, current, shop, draft)
 
             view = read_result()

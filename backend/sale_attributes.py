@@ -25,7 +25,327 @@ _GARMENT_PATTERN = re.compile(
 )
 _ALPHA_SIZE_RE = re.compile(r"(?<![A-Za-z0-9])([2-6]XL|X{1,3}L|X{1,2}S|[SML])(?![A-Za-z0-9])", re.IGNORECASE)
 _CN_TIER_RE = re.compile(r"(特小号|小号|中号|大号|加大号|特大号|迷你码|小码|中码|大码|加大码)")
-_CM_DIM_RE = re.compile(r"(\d+(?:\.\d+)?(?:\s*[*×xX]\s*\d+(?:\.\d+)?)*)\s*(?:cm|mm|厘米|毫米)", re.IGNORECASE)
+_CM_DIM_RE = re.compile(r"(\d+(?:\.\d+)?(?:\s*[-~—–*×xX]\s*\d+(?:\.\d+)?)*)\s*(?:cm|mm|厘米|毫米)", re.IGNORECASE)
+_SIZE_NOTE_BRACKET_RE = re.compile(
+    r"(?:【[^】]*】|\([^)]*\)|（[^）]*）|\[[^\]]*\])"
+)
+_SIZE_NOTE_KEYWORD_RE = re.compile(
+    r"(?:cm|mm|厘米|毫米|斤|kg|千克|克|脖围|颈围|胸围|背长|腰围|腿围|头围|直径|尺码|尺寸|适合|适用|建议|体重|参考)",
+    re.IGNORECASE,
+)
+
+
+def _canonical_alpha_size(token: str) -> str:
+    code = unicodedata.normalize("NFKC", str(token or "")).strip().upper()
+    if re.fullmatch(r"X{2,}L", code):
+        return f"{len(code) - 1}XL"
+    if re.fullmatch(r"X{2,}S", code):
+        return f"{len(code) - 1}XS"
+    return code
+
+
+def _official_size_lookup(values: list) -> tuple[dict[int, dict], dict[str, dict], list[dict]]:
+    """Return (by_vid, by_canonical_key, ordered_options) for valid SELECT size values."""
+    by_vid = {}
+    by_key = {}
+    ordered = []
+    for entry in values or []:
+        if not isinstance(entry, dict):
+            continue
+        vid = entry.get("vid")
+        name = entry.get("name")
+        if type(vid) is not int or vid <= 0 or not isinstance(name, str) or not name.strip():
+            continue
+        clean = name.strip()
+        opt = {"vid": vid, "name": clean}
+        by_vid[vid] = opt
+        ordered.append(opt)
+        norm = _norm(clean)
+        by_key.setdefault(norm, opt)
+        alpha = _canonical_alpha_size(clean)
+        if re.fullmatch(r"(?:[2-6]XL|[2-3]XS|XS|S|M|L|XL)", alpha):
+            by_key.setdefault(alpha, opt)
+    return by_vid, by_key, ordered
+
+
+def _strip_size_text(raw: str, matched_spans: list[tuple[int, int]]) -> str:
+    """Remove matched size tokens and measurement/advice bracket notes, preserving color/style text."""
+    text = unicodedata.normalize("NFKC", str(raw or "")).strip()
+    # First remove matched alpha size tokens (and optional trailing 码/号) from right to left.
+    for start, end in sorted(matched_spans, reverse=True):
+        after = text[end:]
+        suffix = re.match(r"\s*[码号]", after)
+        cut_end = end + (suffix.end() if suffix else 0)
+        text = text[:start] + " " + text[cut_end:]
+
+    # Remove bracket clauses that only carry dimensions / fit advice or became empty.
+    def _drop_size_bracket(match):
+        chunk = match.group(0)
+        inner = chunk[1:-1].strip()
+        if not inner or _SIZE_NOTE_KEYWORD_RE.search(inner):
+            return " "
+        if not re.sub(r"[\s\-~—–_/、，,:：+·]+", "", inner):
+            return " "
+        return chunk
+
+    text = _SIZE_NOTE_BRACKET_RE.sub(_drop_size_bracket, text)
+    text = _CM_DIM_RE.sub(" ", text)
+    text = re.sub(r"\s+", " ", text).strip()
+    text = text.strip(_TRIM_TRAILING_CHARS + "】）)]")
+    return text.strip()
+
+
+def _parse_variant_size(raw: str, by_key: dict[str, dict]) -> tuple[dict | None, str]:
+    """Extract an unambiguous official size option and cleaned color/style remainder from a variant label."""
+    text = unicodedata.normalize("NFKC", str(raw or "")).strip()
+    if not text:
+        return None, ""
+    matched_opts = {}
+    spans = []
+    for match in _ALPHA_SIZE_RE.finditer(text):
+        canon = _canonical_alpha_size(match.group(1))
+        opt = by_key.get(canon)
+        if opt is not None:
+            matched_opts[opt["vid"]] = opt
+            spans.append(match.span())
+    if len(matched_opts) == 1:
+        opt = next(iter(matched_opts.values()))
+        return opt, _strip_size_text(text, spans)
+    if len(matched_opts) > 1:
+        return None, ""
+    # Fall back to exact canonical match (e.g. if category rule uses 小号/中号/大号 directly).
+    cn_opts = {}
+    cn_spans = []
+    for match in _CN_TIER_RE.finditer(text):
+        opt = by_key.get(_norm(match.group(1)))
+        if opt is not None:
+            cn_opts[opt["vid"]] = opt
+            cn_spans.append(match.span())
+    if len(cn_opts) == 1:
+        opt = next(iter(cn_opts.values()))
+        return opt, _strip_size_text(text, cn_spans)
+    return None, _strip_size_text(text, [])
+
+
+def _infer_shared_style_name(draft: dict, original_names_by_key: dict[str, str]) -> str:
+    """Infer a common style/color name from SKU itemNum prefixes when variants are pure sizes."""
+    shared = None
+    for sku_key, sku in (draft.get("skuMap") or {}).items():
+        if not isinstance(sku, dict):
+            return "主图款"
+        item_num = str(sku.get("itemNum") or "").strip()
+        if "_" not in item_num:
+            return "主图款"
+        orig = original_names_by_key.get(sku_key, "")
+        parts = [
+            p.strip() for p in item_num.split("_")
+            if p.strip() and not p.strip().isdigit() and p.strip() != orig
+        ]
+        if len(parts) != 1 or sale_value_char_len(parts[0]) > 20:
+            return "主图款"
+        if shared is None:
+            shared = parts[0]
+        elif shared != parts[0]:
+            return "主图款"
+    return shared or "主图款"
+
+
+def _sku_axis_tokens(draft: dict, axes: list[dict], size_axis_idx: int | None) -> tuple[list[int], dict[int, dict[str, dict]]]:
+    """Return populated non-size axis indices and per-axis {skuKey: value_dict} maps."""
+    populated = []
+    by_axis = {}
+    for idx, axis in enumerate(axes):
+        if size_axis_idx is not None and idx == size_axis_idx:
+            continue
+        vals = _populated_values(axis)
+        if vals:
+            populated.append(idx)
+            by_axis[idx] = {str(v["skuKey"]): v for v in vals}
+    return populated, by_axis
+
+
+def _pick_color_axis(populated_other: list[int], by_axis: dict[int, dict[str, dict]], embedded_only: bool) -> int | None:
+    if not populated_other:
+        return None
+    if len(populated_other) == 1:
+        return populated_other[0]
+    if embedded_only:
+        with_sizes = [
+            idx for idx in populated_other
+            if _extract_size_tokens([str(v.get("name") or "") for v in by_axis[idx].values()])
+        ]
+        if len(with_sizes) == 1:
+            return with_sizes[0]
+    return populated_other[0]
+
+
+def _sku_display_name(sku_key: str, axes: list[dict], by_axis: dict[int, dict[str, dict]],
+                      populated_other: list[int]) -> str:
+    tokens = [t for t in str(sku_key).split(";") if t]
+    parts = []
+    for idx in populated_other:
+        matched = [str(by_axis[idx][t].get("name") or "").strip() for t in tokens if t in by_axis[idx]]
+        if matched:
+            parts.append(matched[0])
+    return " / ".join(parts) if parts else str(sku_key)
+
+
+def _build_split_plan(
+    draft: dict,
+    rule: dict,
+    matched: tuple[int, dict] | None,
+    axes: list[dict],
+    axis_name: str,
+    color_axis_index: int | None,
+    row_assignments: list[dict],
+    *,
+    source: str,
+    choice: dict | None = None,
+) -> dict | None:
+    """Build a collision-free split plan with migrated saleAttributes and skuMap key bijection."""
+    sku_map = draft.get("skuMap") or {}
+    if len(row_assignments) != len(sku_map):
+        return None
+    choose_max = rule.get("chooseMaxNum")
+    distinct_sizes = {}
+    for item in row_assignments:
+        opt = item["size_opt"]
+        distinct_sizes.setdefault(opt["vid"], opt)
+    if not distinct_sizes or (isinstance(choose_max, int) and len(distinct_sizes) > choose_max):
+        return None
+
+    size_axis_idx = matched[0] if matched else len(axes)
+    existing_axis = matched[1] if matched else {}
+    axis_meta = {
+        "templatePid": existing_axis.get("templatePid") if existing_axis.get("templatePid") is not None else rule.get("templatePid"),
+        "pid": existing_axis.get("pid") if existing_axis.get("pid") is not None else rule.get("pid"),
+        "refPid": existing_axis.get("refPid") if existing_axis.get("refPid") is not None else rule.get("refPid"),
+        "parentSpecId": existing_axis.get("parentSpecId") if existing_axis.get("parentSpecId") is not None else rule.get("parentSpecId"),
+        "name": axis_name,
+    }
+
+    # Build preserved/rewritten color options if a color axis is being rewritten.
+    rewrite_color = color_axis_index is not None and any(item.get("color_changed") for item in row_assignments)
+    orig_color_by_key = {}
+    orig_color_by_name = {}
+    if color_axis_index is not None and 0 <= color_axis_index < len(axes):
+        for val in _populated_values(axes[color_axis_index]):
+            orig_color_by_key[str(val["skuKey"])] = val
+            orig_color_by_name.setdefault(_norm(val["name"]), val)
+
+    # Reserve tokens of untouched axes so newly generated skuKeys never collide with them.
+    used_keys = set()
+    for idx, axis in enumerate(axes):
+        if matched and idx == matched[0]:
+            continue
+        if rewrite_color and idx == color_axis_index:
+            continue
+        for val in _populated_values(axis):
+            used_keys.add(str(val["skuKey"]))
+
+    color_options = []
+    color_key_by_norm = {}
+    if rewrite_color:
+        for item in row_assignments:
+            cname = str(item.get("color") or "").strip()
+            if not cname or sale_value_char_len(cname) > MAX_CUSTOM_SALE_VALUE_LEN:
+                return None
+            cnorm = _norm(cname)
+            if cnorm in color_key_by_norm:
+                continue
+            orig_val = orig_color_by_key.get(str(item.get("orig_color_key") or ""))
+            reuse = orig_color_by_name.get(cnorm)
+            if reuse and str(reuse["skuKey"]) not in used_keys:
+                ckey = str(reuse["skuKey"])
+                used_keys.add(ckey)
+                color_options.append(deepcopy(reuse))
+            else:
+                ckey = _generate_sku_key(cname, 0, used_keys)
+                used_keys.add(ckey)
+                img_urls = deepcopy(orig_val.get("imgUrls")) if isinstance(orig_val, dict) and orig_val.get("imgUrls") else None
+                color_options.append({
+                    "vid": 0,
+                    "skuKey": ckey,
+                    "name": cname,
+                    "imgUrls": img_urls,
+                    "itemNum": None,
+                })
+            color_key_by_norm[cnorm] = ckey
+
+    size_options = []
+    size_key_by_vid = {}
+    for vid, opt in distinct_sizes.items():
+        skey = _generate_sku_key(opt["name"], vid, used_keys)
+        used_keys.add(skey)
+        size_key_by_vid[vid] = skey
+        size_options.append({
+            "vid": vid,
+            "skuKey": skey,
+            "name": opt["name"],
+            "imgUrls": None,
+            "itemNum": None,
+        })
+
+    # Compute insert position of size axis among populated axes.
+    insert_pos = sum(
+        1 for pos, axis in enumerate(axes)
+        if pos < size_axis_idx and isinstance(axis, dict) and _populated_values(axis)
+    )
+    color_populated_pos = None
+    if rewrite_color and color_axis_index is not None:
+        color_populated_pos = sum(
+            1 for pos, axis in enumerate(axes)
+            if pos < color_axis_index and isinstance(axis, dict) and _populated_values(axis)
+        )
+
+    sku_key_map = {}
+    seen_new_keys = set()
+    original_labels = []
+    for item in row_assignments:
+        old_key = item["sku_key"]
+        if old_key not in sku_map:
+            return None
+        tokens = [t for t in str(old_key).split(";") if t]
+        if rewrite_color and color_populated_pos is not None:
+            new_ckey = color_key_by_norm[_norm(item["color"])]
+            orig_ckey = str(item.get("orig_color_key") or "")
+            if orig_ckey and orig_ckey in tokens:
+                tokens = [new_ckey if t == orig_ckey else t for t in tokens]
+            elif color_populated_pos < len(tokens):
+                tokens[color_populated_pos] = new_ckey
+            else:
+                tokens.append(new_ckey)
+        skey = size_key_by_vid[item["size_opt"]["vid"]]
+        pos = min(insert_pos, len(tokens))
+        migrated = tokens[:pos] + [skey] + tokens[pos:]
+        new_key = ";" + ";".join(migrated) + ";"
+        if new_key in seen_new_keys:
+            return None
+        seen_new_keys.add(new_key)
+        sku_key_map[old_key] = new_key
+        original_labels.append({
+            "size": item["size_opt"]["name"],
+            "color": item.get("color") or "",
+            "original": item.get("original_name") or "",
+        })
+
+    plan = {
+        "status": "split",
+        "source": source,
+        "axis_name": axis_name,
+        "axis_index": size_axis_idx,
+        "axis_exists": matched is not None,
+        "axis_meta": axis_meta,
+        "size_options": size_options,
+        "color_axis_index": color_axis_index if rewrite_color else None,
+        "color_options": color_options if rewrite_color else [],
+        "sku_key_map": sku_key_map,
+        "original_labels": original_labels,
+        "sku_count": len(sku_map),
+    }
+    if choice is not None:
+        plan["choice"] = deepcopy(choice)
+    return plan
 
 
 def _norm(value) -> str:
@@ -141,14 +461,16 @@ def _existing_sku_keys(draft: dict) -> set[str]:
     return keys
 
 
-def plan_required_sale_size(draft: dict, category_rules: dict | None) -> dict:
+def plan_required_sale_size(draft: dict, category_rules: dict | None, *, sale_size_choice: dict | None = None) -> dict:
     """Inspect required saleAttributeRules vs draft saleAttributes.
 
     Returns one of:
     - {"status": "ok"}
     - {"status": "autofill", "axis_name": ..., "axis_index": ..., "axis_exists": ...,
        "axis_meta": ..., "option": {...}, "sku_count": ...}
-    - {"status": "blocked", "reason": ...}
+    - {"status": "split", "source": "auto"|"manual", "axis_name": ..., "size_options": [...],
+       "color_axis_index": ..., "color_options": [...], "sku_key_map": {...}, ...}
+    - {"status": "blocked", "reason": ..., ...}
     """
     if not isinstance(draft, dict) or not isinstance(category_rules, dict):
         return {"status": "ok"}
@@ -175,6 +497,8 @@ def plan_required_sale_size(draft: dict, category_rules: dict | None) -> dict:
         missing.append((rule, matches[0] if matches else None))
 
     if not missing:
+        if sale_size_choice is not None:
+            raise ValueError("妙手草稿必填尺码已存在，无需套用旧的尺码拆分方案，请重新检查。")
         return {"status": "ok"}
 
     if len(missing) > 1 or not _is_size_axis(missing[0][0]):
@@ -220,22 +544,135 @@ def plan_required_sale_size(draft: dict, category_rules: dict | None) -> dict:
             "reason": f"草稿缺少有效 SKU，无法自动补填必填销售规格【{axis_name}】。",
         }
 
-    allowed = [
-        str(v.get("name")).strip()
-        for v in (rule.get("values") or [])
-        if isinstance(v, dict) and isinstance(v.get("name"), str) and v["name"].strip()
-    ]
+    by_vid, by_key, ordered_opts = _official_size_lookup(rule.get("values") or [])
+    allowed = [opt["name"] for opt in ordered_opts]
+    size_axis_idx = matched[0] if matched else None
+    populated_other, by_axis = _sku_axis_tokens(draft, axes, size_axis_idx)
 
-    # Business safety guard: if existing colour/variant labels already carry multiple
-    # distinct size tokens (e.g. 黑色S / 黑色M, 小号 / 大号), never stamp one-size onto them.
     other_names = [
         str(v.get("name") or "").strip()
-        for idx, axis in enumerate(axes)
-        if not (matched and idx == matched[0])
-        for v in _populated_values(axis)
+        for idx in populated_other
+        for v in by_axis[idx].values()
     ]
     embedded_sizes = _extract_size_tokens(other_names)
-    if len(embedded_sizes) >= 2:
+    color_axis_index = _pick_color_axis(populated_other, by_axis, embedded_only=bool(embedded_sizes))
+    color_axis_name = str(axes[color_axis_index].get("name") or "颜色").strip() if color_axis_index is not None else ""
+
+    def _sku_color_info(sku_key: str) -> tuple[str, str]:
+        if color_axis_index is None:
+            return "", ""
+        tokens = [t for t in str(sku_key).split(";") if t]
+        for tok in tokens:
+            if tok in by_axis[color_axis_index]:
+                return tok, str(by_axis[color_axis_index][tok].get("name") or "").strip()
+        return "", ""
+
+    # User-confirmed mapping from the workbench modal.
+    if sale_size_choice is not None:
+        if not isinstance(sale_size_choice, dict) or str(sale_size_choice.get("cid") or "") != str(draft.get("cid") or ""):
+            raise ValueError("尺码拆分方案与当前商品类目不一致，请重新确认。")
+        choice_rows = sale_size_choice.get("rows")
+        if not isinstance(choice_rows, list) or len(choice_rows) != len(sku_map):
+            raise ValueError("尺码拆分方案与当前草稿的 SKU 数量不一致，请刷新后重新确认。")
+        seen_keys = set()
+        assignments = []
+        distinct_vids = set()
+        for entry in choice_rows:
+            if not isinstance(entry, dict):
+                raise ValueError("尺码拆分方案格式有误。")
+            skey = entry.get("sku_key")
+            svid = entry.get("size_vid")
+            if not isinstance(skey, str) or skey not in sku_map or skey in seen_keys:
+                raise ValueError("尺码拆分方案中的 SKU 与当前草稿不匹配，请重新确认。")
+            if type(svid) is not int or svid not in by_vid:
+                raise ValueError("所选尺码不在妙手当前类目允许的选项内，请重新选择。")
+            seen_keys.add(skey)
+            distinct_vids.add(svid)
+            orig_ckey, orig_cname = _sku_color_info(skey)
+            raw_color = entry.get("color")
+            if color_axis_index is not None:
+                cname = orig_cname if raw_color is None else str(raw_color).strip()
+                if not cname:
+                    raise ValueError(f"请为 SKU「{_sku_display_name(skey, axes, by_axis, populated_other)}」填写有效的{color_axis_name}名称。")
+                if sale_value_char_len(cname) > MAX_CUSTOM_SALE_VALUE_LEN:
+                    raise ValueError(f"{color_axis_name}名称「{cname}」超过 {MAX_CUSTOM_SALE_VALUE_LEN} 字上限，请缩短后再试。")
+                color_changed = cname != orig_cname
+            else:
+                cname, color_changed = "", False
+            assignments.append({
+                "sku_key": skey,
+                "size_opt": by_vid[svid],
+                "color": cname,
+                "orig_color_key": orig_ckey,
+                "color_changed": color_changed,
+                "original_name": _sku_display_name(skey, axes, by_axis, populated_other),
+            })
+        if isinstance(choose_max, int) and len(distinct_vids) > choose_max:
+            raise ValueError(f"当前类目【{axis_name}】最多只能选择 {choose_max} 个尺码，请精简后再试。")
+        plan = _build_split_plan(
+            draft, rule, matched, axes, axis_name, color_axis_index, assignments,
+            source="manual", choice=sale_size_choice,
+        )
+        if plan is None:
+            raise ValueError(f"拆分后存在重复的「{color_axis_name or '规格'} + {axis_name}」组合，请调整后再提交。")
+        return plan
+
+    chosen_one_size = _find_one_size_option(rule.get("values") or [])
+    should_try_split = len(embedded_sizes) >= 2 or (chosen_one_size is None and len(embedded_sizes) >= 1)
+
+    def _modal_rows(parsed_by_key: dict[str, tuple[dict | None, str]]) -> list[dict]:
+        rows_out = []
+        all_empty_stripped = bool(parsed_by_key) and all(not col for _, col in parsed_by_key.values())
+        orig_names = {k: _sku_color_info(k)[1] for k in sku_map}
+        fallback_color = _infer_shared_style_name(draft, orig_names) if all_empty_stripped else ""
+        for skey, sku in sku_map.items():
+            orig_ckey, orig_cname = _sku_color_info(skey)
+            disp = _sku_display_name(skey, axes, by_axis, populated_other)
+            opt, stripped = parsed_by_key.get(skey, (None, orig_cname))
+            suggested_color = stripped or fallback_color or orig_cname
+            rows_out.append({
+                "sku_key": skey,
+                "original_name": disp,
+                "price": sku.get("price") if isinstance(sku, dict) else None,
+                "suggested_color": suggested_color,
+                "suggested_size_vid": opt["vid"] if opt else None,
+            })
+        return rows_out
+
+    if should_try_split and ordered_opts:
+        parsed_by_key = {}
+        orig_names = {}
+        can_auto = color_axis_index is not None
+        for skey in sku_map:
+            orig_ckey, orig_cname = _sku_color_info(skey)
+            orig_names[skey] = orig_cname
+            opt, stripped = _parse_variant_size(orig_cname, by_key)
+            parsed_by_key[skey] = (opt, stripped)
+            if opt is None:
+                can_auto = False
+        if can_auto:
+            all_empty = all(not col for _, col in parsed_by_key.values())
+            shared_style = _infer_shared_style_name(draft, orig_names) if all_empty else "主图款"
+            assignments = []
+            for skey in sku_map:
+                orig_ckey, orig_cname = _sku_color_info(skey)
+                opt, stripped = parsed_by_key[skey]
+                cname = stripped if stripped else shared_style
+                assignments.append({
+                    "sku_key": skey,
+                    "size_opt": opt,
+                    "color": cname,
+                    "orig_color_key": orig_ckey,
+                    "color_changed": cname != orig_cname,
+                    "original_name": _sku_display_name(skey, axes, by_axis, populated_other),
+                })
+            auto_plan = _build_split_plan(
+                draft, rule, matched, axes, axis_name, color_axis_index, assignments,
+                source="auto",
+            )
+            if auto_plan is not None:
+                return auto_plan
+
         sample = "、".join(embedded_sizes[:6])
         return {
             "status": "blocked",
@@ -244,14 +681,19 @@ def plan_required_sale_size(draft: dict, category_rules: dict | None) -> dict:
             "embedded_sizes": embedded_sizes[:12],
             "existing_variants": [n for n in other_names if n][:12],
             "allowed_options": allowed[:20],
+            "can_configure": bool(ordered_opts),
+            "choose_max": choose_max if isinstance(choose_max, int) else None,
+            "color_axis_name": color_axis_name,
+            "editable_color": color_axis_index is not None,
+            "allowed_size_options": ordered_opts[:50],
+            "sku_rows": _modal_rows(parsed_by_key),
             "reason": (
-                f"生成前发现必填销售规格【{axis_name}】为空，且现有规格名称已包含多个尺码字样（{sample}），"
-                f"不能自动补为均码。请先在妙手草稿中拆分并补选对应尺码后再执行。"
+                f"生成前发现必填销售规格【{axis_name}】为空，且现有规格名称包含多个尺码字样（{sample}），"
+                f"无法全自动唯一拆分。请在弹窗中确认各 SKU 对应的尺码后直接生成。"
             ),
         }
 
-    chosen = _find_one_size_option(rule.get("values") or [])
-    if chosen is None:
+    if chosen_one_size is None:
         hint = f"（可选：{'、'.join(allowed[:8])}{' 等' if len(allowed) > 8 else ''}）" if allowed else ""
         return {
             "status": "blocked",
@@ -259,14 +701,20 @@ def plan_required_sale_size(draft: dict, category_rules: dict | None) -> dict:
             "axis_name": axis_name,
             "existing_variants": [n for n in other_names if n][:12],
             "allowed_options": allowed[:20],
+            "can_configure": bool(ordered_opts),
+            "choose_max": choose_max if isinstance(choose_max, int) else None,
+            "color_axis_name": color_axis_name,
+            "editable_color": color_axis_index is not None,
+            "allowed_size_options": ordered_opts[:50],
+            "sku_rows": _modal_rows({}),
             "reason": (
                 f"生成前发现妙手必填销售规格【{axis_name}】为空，且该类目不支持均码/one-size{hint}。"
-                f"请先在妙手草稿中补选实际售卖尺码并保存后再执行。"
+                f"请在弹窗中为各 SKU 选择实际售卖尺码后直接生成。"
             ),
         }
 
-    option_name = chosen["name"].strip()
-    option_vid = int(chosen["vid"])
+    option_name = chosen_one_size["name"].strip()
+    option_vid = int(chosen_one_size["vid"])
     sku_key = _generate_sku_key(option_name, option_vid, _existing_sku_keys(draft))
 
     existing_axis = matched[1] if matched else {}
@@ -295,13 +743,13 @@ def plan_required_sale_size(draft: dict, category_rules: dict | None) -> dict:
 
 
 def inject_autofilled_size_axis(draft: dict, plan: dict | None) -> dict:
-    """Return a copy of draft with only saleAttributes populated (original skuMap keys preserved)."""
-    if not isinstance(draft, dict) or not isinstance(plan, dict) or plan.get("status") != "autofill":
+    """Return a copy of draft with saleAttributes updated for autofill or split."""
+    if not isinstance(draft, dict) or not isinstance(plan, dict) or plan.get("status") not in ("autofill", "split"):
         return draft
     axes = deepcopy(draft.get("saleAttributes") or [])
-    option = deepcopy(plan["option"])
     axis_meta = plan["axis_meta"]
     idx = plan.get("axis_index")
+    new_size_values = [deepcopy(plan["option"])] if plan.get("status") == "autofill" else deepcopy(plan.get("size_options") or [])
     if (plan.get("axis_exists") and isinstance(idx, int) and 0 <= idx < len(axes)
             and isinstance(axes[idx], dict)):
         target = axes[idx]
@@ -309,16 +757,26 @@ def inject_autofilled_size_axis(draft: dict, plan: dict | None) -> dict:
             for key in ("templatePid", "pid", "refPid", "parentSpecId", "name"):
                 if target.get(key) is None and axis_meta.get(key) is not None:
                     target[key] = axis_meta[key]
-            target["values"] = [option]
+            target["values"] = new_size_values
     else:
-        axes.append({**deepcopy(axis_meta), "values": [option]})
+        axes.append({**deepcopy(axis_meta), "values": new_size_values})
+    if plan.get("status") == "split" and plan.get("color_axis_index") is not None:
+        cidx = plan["color_axis_index"]
+        if isinstance(cidx, int) and 0 <= cidx < len(axes) and isinstance(axes[cidx], dict):
+            axes[cidx]["values"] = deepcopy(plan.get("color_options") or [])
     return {**draft, "saleAttributes": axes}
 
 
 def migrated_sku_key_map(draft: dict, plan: dict | None) -> dict[str, str]:
     """Return {old_sku_key: new_sku_key} for applying plan to draft, or {} if no migration applies."""
-    if not isinstance(draft, dict) or not isinstance(plan, dict) or plan.get("status") != "autofill":
+    if not isinstance(draft, dict) or not isinstance(plan, dict) or plan.get("status") not in ("autofill", "split"):
         return {}
+    if plan.get("status") == "split":
+        mapping = plan.get("sku_key_map") or {}
+        sku_keys = set(draft.get("skuMap") or {})
+        if not mapping or set(mapping) != sku_keys:
+            return {}
+        return dict(mapping)
     raw_axes = draft.get("saleAttributes") or []
     idx = plan.get("axis_index")
     if plan.get("axis_exists"):
@@ -354,7 +812,7 @@ def migrated_sku_key_map(draft: dict, plan: dict | None) -> dict[str, str]:
 
 def apply_autofilled_size_to_draft(draft: dict, plan: dict | None) -> dict:
     """Return a deep copy of draft with saleAttributes populated and skuMap/basePlateSkuKey migrated."""
-    if not isinstance(draft, dict) or not isinstance(plan, dict) or plan.get("status") != "autofill":
+    if not isinstance(draft, dict) or not isinstance(plan, dict) or plan.get("status") not in ("autofill", "split"):
         return draft
     key_map = migrated_sku_key_map(draft, plan)
     if not key_map:
@@ -367,6 +825,34 @@ def apply_autofilled_size_to_draft(draft: dict, plan: dict | None) -> dict:
     if isinstance(base_plate, str) and base_plate in key_map:
         updated["basePlateSkuKey"] = key_map[base_plate]
     return updated
+
+
+def inject_sale_size_notes(source: dict | None, plan: dict | None) -> dict:
+    """Preserve original embedded size descriptions in source.notesText when splitting SKU labels."""
+    base = dict(source) if isinstance(source, dict) else {}
+    if not isinstance(plan, dict) or plan.get("status") != "split":
+        return base
+    entries = []
+    seen = set()
+    for item in plan.get("original_labels") or []:
+        if not isinstance(item, dict):
+            continue
+        size = str(item.get("size") or "").strip()
+        color = str(item.get("color") or "").strip()
+        original = str(item.get("original") or "").strip()
+        if not size or not original or original == size:
+            continue
+        line = f"{size}（{color}）：{original}" if color else f"{size}：{original}"
+        if line not in seen:
+            seen.add(line)
+            entries.append(line)
+    if not entries:
+        return base
+    note = "原SKU规格说明：" + "；".join(entries)
+    existing = str(base.get("notesText") or "").strip()
+    if note not in existing:
+        base["notesText"] = (existing + "\n" + note).strip() if existing else note
+    return base
 
 
 def detect_multi_size_warning(result: dict | None, before: dict | None, plan: dict | None) -> str:
@@ -405,10 +891,26 @@ def detect_multi_size_warning(result: dict | None, before: dict | None, plan: di
 
 def public_autofill_notice(plan: dict | None, result: dict | None = None, before: dict | None = None) -> dict | None:
     """Compact UI-friendly summary for the WritebackPanel."""
-    if not isinstance(plan, dict) or plan.get("status") != "autofill":
+    if not isinstance(plan, dict) or plan.get("status") not in ("autofill", "split"):
         return None
+    if plan.get("status") == "split":
+        sizes = [str(opt.get("name") or "").strip() for opt in (plan.get("size_options") or [])
+                 if isinstance(opt, dict) and str(opt.get("name") or "").strip()]
+        colors = [str(opt.get("name") or "").strip() for opt in (plan.get("color_options") or [])
+                  if isinstance(opt, dict) and str(opt.get("name") or "").strip()]
+        return {
+            "mode": "split",
+            "source": str(plan.get("source") or "auto"),
+            "axis_name": str(plan.get("axis_name") or "尺码"),
+            "option_name": " / ".join(sizes),
+            "sizes": sizes,
+            "colors": colors,
+            "sku_count": int(plan.get("sku_count") or 0),
+            "warning": "",
+        }
     option = plan.get("option") or {}
     return {
+        "mode": "autofill",
         "axis_name": str(plan.get("axis_name") or "尺码"),
         "option_name": str(option.get("name") or ""),
         "sku_count": int(plan.get("sku_count") or 0),

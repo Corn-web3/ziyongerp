@@ -452,9 +452,9 @@ class GenerationPreflightTests(unittest.TestCase):
         self.templates = [self.length]
         self.draft["saleAttributes"] = [
             {"name": "颜色", "values": [
-                {"skuKey": "a", "name": "蓝色 S 18cm"},
-                {"skuKey": "b", "name": "蓝色 M 23cm"},
-                {"skuKey": "c", "name": "蓝色 L 30cm"},
+                {"skuKey": "a", "name": "蓝色 18cm"},
+                {"skuKey": "b", "name": "蓝色 23cm"},
+                {"skuKey": "c", "name": "蓝色 30cm"},
             ]},
         ]
         self.draft["skuMap"] = {";a;": {"weight": 100}, ";b;": {"weight": 120}, ";c;": {"weight": 150}}
@@ -478,11 +478,67 @@ class GenerationPreflightTests(unittest.TestCase):
         self.assertEqual(error.template["category_path"], "宠物用品 > 宠物窝")
         self.assertEqual(error.template["kind"], "embedded_sizes")
         self.assertEqual(error.template["axis_name"], "尺码")
-        self.assertIn("S", error.template["embedded_sizes"])
-        self.assertIn("M", error.template["embedded_sizes"])
+        self.assertTrue(error.template["can_configure"])
         self.assertEqual(error.template["allowed_options"], ["S", "M", "L"])
+        self.assertEqual([r["suggested_color"] for r in error.template["sku_rows"]], ["蓝色", "蓝色", "蓝色"])
 
-        # After manually splitting the size axis in Miaoshou, retrying proceeds directly to generation.
-        self.draft["saleAttributes"] = [{"name": "尺码", "values": [{"skuKey": "S", "name": "S"}]}]
-        self.draft["skuMap"] = {";S;": {"weight": 100}}
-        self.generate()
+        # Submitting sale_size_choice directly from the modal proceeds without opening Miaoshou.
+        self.model.generate.return_value = {
+            "source_meta": {"detail_id": "2", "shop_id": "1"}, "titles": {"en_title": "Pet bed"},
+            "size_chart": {"status": "已生成尺码表", "required": True, "generation_complete": True,
+                           "size_rows": [
+                               {"size": sz, "scope": "商品", "cells": [{"field": "长", "mm": mm, "basis": "reported", "reason": "货源"}]}
+                               for sz, mm in (("S", 180), ("M", 230), ("L", 300))
+                           ]},
+        }
+        choice_body = {
+            "sale_size_choice": {
+                "cid": "3", "axis_name": "尺码",
+                "rows": [
+                    {"sku_key": ";a;", "size_vid": 1, "color": "蓝色"},
+                    {"sku_key": ";b;", "size_vid": 2, "color": "蓝色"},
+                    {"sku_key": ";c;", "size_vid": 3, "color": "蓝色"},
+                ],
+            }
+        }
+        detail = self.generate(choice_body)
+        self.assertEqual(detail["result"]["sale_size_autofill"]["mode"], "split")
+        self.assertEqual(detail["result"]["sale_size_autofill"]["source"], "manual")
+        self.assertEqual(detail["result"]["sale_size_autofill"]["sizes"], ["S", "M", "L"])
+
+    def test_unambiguous_embedded_sizes_auto_split_without_modal(self):
+        self.templates = [self.length]
+        self.draft["saleAttributes"] = [
+            {"name": "颜色", "values": [
+                {"skuKey": "a", "name": "蓝色 S 18cm"},
+                {"skuKey": "b", "name": "蓝色 M 23cm"},
+                {"skuKey": "c", "name": "蓝色 L 30cm"},
+            ]},
+        ]
+        self.draft["skuMap"] = {";a;": {"weight": 100}, ";b;": {"weight": 120}, ";c;": {"weight": 150}}
+        self.model.generate.return_value = {
+            "source_meta": {"detail_id": "2", "shop_id": "1"}, "titles": {"en_title": "Pet bed"},
+            "size_chart": {"status": "已生成尺码表", "required": True, "generation_complete": True,
+                           "size_rows": [
+                               {"size": sz, "scope": "商品", "cells": [{"field": "长", "mm": mm, "basis": "reported", "reason": "货源"}]}
+                               for sz, mm in (("S", 180), ("M", 230), ("L", 300))
+                           ]},
+        }
+
+        def with_sale_rule(endpoint, data):
+            if endpoint == RULES:
+                return {
+                    "requiredSizeChart": True,
+                    "requiredSizeTemplate": True,
+                    "saleAttributeRules": [
+                        {"name": "尺码", "required": True, "mainSale": False, "valueType": "SELECT",
+                         "chooseMaxNum": 10, "values": [{"vid": 1, "name": "S"}, {"vid": 2, "name": "M"}, {"vid": 3, "name": "L"}]},
+                    ],
+                }
+            return self.remote(endpoint, data)
+
+        self.catalog._call.side_effect = with_sale_rule
+        detail = self.generate()
+        self.assertEqual(detail["result"]["sale_size_autofill"]["mode"], "split")
+        self.assertEqual(detail["result"]["sale_size_autofill"]["source"], "auto")
+        self.assertEqual(detail["result"]["sale_size_autofill"]["sizes"], ["S", "M", "L"])

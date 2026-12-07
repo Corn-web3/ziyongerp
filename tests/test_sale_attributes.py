@@ -9,8 +9,8 @@ from unittest.mock import patch
 from backend.miaoshou import (CATEGORY_TREE, DETAIL, LIST, RULES, SAVE, SIZE_TEMPLATES, SIZE_TEMPLATE_DETAIL,
                               SOURCE, Miaoshou, MiaoshouError, SizeChartRepairNeeded)
 from backend.sale_attributes import (apply_autofilled_size_to_draft, detect_multi_size_warning,
-                                     inject_autofilled_size_axis, plan_required_sale_size,
-                                     public_autofill_notice)
+                                     inject_autofilled_size_axis, inject_sale_size_notes,
+                                     plan_required_sale_size, public_autofill_notice)
 from backend.storage import Store
 from backend.workbench import RequestError, Workbench
 
@@ -354,6 +354,103 @@ class MiaoshouAndWorkbenchAutofillTest(unittest.TestCase):
             self.assertEqual([r["size"] for r in repaired["size_chart"]["size_rows"]], ["one-size"])
             self.assertEqual(flow.seen["missing"][0]["size"], "one-size")
 
+    def test_auto_splits_pure_size_and_mixed_color_size_variants_losslessly(self):
+        rules = _necklace_rules()
+        rules["saleAttributeRules"][0]["templatePid"] = 1305044
+        rules["saleAttributeRules"][0]["chooseMaxNum"] = 10
+        rules["saleAttributeRules"][0]["values"] = [
+            {"vid": 26018, "name": "均码"}, {"vid": 315, "name": "S"},
+            {"vid": 317, "name": "M"}, {"vid": 319, "name": "L"},
+        ]
+        # Exact 3586732358 shape: size axis at index 0 (empty), color axis holds pure size variants.
+        pure_draft = {
+            "detailId": "3586732358", "shopId": "19148391", "cid": "1516", "currency": "CNY",
+            "title": "宠物卡通伊丽莎白项圈", "imgUrls": [f"https://img.example/{i}.jpg" for i in range(1, 6)],
+            "saleAttributes": [
+                {"templatePid": 1305044, "pid": 14, "refPid": 65, "parentSpecId": 3001, "name": "尺码", "values": []},
+                {"templatePid": None, "pid": None, "refPid": None, "parentSpecId": 1001, "name": "颜色", "values": [
+                    {"vid": 0, "skuKey": "e2e8ed53", "name": "S【脖围6-18cm】"},
+                    {"vid": 0, "skuKey": "36765007", "name": "M【脖围9-23cm】"},
+                    {"vid": 0, "skuKey": "4703cc8b", "name": "L【脖围14-30cm】"},
+                ]},
+            ],
+            "skuMap": {
+                ";e2e8ed53;": {"price": 12, "weight": 55, "itemNum": "1103777902295_礼服_S【脖围6-18cm】"},
+                ";36765007;": {"price": 14, "weight": 65, "itemNum": "1103777902295_礼服_M【脖围9-23cm】"},
+                ";4703cc8b;": {"price": 16, "weight": 85, "itemNum": "1103777902295_礼服_L【脖围14-30cm】"},
+            },
+        }
+        plan = plan_required_sale_size(pure_draft, rules)
+        self.assertEqual((plan["status"], plan["source"]), ("split", "auto"))
+        self.assertEqual([o["name"] for o in plan["size_options"]], ["S", "M", "L"])
+        self.assertEqual([o["name"] for o in plan["color_options"]], ["礼服"])
+        migrated = apply_autofilled_size_to_draft(pure_draft, plan)
+        self.assertEqual([v["name"] for v in migrated["saleAttributes"][0]["values"]], ["S", "M", "L"])
+        self.assertEqual([v["name"] for v in migrated["saleAttributes"][1]["values"]], ["礼服"])
+        self.assertEqual(len(migrated["skuMap"]), 3)
+        self.assertEqual(migrated["skuMap"][plan["sku_key_map"][";e2e8ed53;"]]["price"], 12)
+        self.assertEqual(migrated["skuMap"][plan["sku_key_map"][";4703cc8b;"]]["weight"], 85)
+        noted = inject_sale_size_notes({"notesText": "已有说明"}, plan)
+        self.assertIn("S【脖围6-18cm】", noted["notesText"])
+        self.assertIn("L【脖围14-30cm】", noted["notesText"])
+
+        # Mixed color + size variants in one axis.
+        mixed = _necklace_draft()
+        mixed_rules = _necklace_rules()
+        mixed_rules["saleAttributeRules"][0]["chooseMaxNum"] = 10
+        mixed_rules["saleAttributeRules"][0]["values"] = rules["saleAttributeRules"][0]["values"]
+        mixed["saleAttributes"][0]["values"] = [
+            {"vid": 0, "skuKey": "k1", "name": "粉色 S【脖围6-18cm】"},
+            {"vid": 0, "skuKey": "k2", "name": "粉色 M【脖围9-23cm】"},
+            {"vid": 0, "skuKey": "k3", "name": "蓝色 S【脖围6-18cm】"},
+            {"vid": 0, "skuKey": "k4", "name": "蓝色 M【脖围9-23cm】"},
+        ]
+        mixed["skuMap"] = {f";k{i};": {"price": 10 + i} for i in range(1, 5)}
+        mplan = plan_required_sale_size(mixed, mixed_rules)
+        self.assertEqual((mplan["status"], mplan["source"]), ("split", "auto"))
+        self.assertEqual([o["name"] for o in mplan["color_options"]], ["粉色", "蓝色"])
+        self.assertEqual([o["name"] for o in mplan["size_options"]], ["S", "M"])
+        mmigrated = apply_autofilled_size_to_draft(mixed, mplan)
+        self.assertEqual(len(mmigrated["skuMap"]), 4)
+        self.assertEqual(mmigrated["skuMap"][mplan["sku_key_map"][";k4;"]]["price"], 14)
+
+    def test_manual_sale_size_choice_resolves_ambiguous_sizes_and_rejects_collisions(self):
+        rules = _necklace_rules(include_one_size=False)
+        rules["saleAttributeRules"][0]["chooseMaxNum"] = 10
+        draft = _necklace_draft()
+        draft["saleAttributes"][0]["values"] = [
+            {"vid": 0, "skuKey": "k1", "name": "粉色 18cm"},
+            {"vid": 0, "skuKey": "k2", "name": "粉色 23cm"},
+        ]
+        draft["skuMap"] = {";k1;": {"price": 12}, ";k2;": {"price": 15}}
+        blocked = plan_required_sale_size(draft, rules)
+        self.assertEqual(blocked["status"], "blocked")
+        self.assertTrue(blocked["can_configure"])
+        self.assertEqual([r["suggested_color"] for r in blocked["sku_rows"]], ["粉色", "粉色"])
+
+        # Duplicate (color, size) pair is rejected cleanly.
+        with self.assertRaisesRegex(ValueError, "重复"):
+            plan_required_sale_size(draft, rules, sale_size_choice={
+                "cid": "40284", "axis_name": "尺码",
+                "rows": [
+                    {"sku_key": ";k1;", "size_vid": 313, "color": "粉色"},
+                    {"sku_key": ";k2;", "size_vid": 313, "color": "粉色"},
+                ],
+            })
+
+        # Valid user mapping succeeds and migrates losslessly.
+        manual = plan_required_sale_size(draft, rules, sale_size_choice={
+            "cid": "40284", "axis_name": "尺码",
+            "rows": [
+                {"sku_key": ";k1;", "size_vid": 313, "color": "粉色"},
+                {"sku_key": ";k2;", "size_vid": 315, "color": "粉色"},
+            ],
+        })
+        self.assertEqual((manual["status"], manual["source"]), ("split", "manual"))
+        migrated = apply_autofilled_size_to_draft(draft, manual)
+        self.assertEqual([v["name"] for v in migrated["saleAttributes"][1]["values"]], ["XS", "S"])
+        self.assertEqual(migrated["skuMap"][manual["sku_key_map"][";k2;"]]["price"], 15)
+
     def test_workbench_blocks_before_coze_when_required_size_cannot_autofill(self):
         self.rules = _necklace_rules(include_one_size=False)
         with tempfile.TemporaryDirectory() as tmp:
@@ -376,10 +473,74 @@ class MiaoshouAndWorkbenchAutofillTest(unittest.TestCase):
             self.assertEqual((err.status, err.code), (409, "sale_size_blocked"))
             self.assertEqual(err.template["cid"], "40284")
             self.assertEqual(err.template["kind"], "no_one_size")
+            self.assertTrue(err.template["can_configure"])
             self.assertIn("S", err.template["allowed_options"])
+            self.assertEqual(len(err.template["sku_rows"]), 2)
             self.assertIn("不支持均码/one-size", err.template["reason"])
             self.assertEqual(detail["status"], "pending")
             self.assertEqual(detail["error"], "")
+
+    def test_split_end_to_end_generation_preflight_and_writeback(self):
+        self.rules = _necklace_rules(include_one_size=False)
+        self.rules["saleAttributeRules"][0]["chooseMaxNum"] = 10
+        self.draft["saleAttributes"][0]["values"] = [
+            {"vid": 0, "skuKey": "k1", "name": "粉色 XS【脖围15cm】"},
+            {"vid": 0, "skuKey": "k2", "name": "粉色 S【脖围20cm】"},
+        ]
+        self.draft["skuMap"] = {
+            ";k1;": {"price": 5.8, "stock": 50, "weight": 50, "length": "10", "width": "8", "height": "3",
+                     "imgUrl": "https://img.example/1.jpg", "individuallyPacked": 0},
+            ";k2;": {"price": 6.0, "stock": 50, "weight": 60, "length": "12", "width": "9", "height": "3",
+                     "imgUrl": "https://img.example/2.jpg", "individuallyPacked": 0},
+        }
+        self.draft["basePlateSkuKey"] = ";k1;"
+        plan = plan_required_sale_size(self.draft, self.rules)
+        self.assertEqual((plan["status"], plan["source"]), ("split", "auto"))
+        k1_new = plan["sku_key_map"][";k1;"]
+        k2_new = plan["sku_key_map"][";k2;"]
+
+        with patch.object(self.client, "_call", side_effect=self._call_stub):
+            wf_input = self.client.workflow_input("19148391", "3548059480", self.draft)
+        self.assertEqual(set(wf_input["detail"]["skuMap"]), {k1_new, k2_new})
+        self.assertIn("粉色 XS【脖围15cm】", wf_input["source"]["notesText"])
+
+        generated = {
+            "source_meta": {"shop_id": "19148391", "detail_id": "3548059480"},
+            "titles": {"zh_title": "宠物项圈", "en_title": "Pet Collar"},
+            "sku_pricing": {"currency": "CNY", "rows": [
+                {"sku_key": k1_new, "status": "priced", "original_price": 5.8, "multiplier": 4, "adjusted_price": 23.2},
+                {"sku_key": k2_new, "status": "priced", "original_price": 6.0, "multiplier": 4, "adjusted_price": 24.0},
+            ]},
+            "size_chart": {
+                "required": True, "generation_complete": True, "ready_for_writeback": True,
+                "sizeTemplateId": "777", "sizeTemplateSource": "erp", "status": "可生成尺码表",
+                "rows": [],
+                "size_rows": [
+                    {"size": "XS", "scope": "商品", "cells": [{"field": "颈围", "mm": 150, "basis": "reported", "reason": "货源"}]},
+                    {"size": "S", "scope": "商品", "cells": [{"field": "颈围", "mm": 200, "basis": "reported", "reason": "货源"}]},
+                ],
+            },
+        }
+        from backend.preflight import simulate
+        from backend.writeback_repair import WritebackRepairAgent
+        with patch.object(self.client, "_call", side_effect=self._call_stub):
+            report = simulate(
+                lambda **kw: self.client.dry_run_return("19148391", "3548059480", self.draft, generated,
+                                                        saved_sale_plan=plan, **kw),
+                WritebackRepairAgent(), generated,
+            )
+            self.assertEqual(report["status"], "passed", report)
+            msg = self.client.return_generated("19148391", "3548059480", self.draft, generated,
+                                               repair_patches=report["patches"], saved_sale_plan=plan)
+        self.assertIn("已自动拆分尺码：XS / S", msg)
+        info = self.saved_body["shopCollectItemInfo"]
+        self.assertEqual([v["name"] for v in info["saleAttributes"][0]["values"]], ["粉色"])
+        self.assertEqual([v["name"] for v in info["saleAttributes"][1]["values"]], ["XS", "S"])
+        self.assertEqual(set(info["skuMap"]), {k1_new, k2_new})
+        self.assertEqual(info["skuMap"][k1_new]["price"], 23.2)
+        self.assertEqual(info["skuMap"][k2_new]["price"], 24.0)
+        self.assertEqual(info["basePlateSkuKey"], k1_new)
+        self.assertEqual([r["sizeName"] for r in info["sizeCharts"][0]["sizeItems"]], ["XS", "S"])
 
 
 if __name__ == "__main__":
