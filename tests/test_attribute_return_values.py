@@ -43,12 +43,12 @@ class AttributeReturnValuesTest(unittest.TestCase):
 
         changes = [self.row(r, self.fibers(50), "conflict") for r in self.rules[:2]]
         updated = deepcopy(saved)
-        self.assertTrue(apply_attribute_review(updated, saved, changes, self.rules, {"template:702"}))
-        self.assertEqual(updated["attributes"][0]["values"], self.fibers(30))
+        self.assertTrue(apply_attribute_review(updated, saved, changes, self.rules))
+        self.assertEqual(updated["attributes"][0]["values"], self.fibers(50))
         self.assertEqual(updated["attributes"][1]["values"], self.fibers(50))
         with self.assertRaisesRegex(ValueError, "修改"):
             apply_attribute_review(updated, saved, [self.row(self.rules[1], self.fibers(20), "conflict")],
-                                   self.rules, {"template:702"})
+                                   self.rules)
 
     def test_revalidate_units_and_percentage_totals_against_fresh_rules(self):
         before = dict(cid=1495, attributes=[])

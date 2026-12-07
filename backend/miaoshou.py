@@ -20,7 +20,7 @@ from .guides import binding, guide_info, missing_message, platform_flag
 from .return_checks import return_gaps
 from .results import native_size_charts, populated_native_chart, required_chart_error
 from .sale_attributes import (apply_autofilled_size_to_draft, inject_autofilled_size_axis,
-                              migrated_sku_key_map, plan_required_sale_size)
+                              migrated_sku_key_map, plan_required_sale_size, sync_size_chart_names)
 from .size_chart_return import coze_size_rows, mapped_size_chart
 from .size_templates import (AmbiguousSizeTemplateError, IncompatibleSizeTemplateError,
                              NoSizeTemplateError, resolve_size_template)
@@ -383,6 +383,9 @@ class Miaoshou:
                     size_rows if product_level and size_rows else chart_rows,
                     effective_before, effective_current, template, definition,
                     product_level=product_level)
+                trim_patches = [p for p in (repair_patches or ()) if isinstance(p, dict) and p.get("op") == "trim_sale_value"]
+                if trim_patches:
+                    sync_size_chart_names(payload, effective_current, trim_patches)
             if (category_rules.get("requiredSizeChart") is True and not template_unsupported
                     and not populated_native_chart(payload.get("sizeCharts"), template=selected_template)):
                 raise ValueError("妙手要求尺码表，但待发送的草稿缺少完整尺码表，已停止回传。")

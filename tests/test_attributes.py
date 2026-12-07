@@ -36,10 +36,7 @@ class AttributeTests(unittest.TestCase):
         self.assertEqual(rows[0]["selected"], [{"vid": 12, "name": "猫"}])
         self.assertEqual(rows[0]["current"], [{"vid": 11, "name": "马"}])
         result = {"attribute_review": rows, "titles": {"zh_title": "猫爬架"}}
-        protected = build_return_draft("15", "10", self.before, self.before, result, attribute_rules=self.rules)
-        self.assertEqual(protected["attributes"], self.before["attributes"])
-        saved = build_return_draft("15", "10", self.before, self.before, result, attribute_rules=self.rules,
-                                   approved_attribute_pids=["5"])
+        saved = build_return_draft("15", "10", self.before, self.before, result, attribute_rules=self.rules)
         self.assertEqual([a["values"][0]["vid"] for a in saved["attributes"]], [12, 41])
 
     def test_workflow_input_keeps_mandatory_fields_and_their_parents(self):
@@ -195,10 +192,7 @@ class AttributeTests(unittest.TestCase):
         self.assertEqual([(r["status"], r["selection_basis"]) for r in rows],
                          [("conflict", "evidence"), ("fill", "fallback"), ("fill", "fallback")])
         result = {"attribute_review": rows}
-        protected = build_return_draft("15", "10", self.before, self.before, result, attribute_rules=self.rules)
-        self.assertEqual([a["values"][0]["vid"] for a in protected["attributes"]], [11, 31])
-        saved = build_return_draft("15", "10", self.before, self.before, result, attribute_rules=self.rules,
-                                   approved_attribute_pids=["5"])
+        saved = build_return_draft("15", "10", self.before, self.before, result, attribute_rules=self.rules)
         self.assertEqual([a["values"][0]["vid"] for a in saved["attributes"]], [12, 41, 31])
 
     def test_parent_correction_cannot_leave_a_populated_inactive_child(self):

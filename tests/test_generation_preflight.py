@@ -447,3 +447,42 @@ class GenerationPreflightTests(unittest.TestCase):
         self.assertIn("范围", error.template["reason"])
         self.assertEqual(self.app.open_editor({"cid": "3"}), {"opened": True, "selected": True})
         editor.assert_called_once_with("宠物用品 > 宠物窝")
+
+    def test_blocked_required_sale_size_prompts_modal_before_claim_and_allows_retry_after_fix(self):
+        self.templates = [self.length]
+        self.draft["saleAttributes"] = [
+            {"name": "颜色", "values": [
+                {"skuKey": "a", "name": "蓝色 S 18cm"},
+                {"skuKey": "b", "name": "蓝色 M 23cm"},
+                {"skuKey": "c", "name": "蓝色 L 30cm"},
+            ]},
+        ]
+        self.draft["skuMap"] = {";a;": {"weight": 100}, ";b;": {"weight": 120}, ";c;": {"weight": 150}}
+
+        def with_sale_rule(endpoint, data):
+            if endpoint == RULES:
+                return {
+                    "requiredSizeChart": True,
+                    "requiredSizeTemplate": True,
+                    "saleAttributeRules": [
+                        {"name": "尺码", "required": True, "mainSale": False, "valueType": "SELECT",
+                         "chooseMaxNum": 10, "values": [{"vid": 1, "name": "S"}, {"vid": 2, "name": "M"}, {"vid": 3, "name": "L"}]},
+                    ],
+                }
+            return self.remote(endpoint, data)
+
+        self.catalog._call.side_effect = with_sale_rule
+        error = self.blocked(lambda: self.app.run(self.uid))
+        self.assertEqual((error.status, error.code), (409, "sale_size_blocked"))
+        self.assertEqual(error.template["cid"], "3")
+        self.assertEqual(error.template["category_path"], "宠物用品 > 宠物窝")
+        self.assertEqual(error.template["kind"], "embedded_sizes")
+        self.assertEqual(error.template["axis_name"], "尺码")
+        self.assertIn("S", error.template["embedded_sizes"])
+        self.assertIn("M", error.template["embedded_sizes"])
+        self.assertEqual(error.template["allowed_options"], ["S", "M", "L"])
+
+        # After manually splitting the size axis in Miaoshou, retrying proceeds directly to generation.
+        self.draft["saleAttributes"] = [{"name": "尺码", "values": [{"skuKey": "S", "name": "S"}]}]
+        self.draft["skuMap"] = {";S;": {"weight": 100}}
+        self.generate()

@@ -161,7 +161,7 @@ class ServerTests(unittest.TestCase):
         path = f"/api/products/{uid}/run"
         template = {"cid": "3", "category_name": "宠物窝", "category_path": "宠物用品 > 宠物窝"}
         self.app.run = Mock()
-        for code in ("size_template_missing", "size_template_incompatible", "size_template_choice"):
+        for code in ("size_template_missing", "size_template_incompatible", "size_template_choice", "sale_size_blocked"):
             self.app.run.side_effect = RequestError("请确认模板", 409, code=code, template=template)
             self.assertEqual(self.request("POST", path, {}),
                              (409, {"code": code, "error": "请确认模板", "template": template}))

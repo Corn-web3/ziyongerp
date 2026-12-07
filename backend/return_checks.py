@@ -2,6 +2,7 @@
 from . import rich_values
 from .package_volume import package_problem
 from .attributes import _active, _choices, _entry, _id, _ids, _parent_keys, _parent_values
+from .sale_attributes import MAX_CUSTOM_SALE_VALUE_LEN, oversized_sale_values
 from .sku_return import sku_repair_targets
 from .writeback_repair import SAFE_SKU_FIELDS, _find_attr_rule, _sku_label, eligible_attribute
 
@@ -85,6 +86,15 @@ def _check_attributes(draft, rules, targets, issues):
             issues.append(f"{label}{exc}。")
 
 
+def _check_sale_values(draft, targets, issues):
+    for item in oversized_sale_values(draft):
+        issue = (f"SKU 规格选项「{item['axis_name']}:{item['name']}」长度为 {item['length']} 字，"
+                 f"超出妙手自定义值上限 {MAX_CUSTOM_SALE_VALUE_LEN} 字。")
+        issues.append(issue)
+        if item["repairable"] and item["suggested"]:
+            targets[("trim_sale_value", item["axis_index"], item["sku_key"])] = issue
+
+
 def return_gaps(draft, rules, result, *, assembled=True, package_estimates=None):
     """Return repairable targets and all blockers without editing the input.
 
@@ -111,6 +121,7 @@ def return_gaps(draft, rules, result, *, assembled=True, package_estimates=None)
                     if (package_estimates or {}).get(key):
                         targets[("reestimate_package", key)] = issues[-1]
     if assembled:
+        _check_sale_values(draft, targets, issues)
         if not isinstance(rules, dict):
             issues.append("妙手类目规则结构异常，请重新检查。")
         else:

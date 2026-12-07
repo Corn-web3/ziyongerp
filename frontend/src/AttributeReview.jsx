@@ -2,7 +2,7 @@ import React from 'react'
 
 const labels = {
   fill: '可自动补填',
-  conflict: '建议纠正',
+  conflict: '自动纠正',
   keep: '保留原值',
   review: '待复核',
   inactive: '当前不适用',
@@ -34,7 +34,11 @@ function names(values, row) {
   }).join('、')
 }
 
-export function AttributeWriteback({ rows, approved, onToggle, disabled }) {
+export function conflictApprovalKeys(rows) {
+  return [...new Set((rows || []).filter(row => row.status === 'conflict').map(approvalKey))].sort()
+}
+
+export function AttributeWriteback({ rows }) {
   const conflicts = rows.filter(row => row.status === 'conflict')
   const estimates = rows.filter(row => row.status === 'fill' && isEstimate(row))
   return <>
@@ -42,14 +46,13 @@ export function AttributeWriteback({ rows, approved, onToggle, disabled }) {
       <strong>随本次回传补填的推断值和默认值</strong>
       <ul>{estimates.map(row => <li key={approvalKey(row)}>{row.name} · {names(row.selected, row)}（{basisLabels[row.selection_basis]}）</li>)}</ul>
     </div>}
-    {conflicts.length > 0 && <fieldset className="attribute-corrections" disabled={disabled}>
-      <legend>选择本次要纠正的属性</legend>
-      {conflicts.map(row => <label key={approvalKey(row)}>
-        <input type="checkbox" checked={approved.includes(approvalKey(row))} onChange={() => onToggle(approvalKey(row))} />
-        <span><strong>{row.name}</strong>　{names(row.current, row)} → {names(row.selected, row)}
-          {basisLabels[row.selection_basis] && <>（{basisLabels[row.selection_basis]}）</>}</span>
-      </label>)}
-    </fieldset>}
+    {conflicts.length > 0 && <div className="attribute-estimates attribute-corrections">
+      <strong>随本次回传自动纠正的属性</strong>
+      <ul>{conflicts.map(row => <li key={approvalKey(row)}>
+        <strong>{row.name}</strong>　{names(row.current, row)} → {names(row.selected, row)}
+        {basisLabels[row.selection_basis] && <>（{basisLabels[row.selection_basis]}）</>}
+      </li>)}</ul>
+    </div>}
   </>
 }
 
@@ -70,7 +73,7 @@ export default function AttributeReview({ rows, fromDraft = false }) {
     {rows.map(row => <article className="comparison" key={approvalKey(row) + ':' + row.name}>
       <div className="comparison-heading">
         <strong>{row.name}</strong>
-        <span className={'verification ' + (['fill', 'keep'].includes(row.status) && !isEstimate(row) ? 'matched' : '')}>
+        <span className={'verification ' + (['fill', 'keep', 'conflict'].includes(row.status) && !isEstimate(row) ? 'matched' : '')}>
           {rowLabel(row)}
         </span>
       </div>

@@ -13,6 +13,7 @@ _DEFAULT_CAT_TREE_GUIDE = {
 # Existing installation default. An explicit empty binding disables it for that shop.
 CATEGORY_GUIDES = {
     "1497": _DEFAULT_CAT_TREE_GUIDE,
+    "1735": {**_DEFAULT_CAT_TREE_GUIDE, "override": False},
     "12407": {**_DEFAULT_CAT_TREE_GUIDE, "override": False},
     "12503": {**_DEFAULT_CAT_TREE_GUIDE, "override": False},
 }

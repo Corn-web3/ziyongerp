@@ -2,7 +2,7 @@ import React, { useEffect, useRef, useState } from 'react'
 import { api, watchProductDetail } from './api'
 import { formatTime, Icon } from './ui'
 import { GuideNotice, useGuideSettings } from './GuideSettings'
-import { AttributeWriteback } from './AttributeReview'
+import { AttributeWriteback, conflictApprovalKeys } from './AttributeReview'
 import { preflightRequest, preflightSnapshot, writebackPlan } from './preflight'
 
 const statusLabels = {
@@ -65,7 +65,7 @@ function Preflight({ report, pending, disabled, onCheck, error, stale, onReview 
             <ul>{patches.map((patch, i) => <li key={i}>
               {patch.label || [patch.target, patch.field_label].filter(Boolean).join(' · ')}
               {patch.kind === 'packaging' ? '　' : ' → '}<strong>{patch.value_label ?? patch.value}</strong>
-              <div>{({ packaging: 'AI 重新估算', quantity: 'AI 重新识图' })[patch.kind] ||
+              <div>{({ packaging: 'AI 重新估算', quantity: 'AI 重新识图', sale_value: '规则精简' })[patch.kind] ||
                 ({ ai: 'AI 判断', default: '默认值', rule: '规则补填' })[patch.source] || '自动补填'}
                 {patch.reason && ' · ' + patch.reason}</div>
             </li>)}</ul>
@@ -89,10 +89,11 @@ function SkuSubmission({ preview }) {
   </section>
 }
 
-export default function WritebackPanel({ product, onReload, approvedPids, onToggleCorrection, imageShortfall,
-                                        viewedId, setViewedId }) {
+export default function WritebackPanel({ product, onReload, imageShortfall, viewedId, setViewedId }) {
   const endpoint = '/api/products/' + encodeURIComponent(product.id)
   const generation = product.generation_id
+  const attributeRows = product.result?.attribute_review || []
+  const approvedPids = conflictApprovalKeys(attributeRows)
   const [record, setRecord] = useState(product.writeback)
   const { revision: guideRevision } = useGuideSettings()
   const guide = product.guide
@@ -261,8 +262,7 @@ export default function WritebackPanel({ product, onReload, approvedPids, onTogg
     {!outdated && status !== 'success' && !noSizeTemplate && chart?.status === '待补齐' && chart.ready_for_writeback !== false && !chart.rows?.length && !chart.size_rows?.length && !hasNativeChart &&
       <p>{chart.required ? '这件商品的尺码表为必填，请重新生成完整尺码表后回传。'
         : '扣子本次未生成尺码行。回传会保留草稿已有的尺码表。'}</p>}
-    {!outdated && status !== 'success' && <AttributeWriteback rows={product.result?.attribute_review || []}
-      approved={approvedPids} onToggle={onToggleCorrection} disabled={busy || !!readError} />}
+    {!outdated && status !== 'success' && <AttributeWriteback rows={attributeRows} />}
     <div className="writeback-actions">
       {outdated ? <button type="button" className="run-btn" onClick={onReload}>重新读取商品结果</button>
         : <button type="button" className="sync-btn" aria-busy={busy}

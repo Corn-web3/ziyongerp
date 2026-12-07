@@ -503,7 +503,7 @@ class Store:
                 if row["preflight_status"] != "passed" or report.get("status") != "passed":
                     raise ValueError("回传预检尚未通过，请处理待确认项后重新检查。")
                 if sorted(approved_attribute_pids) != report.get("approved_attribute_pids"):
-                    raise ValueError("勾选的属性与预检结果不一致，请重新检查。")
+                    raise ValueError("属性纠正项与预检结果不一致，请重新检查。")
             attempt = uuid4().hex
             receipt = dict(status="running", message="正在回传妙手", updated_at=now())
             db.execute("""

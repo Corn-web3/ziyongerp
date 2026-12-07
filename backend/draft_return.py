@@ -8,7 +8,9 @@ from .package_volume import apply_package_repairs, authorize_package_estimates
 from .sku_return import apply_sku_reports, sku_repair_targets, with_quantity_repairs
 from .results import (MAIN_IMAGE_COUNT, TITLE_FIELDS, _equal, _field_label, _number, _original_url, image_selection,
                       matches_product, result_image_gallery, sku_packaging_values)
-from .writeback_repair import _find_attr_rule, apply_post_draft_patches, apply_pre_sku_patches, packaging_fact, validate_patch
+from .sale_attributes import sync_size_chart_names
+from .writeback_repair import (_find_attr_rule, apply_post_draft_patches, apply_pre_sku_patches,
+                               apply_sale_value_repairs, packaging_fact, validate_patch)
 
 
 # save_shop_collect_item_info uses a full editable draft, as in the ERP adapter.
@@ -247,5 +249,8 @@ def build_return_draft(shop, draft_id, before, current, result, *, attribute_rul
         # Existing and explicitly approved attributes take precedence over
         # the agent's suggestions. Re-check against the assembled selection.
         _apply_attribute_repairs(repair_patches, payload, result, attribute_rules)
+        trimmed = apply_sale_value_repairs(payload, repair_patches)
+        if trimmed:
+            sync_size_chart_names(payload, current, trimmed)
     payload["goodsLayerDecorationReqs"] = []
     return payload

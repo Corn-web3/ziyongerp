@@ -171,7 +171,7 @@ class AgentTests(unittest.TestCase):
         self.client._call.assert_not_called()
         return report
 
-    def test_approval_activates_child_and_old_report_cannot_authorize_save(self):
+    def test_conflict_auto_corrects_activates_child_and_stale_report_cannot_authorize_save(self):
         species = dict(name="目标物种", required=True, pid=10, templatePid=11, refPid=12, valueType="SELECT",
                        chooseMaxNum=1, values=[{"vid": 20, "name": "马"}, {"vid": 21, "name": "猫"}])
         pattern = dict(self.rule, showCondition=[{"parentRefPid": 12, "parentVids": [21]}])
@@ -185,19 +185,24 @@ class AgentTests(unittest.TestCase):
         app, uid = self.legacy_app(review)
         with self.assertRaises(RequestError):
             app.preflight(uid, {"generation_id": "g", "approved_attribute_pids": ["fake"]})
-        first = self.inspect(app, uid)
-        self.assertEqual(first["status"], "passed")
-        approvals = ["template:11"]
-        send = dict(generation_id="g", approved_attribute_pids=approvals, preflight_id=first["preflight_id"])
-        with self.assertRaisesRegex(RequestError, "勾选"):
-            app.writeback(uid, send)
-        second = self.inspect(app, uid, approvals)
-        self.assertEqual(second["status"], "passed", second)
-        self.assertEqual(len(second["patches"]), len(first["patches"]) + 1)
-        with self.assertRaisesRegex(RequestError, "预检结果"):
-            app.writeback(uid, send)
+        # An older pre-upgrade report recorded without the conflict cannot authorize save.
+        old_attempt, _ = app.store.claim_preflight(uid, "shop", "g", approved_attribute_pids=[])
+        app.store.finish_preflight(uid, "g", old_attempt, dict(status="passed", message="ok", issues=[], patches=[], rounds=1))
+        with self.assertRaisesRegex(RequestError, "不一致"):
+            app.writeback(uid, dict(generation_id="g", preflight_id=old_attempt))
         self.client._call.assert_not_called()
-        send["preflight_id"] = second["preflight_id"]
+
+        # Running preflight automatically applies the conflict correction and repairs the activated child.
+        running = app.preflight(uid, {"generation_id": "g"})["preflight"]
+        app.repair_pool.submit(lambda: None).result(timeout=4)
+        report = app.detail(uid)["preflight"]
+        self.assertEqual(report["preflight_id"], running["preflight_id"])
+        self.assertEqual(report["approved_attribute_pids"], ["template:11"])
+        self.assertEqual(report["status"], "passed", report)
+        self.assertTrue(any(p.get("label") == "商品属性 · 图案" for p in report["patches"]))
+        self.client._call.assert_not_called()
+
+        send = dict(generation_id="g", preflight_id=report["preflight_id"])
         self.assertEqual(app.writeback(uid, send)["writeback"]["status"], "success")
         self.assertEqual([a["values"][0]["vid"] for a in
                           self.client._call.call_args.args[1]["shopCollectItemInfo"]["attributes"]], [21, 7])
@@ -293,3 +298,104 @@ class AgentTests(unittest.TestCase):
         self.result["sku_quantities"]["rows"][0]["name"] = "裸装 每件独立包装"
         self.assertEqual(self.check()["status"], "review")
         self.agent._call_llm.assert_not_called()
+
+    def test_oversized_custom_sale_value_trimmed_in_preflight_and_writeback(self):
+        for sku in self.before["skuMap"].values():
+            sku["individuallyPacked"] = 0
+        long_name = "银河探险家【大号】-50cm*10cm-适合20斤内【多猫家庭必备 耐抓耐磨四季通用】"
+        short_name = "银河探险家【小号】-38cm*8cm-适合8斤内【经济款 耐抓耐磨四季通用】"
+        self.before["saleAttributes"] = [{
+            "parentSpecId": 1001, "name": "颜色",
+            "values": [
+                {"vid": 0, "skuKey": "0", "name": long_name},
+                {"vid": 0, "skuKey": "1", "name": short_name},
+                {"vid": 0, "skuKey": "2", "name": "经典款"},
+                {"vid": 0, "skuKey": "3", "name": "加厚款"},
+            ],
+        }]
+        self.client.detail.return_value = deepcopy(self.before)
+        app, uid = self.legacy_app()
+        report = self.inspect(app, uid)
+        self.assertEqual(report["status"], "passed", report)
+        self.agent._call_llm.assert_not_called()
+        self.assertEqual(len(report["patches"]), 1)
+        patch = report["patches"][0]
+        self.assertEqual(patch["kind"], "sale_value")
+        self.assertEqual(patch["source"], "rule")
+        self.assertLessEqual(len(patch["value"]), 40)
+        self.assertEqual(patch["value"], "银河探险家【大号】-50cm*10cm-适合20斤内【多猫家庭必备】")
+
+        # Writeback applies the trimmed custom name while keeping skuKey and sibling names unchanged.
+        self.assertEqual(app.writeback(uid, dict(generation_id="g", preflight_id=report["preflight_id"]))["writeback"]["status"], "success")
+        sent = self.client._call.call_args.args[1]["shopCollectItemInfo"]
+        values = sent["saleAttributes"][0]["values"]
+        self.assertEqual(values[0]["skuKey"], "0")
+        self.assertEqual(values[0]["name"], patch["value"])
+        self.assertEqual(values[1]["name"], short_name)
+        self.assertEqual(set(sent["skuMap"]), set(self.before["skuMap"]))
+
+    def test_oversized_sale_values_avoid_sibling_collisions_and_respect_manual_edits(self):
+        for sku in self.before["skuMap"].values():
+            sku["individuallyPacked"] = 0
+        prefix = "超长款式名称" * 7  # 42 chars
+        self.before["saleAttributes"] = [{
+            "parentSpecId": 1001, "name": "颜色",
+            "values": [
+                {"vid": 0, "skuKey": "0", "name": prefix + "A款"},
+                {"vid": 0, "skuKey": "1", "name": prefix + "B款"},
+                {"vid": 999, "skuKey": "2", "name": prefix + "官方枚举不改动"},
+                {"vid": 0, "skuKey": "3", "name": "普通款"},
+            ],
+        }]
+        self.client.detail.return_value = deepcopy(self.before)
+        # LLM cannot forge a trim_sale_value patch.
+        forged = dict(op="trim_sale_value", axis_index=0, sku_key="0", value="伪造")
+        self.assertIsNone(validate_patch(forged, self.before, source="ai"))
+
+        app, uid = self.legacy_app()
+        report = self.inspect(app, uid)
+        self.assertEqual(report["status"], "passed", report)
+        self.assertEqual(len(report["patches"]), 2)
+        trimmed_names = [p["value"] for p in report["patches"]]
+        self.assertEqual(len(set(trimmed_names)), 2)
+        self.assertTrue(all(1 <= len(n) <= 40 for n in trimmed_names))
+
+        # If seller changed the oversized option to a different >40 string, writeback stops and asks to recheck.
+        self.client.detail.return_value["saleAttributes"][0]["values"][0]["name"] = prefix + "C款修改后"
+        with self.assertRaisesRegex(RequestError, "重新预检"):
+            app.writeback(uid, dict(generation_id="g", preflight_id=report["preflight_id"]))
+        self.client._call.assert_not_called()
+
+        # If seller manually shortened option 0 to <= 40 chars, obsolete repair is ignored and seller edit wins.
+        self.client.detail.return_value["saleAttributes"][0]["values"][0]["name"] = "手动精简款"
+        self.client.detail.return_value["saleAttributes"][0]["values"][1]["name"] = prefix + "B款"
+        report2 = self.inspect(app, uid)
+        self.assertEqual(len(report2["patches"]), 1)
+        self.client.detail.return_value["saleAttributes"][0]["values"][1]["name"] = "手动精简B"
+        self.assertEqual(app.writeback(uid, dict(generation_id="g", preflight_id=report2["preflight_id"]))["writeback"]["status"], "success")
+        sent_values = self.client._call.call_args.args[1]["shopCollectItemInfo"]["saleAttributes"][0]["values"]
+        self.assertEqual(sent_values[0]["name"], "手动精简款")
+        self.assertEqual(sent_values[1]["name"], "手动精简B")
+        self.assertEqual(sent_values[2]["name"], prefix + "官方枚举不改动")
+
+    def test_oversized_sale_value_syncs_existing_size_chart_names(self):
+        for sku in self.before["skuMap"].values():
+            sku["individuallyPacked"] = 0
+        long_size = "超大号加宽加厚耐磨不掉屑猫抓板猫窝一体圆形适用20斤以内多猫家庭通用款"
+        self.before["saleAttributes"] = [{
+            "parentSpecId": 3001, "name": "尺码",
+            "values": [{"vid": 0, "skuKey": str(i), "name": long_size if i == 0 else f"尺码{i}"} for i in range(4)],
+        }]
+        self.before["sizeCharts"] = [{
+            "sizeTemplateId": "100", "sizeTemplateSource": "erp",
+            "sizeItems": [{"sizeName": long_size, "elementValueList": []}],
+        }]
+        self.client.detail.return_value = deepcopy(self.before)
+        app, uid = self.legacy_app()
+        report = self.inspect(app, uid)
+        self.assertEqual(report["status"], "passed", report)
+        self.assertEqual(app.writeback(uid, dict(generation_id="g", preflight_id=report["preflight_id"]))["writeback"]["status"], "success")
+        sent = self.client._call.call_args.args[1]["shopCollectItemInfo"]
+        trimmed = sent["saleAttributes"][0]["values"][0]["name"]
+        self.assertLessEqual(len(trimmed), 40)
+        self.assertEqual(sent["sizeCharts"][0]["sizeItems"][0]["sizeName"], trimmed)

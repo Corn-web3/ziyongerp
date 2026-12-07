@@ -162,12 +162,8 @@ function ResultRevision({ result, raw, product, onReload, onSaved, feedback }) {
       .catch(error => { if (!controller.signal.aborted) setAttributeError(error.message) })
     return () => controller.abort()
   }, [selected, attributes, historical, productId, generation, attempt])
-  const [approvedPids, setApprovedPids] = useState([])
   // Keep acknowledgement across tab switches while inspecting the chart.
   const [viewedId, setViewedId] = useState(product?.preflight?.preflight_id)
-  function toggleCorrection(pid) {
-    setApprovedPids(current => current.includes(pid) ? current.filter(value => value !== pid) : [...current, pid])
-  }
   const id = useId()
   const tabs = useRef(null)
   function navigate(event, index) {
@@ -220,8 +216,7 @@ function ResultRevision({ result, raw, product, onReload, onSaved, feedback }) {
         {key === 'other' && <OtherResults result={result} raw={raw} />}
         {key === 'writeback' && <WritebackPanel product={product} onReload={onReload} imageShortfall={imageBusy ? '图片正在处理，请稍后回传。'
           : imageDraft ? '图片选图尚未保存，请先到「图片」保存或撤销调整。' : imageShortfall}
-          viewedId={viewedId} setViewedId={setViewedId}
-          approvedPids={approvedPids} onToggleCorrection={toggleCorrection} />}
+          viewedId={viewedId} setViewedId={setViewedId} />}
       </>}
     </div>)}
   </div>

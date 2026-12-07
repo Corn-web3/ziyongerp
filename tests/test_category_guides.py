@@ -21,7 +21,7 @@ class CategoryGuideTests(unittest.TestCase):
         store = Store(self.path)
         self.drafts = {}
         self.ids = {}
-        for shop, draft, cid in (("1", "2", "3"), ("1", "4", "3"), ("5", "6", "3"), ("1", "7", "1497"), ("1", "8", "12503"), ("1", "9", "12407")):
+        for shop, draft, cid in (("1", "2", "3"), ("1", "4", "3"), ("5", "6", "3"), ("1", "7", "1497"), ("1", "8", "12503"), ("1", "9", "12407"), ("1", "10", "1735")):
             self.drafts[draft] = dict(shopId=shop, detailId=draft, cid=cid, title="商品",
                                       imgUrls=[f"https://example.com/{n}.jpg" for n in range(5)],
                                       skuMap={";a;": {"price": 19}}, attributes=[])
@@ -143,8 +143,8 @@ class CategoryGuideTests(unittest.TestCase):
         self.app = self.open_app(Store(self.path))
         self.assertFalse(self.app.detail(self.ids["7"])["guide"]["url"])
 
-    def test_builtin_furniture_categories_default_to_cat_tree_guide_without_overriding_draft(self):
-        for draft_id in ("8", "9"):
+    def test_builtin_categories_default_to_cat_tree_guide_without_overriding_draft(self):
+        for draft_id in ("8", "9", "10"):
             with self.subTest(draft_id=draft_id):
                 self.drafts[draft_id].update(productGuideFileName="custom.pdf", productGuideFileUrl="https://files.example/custom.pdf")
                 kept = self.check(draft_id)

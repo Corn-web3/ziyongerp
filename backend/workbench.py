@@ -43,14 +43,19 @@ class RequestError(Exception):
         self.template = template
 
 
-def _approved_attributes(row, body):
+def _conflict_attribute_keys(row):
     review = json.loads(row["attribute_review_json"] or "null")
-    allowed = {attribute_approval_key(a) for a in (review or []) if a["status"] == "conflict"}
-    approvals = body.get("approved_attribute_pids", [])
-    if (not isinstance(approvals, list) or not all(isinstance(pid, str) and pid in allowed for pid in approvals)
-            or len(approvals) != len(set(approvals))):
-        raise RequestError("只能勾选这次生成中需要纠正的属性。")
-    return sorted(approvals)
+    return sorted({attribute_approval_key(a) for a in (review or []) if a.get("status") == "conflict"})
+
+
+def _approved_attributes(row, body):
+    allowed = _conflict_attribute_keys(row)
+    if "approved_attribute_pids" in body:
+        approvals = body["approved_attribute_pids"]
+        if (not isinstance(approvals, list) or not all(isinstance(pid, str) and pid in allowed for pid in approvals)
+                or len(approvals) != len(set(approvals))):
+            raise RequestError("属性纠正参数有误，请刷新后重试。")
+    return allowed
 
 
 def _template_choice(body):
@@ -512,14 +517,13 @@ class Workbench:
             if not committed:
                 self.store.finish_image_action(row, job)
         if self.repair_pool is not None:
-            approvals = (row["preflight"] or {}).get("approved_attribute_pids", [])
-            self._auto_preflight(uid, job, approvals)
+            self._auto_preflight(uid, job)
         return self.detail(uid)
 
-    def _auto_preflight(self, uid, generation, approvals=None):
+    def _auto_preflight(self, uid, generation):
         # Scheduling problems must never turn a committed proposal into a paid retry.
         try:
-            self.preflight(uid, {"generation_id": generation, "approved_attribute_pids": approvals or []})
+            self.preflight(uid, {"generation_id": generation})
         except RequestError as exc:
             logging.info("Automatic preflight skipped (%s)", exc.status)
         except Exception as exc:
@@ -825,6 +829,24 @@ class Workbench:
                 raise RequestError(str(exc), 502) from exc
             if batch.cancelled:
                 raise RequestError("本次生成已停止，未提交扣子。", 409)
+            cid = str(before["cid"])
+            sale_plan = rules.get("saleSizeAutofill") or {}
+            if sale_plan.get("status") == "blocked":
+                path = category_path(self.catalog, cid)
+                name = path[-1] if path else before.get("categoryName") or before.get("category") or before.get("category_name")
+                reason = str(sale_plan.get("reason") or "草稿缺少必填销售规格，请先在妙手补选后再执行。")
+                detail = dict(
+                    cid=cid,
+                    category_name=name if isinstance(name, str) else "",
+                    category_path=" > ".join(path or ()),
+                    reason=reason,
+                    axis_name=str(sale_plan.get("axis_name") or "尺码"),
+                    kind=str(sale_plan.get("kind") or "other"),
+                )
+                for key in ("embedded_sizes", "existing_variants", "allowed_options"):
+                    if sale_plan.get(key):
+                        detail[key] = sale_plan[key]
+                raise RequestError(reason, 409, code="sale_size_blocked", template=detail)
             template = rules.get("sizeChartTemplate") or {}
             has_chart = populated_native_chart(before.get("sizeCharts"))
             required = rules.get("requiredSizeTemplate") is True and not has_chart
@@ -835,7 +857,6 @@ class Workbench:
                 and (rules.get("requiredSizeTemplate") is True or rules.get("requiredSizeChart") is True)
             )
             needs_template = missing or incompatible
-            cid = str(before["cid"])
             if template.get("status") == "selected" or template.get("choices"):
                 self._template_available(cid)
             if (required or incompatible or choice) and template.get("status") != "selected":

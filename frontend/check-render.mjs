@@ -131,6 +131,37 @@ try {
     assert.equal(asked?.incompatible, true)
     assert.equal(asked?.missing, false)
     assert.equal(asked?.template?.cid, '1707')
+
+    const saleBlockedTemplate = {
+      cid: '3500', category_name: '宠物项圈', category_path: '宠物用品 > 宠物项圈',
+      axis_name: '尺码', kind: 'embedded_sizes',
+      embedded_sizes: ['S', '18cm', 'M', '23cm'],
+      existing_variants: ['蓝色 S 18cm', '蓝色 M 23cm'],
+      allowed_options: ['S', 'M', 'L'],
+      reason: '生成前发现必填销售规格【尺码】为空，且现有规格名称已包含多个尺码字样（S、18cm、M、23cm），不能自动补为均码。',
+    }
+    const saleMarkup = render(TemplatePrompt, {
+      prompt: { product: { ...collection[0], draft_id: '3586732358' }, template: saleBlockedTemplate, saleSizeBlocked: true },
+    })
+    assert.match(saleMarkup,
+      /需先在妙手调整必填规格【尺码】.*3586732358.*检测到的混写尺码.*S、18cm、M、23cm.*妙手可选【尺码】.*S、M、L.*去妙手修改草稿.*已修改，重新检查/s)
+    let calls = 0
+    globalThis.fetch = async () => {
+      calls += 1
+      if (calls === 1) {
+        return {
+          ok: false, status: 409,
+          json: async () => ({ error: saleBlockedTemplate.reason, code: 'sale_size_blocked', template: saleBlockedTemplate }),
+        }
+      }
+      return { ok: true, status: 202, json: async () => ({ job_status: 'running' }) }
+    }
+    let saleAsked = null
+    const retried = await submitGeneration(collection[0], 'run', async req => { saleAsked = req; return 'retry' })
+    assert.equal(retried, true)
+    assert.equal(calls, 2)
+    assert.equal(saleAsked?.saleSizeBlocked, true)
+    assert.equal(saleAsked?.template?.cid, '3500')
   } finally {
     globalThis.fetch = prevFetch
   }
@@ -262,9 +293,20 @@ try {
   assert.notEqual(preflightSnapshot({ guide }), preflightSnapshot({ guide: chosen }))
   assert.match(writeback({ status: 'passed' }), /上次预检缺少版本或属性记录/)
   const changed = writeback({ ...valid, approved_attribute_pids: ['template:5'] })
-  assert.match(changed, /勾选的属性与上次预检不一致/)
+  assert.match(changed, /属性纠正项与上次预检不一致/)
   assert.doesNotMatch(changed, /回传预检通过/)
   assert.match(changed, /重新检查/)
+  const conflictResult = { ...result, attribute_review: [
+    { pid: '614', templatePid: '937168', name: '目标物种', status: 'conflict', selection_basis: 'evidence',
+      current: [{ vid: 16765, name: '马' }], selected: [{ vid: 16776, name: '猫' }] },
+  ] }
+  const autoCorrected = render(ResultContent, {
+    product: { ...product, generation_id: 'g1', preflight_available: true,
+      preflight: { ...valid, approved_attribute_pids: ['template:937168'] }, result: conflictResult },
+    result: conflictResult,
+  })
+  assert.match(autoCorrected, /回传预检通过.*随本次回传自动纠正的属性.*目标物种.*马 → 猫（货源文字）/s)
+  assert.doesNotMatch(autoCorrected, /选择本次要纠正的属性|type="checkbox"/)
   const passed = writeback({ ...valid, rounds: 2, patches: [
     { label: 'SKU 三件套 · 是否独立包装', value: '否', source: 'default', reason: '未说明分装' },
   ] })

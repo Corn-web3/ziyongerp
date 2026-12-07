@@ -725,10 +725,9 @@ def _same_values(rule, actual, desired, entries):
     return len(current) == len(desired) and all(v in desired for v in current)
 
 
-def apply_attribute_review(payload, before, rows, rules, approved):
-    """Apply validated empty fields and expressly approved replacements against fresh rules."""
-    requested = [r for r in rows if r.get("status") == "fill" or
-                 (r.get("status") == "conflict" and attribute_approval_key(r) in approved)]
+def apply_attribute_review(payload, before, rows, rules, approved=None):
+    """Apply validated empty fields and detected corrections against fresh rules."""
+    requested = [r for r in rows if r.get("status") in ("fill", "conflict")]
     if not requested:
         return False
     if str(before.get("cid")) != str(payload.get("cid")):
@@ -768,7 +767,7 @@ def apply_attribute_review(payload, before, rows, rules, approved):
             continue
         if actual != old:
             raise ValueError("妙手属性在生成后已修改，请重新生成：" + row["name"])
-        if old and attribute_approval_key(row) not in approved:
+        if old and row.get("status") != "conflict":
             raise ValueError("修改原有属性值需要确认：" + row["name"])
         _set_values(rule, desired, attrs)
         changed_parent_keys.update((k, _id(rule.get(k))) for k in ("templatePid", "refPid"))

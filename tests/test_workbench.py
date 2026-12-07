@@ -299,20 +299,16 @@ class JobsTest(unittest.TestCase):
             save.assert_not_called()
             approved = {**body, "approved_attribute_pids": ["5"]}
             self.app.writeback(uid, approved)
-            self.app.writeback(uid, approved)
+            self.app.writeback(uid, body)
             save.assert_called_once()
             self.assertEqual(save.call_args.args[3]["attribute_review"], rows)
             self.assertEqual(save.call_args.kwargs["approved_attribute_pids"], ["5"])
-            # A second browser cannot mistake the first browser's submission
-            # for a receipt covering a different selection.
-            with self.assertRaises(RequestError):
-                self.app.writeback(uid, body)
 
-    def test_conflicts_can_be_left_unapproved(self):
+    def test_conflicts_are_applied_automatically_without_manual_approval(self):
         product = self.generate_attribute_result()
         with patch.object(self.catalog, "return_generated", return_value="已保存") as save:
             self.app.writeback(product["id"], {"generation_id": product["generation_id"]})
-            self.assertEqual(save.call_args.kwargs["approved_attribute_pids"], [])
+            self.assertEqual(save.call_args.kwargs["approved_attribute_pids"], ["5"])
 
     def test_historical_outputs_cannot_supply_their_own_attribute_review(self):
         uid = self.ids["10002"]

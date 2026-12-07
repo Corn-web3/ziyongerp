@@ -19,7 +19,7 @@ export function writebackPlan(generation, approvals, enabled, report, viewedId) 
   if (!report || report.status === 'running') return {}
   const checked = report.approved_attribute_pids
   if (Array.isArray(checked) && (checked.length !== approvals.length || !approvals.every(pid => checked.includes(pid)))) {
-    return { stale: '勾选的属性与上次预检不一致，请按当前选择重新检查。' }
+    return { stale: '属性纠正项与上次预检不一致，请重新检查。' }
   }
   if (report.status !== 'passed') return {}
   if (!Array.isArray(checked) || typeof report.preflight_id !== 'string' || !report.preflight_id.trim()) {

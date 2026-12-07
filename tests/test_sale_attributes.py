@@ -6,13 +6,13 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from backend.miaoshou import (DETAIL, LIST, RULES, SAVE, SIZE_TEMPLATES, SIZE_TEMPLATE_DETAIL,
+from backend.miaoshou import (CATEGORY_TREE, DETAIL, LIST, RULES, SAVE, SIZE_TEMPLATES, SIZE_TEMPLATE_DETAIL,
                               SOURCE, Miaoshou, MiaoshouError, SizeChartRepairNeeded)
 from backend.sale_attributes import (apply_autofilled_size_to_draft, detect_multi_size_warning,
                                      inject_autofilled_size_axis, plan_required_sale_size,
                                      public_autofill_notice)
 from backend.storage import Store
-from backend.workbench import Workbench
+from backend.workbench import RequestError, Workbench
 
 
 def _necklace_draft():
@@ -194,6 +194,8 @@ class MiaoshouAndWorkbenchAutofillTest(unittest.TestCase):
             return {"editCommonCollectBoxDetail": {}}
         if endpoint == RULES:
             return self.rules
+        if endpoint == CATEGORY_TREE:
+            return {"cateTree": {}}
         if endpoint == SIZE_TEMPLATES:
             return self.catalog
         if endpoint == SIZE_TEMPLATE_DETAIL:
@@ -367,10 +369,17 @@ class MiaoshouAndWorkbenchAutofillTest(unittest.TestCase):
                 wb = Workbench(store, self.client, NeverCoze(), "live")
                 self.addCleanup(wb.pool.shutdown)
                 wb.pool.submit = lambda fn, *args: fn(*args)
-                wb.run(uid)
+                with self.assertRaises(RequestError) as caught:
+                    wb.run(uid)
                 detail = wb.detail(uid)
+            err = caught.exception
+            self.assertEqual((err.status, err.code), (409, "sale_size_blocked"))
+            self.assertEqual(err.template["cid"], "40284")
+            self.assertEqual(err.template["kind"], "no_one_size")
+            self.assertIn("S", err.template["allowed_options"])
+            self.assertIn("不支持均码/one-size", err.template["reason"])
             self.assertEqual(detail["status"], "pending")
-            self.assertIn("不支持均码/one-size", detail["error"])
+            self.assertEqual(detail["error"], "")
 
 
 if __name__ == "__main__":

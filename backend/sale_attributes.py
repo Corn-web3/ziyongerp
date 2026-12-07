@@ -1,12 +1,16 @@
 """Detect missing required Miaoshou sale attributes and safely autofill one-size defaults."""
 from __future__ import annotations
 
+from collections import Counter
 from copy import deepcopy
 import hashlib
 import re
 import unicodedata
 
 
+MAX_CUSTOM_SALE_VALUE_LEN = 40
+_CLOSING_TO_OPENING = {"】": "【", "）": "（", ")": "(", "]": "["}
+_TRIM_TRAILING_CHARS = " \t\r\n([【（-_/、，,:：+·"
 _SIZE_AXIS_NAMES = frozenset({"尺码", "尺寸", "大小", "size"})
 _ONE_SIZE_CANONICAL = frozenset({
     "均码", "通码", "onesize", "one-size", "one size", "freesize", "free-size", "free size",
@@ -160,7 +164,12 @@ def plan_required_sale_size(draft: dict, category_rules: dict | None) -> dict:
         matches = [(idx, axis) for idx, axis in enumerate(axes) if _rule_matches_axis(rule, axis)]
         if len(matches) > 1:
             name = rule.get("name") or "销售规格"
-            return {"status": "blocked", "reason": f"草稿存在多个重复的必填销售规格【{name}】，请先在妙手核对草稿规格。"}
+            return {
+                "status": "blocked",
+                "kind": "other",
+                "axis_name": str(name).strip(),
+                "reason": f"草稿存在多个重复的必填销售规格【{name}】，请先在妙手核对草稿规格。",
+            }
         if matches and _populated_values(matches[0][1]):
             continue
         missing.append((rule, matches[0] if matches else None))
@@ -172,6 +181,8 @@ def plan_required_sale_size(draft: dict, category_rules: dict | None) -> dict:
         names = "、".join(str(r.get("name") or "销售规格") for r, _ in missing)
         return {
             "status": "blocked",
+            "kind": "other",
+            "axis_name": names,
             "reason": f"生成前发现妙手必填销售规格【{names}】为空，无法自动补填。请先在妙手草稿中补选对应规格并保存后再执行。",
         }
 
@@ -180,17 +191,23 @@ def plan_required_sale_size(draft: dict, category_rules: dict | None) -> dict:
     if rule.get("mainSale") is True:
         return {
             "status": "blocked",
+            "kind": "other",
+            "axis_name": axis_name,
             "reason": f"生成前发现主销售规格【{axis_name}】为空，请先在妙手草稿中补选规格并保存后再执行。",
         }
     if rule.get("valueType") != "SELECT":
         return {
             "status": "blocked",
+            "kind": "other",
+            "axis_name": axis_name,
             "reason": f"生成前发现必填销售规格【{axis_name}】为空（非枚举选项），请先在妙手草稿中补填并保存后再执行。",
         }
     choose_max = rule.get("chooseMaxNum")
     if isinstance(choose_max, int) and choose_max < 1:
         return {
             "status": "blocked",
+            "kind": "other",
+            "axis_name": axis_name,
             "reason": f"妙手类目规则未开放销售规格【{axis_name}】的可选数量，请在妙手核对类目规格。",
         }
 
@@ -198,8 +215,16 @@ def plan_required_sale_size(draft: dict, category_rules: dict | None) -> dict:
     if not isinstance(sku_map, dict) or not sku_map:
         return {
             "status": "blocked",
+            "kind": "other",
+            "axis_name": axis_name,
             "reason": f"草稿缺少有效 SKU，无法自动补填必填销售规格【{axis_name}】。",
         }
+
+    allowed = [
+        str(v.get("name")).strip()
+        for v in (rule.get("values") or [])
+        if isinstance(v, dict) and isinstance(v.get("name"), str) and v["name"].strip()
+    ]
 
     # Business safety guard: if existing colour/variant labels already carry multiple
     # distinct size tokens (e.g. 黑色S / 黑色M, 小号 / 大号), never stamp one-size onto them.
@@ -214,6 +239,11 @@ def plan_required_sale_size(draft: dict, category_rules: dict | None) -> dict:
         sample = "、".join(embedded_sizes[:6])
         return {
             "status": "blocked",
+            "kind": "embedded_sizes",
+            "axis_name": axis_name,
+            "embedded_sizes": embedded_sizes[:12],
+            "existing_variants": [n for n in other_names if n][:12],
+            "allowed_options": allowed[:20],
             "reason": (
                 f"生成前发现必填销售规格【{axis_name}】为空，且现有规格名称已包含多个尺码字样（{sample}），"
                 f"不能自动补为均码。请先在妙手草稿中拆分并补选对应尺码后再执行。"
@@ -222,14 +252,13 @@ def plan_required_sale_size(draft: dict, category_rules: dict | None) -> dict:
 
     chosen = _find_one_size_option(rule.get("values") or [])
     if chosen is None:
-        allowed = [
-            str(v.get("name")).strip()
-            for v in (rule.get("values") or [])
-            if isinstance(v, dict) and isinstance(v.get("name"), str) and v["name"].strip()
-        ]
         hint = f"（可选：{'、'.join(allowed[:8])}{' 等' if len(allowed) > 8 else ''}）" if allowed else ""
         return {
             "status": "blocked",
+            "kind": "no_one_size",
+            "axis_name": axis_name,
+            "existing_variants": [n for n in other_names if n][:12],
+            "allowed_options": allowed[:20],
             "reason": (
                 f"生成前发现妙手必填销售规格【{axis_name}】为空，且该类目不支持均码/one-size{hint}。"
                 f"请先在妙手草稿中补选实际售卖尺码并保存后再执行。"
@@ -385,3 +414,196 @@ def public_autofill_notice(plan: dict | None, result: dict | None = None, before
         "sku_count": int(plan.get("sku_count") or 0),
         "warning": detect_multi_size_warning(result, before, plan),
     }
+
+
+def sale_value_char_len(text: str) -> int:
+    """UTF-16 code-unit length matching Miaoshou/Java string length checks."""
+    return len(str(text or "").encode("utf-16-le")) // 2
+
+
+def is_custom_sale_value(value) -> bool:
+    if not isinstance(value, dict):
+        return False
+    vid = value.get("vid")
+    return type(vid) is not bool and vid in (None, "", 0, "0")
+
+
+def _take_by_char_len(text: str, limit: int) -> str:
+    if limit <= 0:
+        return ""
+    total = 0
+    chars = []
+    for ch in text:
+        width = len(ch.encode("utf-16-le")) // 2
+        if total + width > limit:
+            break
+        chars.append(ch)
+        total += width
+    return "".join(chars)
+
+
+def shorten_sale_value_name(name: str, *, used=None, max_len: int = MAX_CUSTOM_SALE_VALUE_LEN) -> str:
+    """Deterministically shorten an oversized custom sale-attribute value to <= max_len without sibling collisions."""
+    used_keys = {_norm(u) for u in (used or ()) if _norm(u)}
+    raw = str(name or "")
+    text = re.sub(r"\s+", " ", raw).strip()
+    if not text:
+        return ""
+
+    if sale_value_char_len(text) <= max_len:
+        candidate = text
+    else:
+        closer = text[-1] if text[-1] in _CLOSING_TO_OPENING else ""
+        candidate = ""
+        if closer:
+            opener = _CLOSING_TO_OPENING[closer]
+            cut = _take_by_char_len(text, max_len)
+            open_idx = cut.rfind(opener)
+            # Only balance when the cut splits the final bracket pair itself.
+            if open_idx >= 0 and cut.rfind(closer) < open_idx and text.find(closer, open_idx + 1) == len(text) - 1:
+                cut_for_close = _take_by_char_len(text, max_len - sale_value_char_len(closer))
+                if open_idx < len(cut_for_close):
+                    inside = cut_for_close[open_idx + 1:]
+                    sep_matches = [m for m in re.finditer(r"[\s,，、/+|·;；-]+", inside) if inside[:m.start()].strip()]
+                    if sep_matches:
+                        trimmed_inside = inside[:sep_matches[-1].start()].rstrip()
+                        candidate = cut_for_close[:open_idx + 1] + trimmed_inside + closer
+                    elif inside.rstrip():
+                        candidate = cut_for_close[:open_idx + 1] + inside.rstrip() + closer
+                    else:
+                        candidate = cut_for_close[:open_idx].rstrip(_TRIM_TRAILING_CHARS)
+                else:
+                    candidate = cut[:open_idx].rstrip(_TRIM_TRAILING_CHARS)
+        if not candidate:
+            candidate = _take_by_char_len(text, max_len).rstrip(_TRIM_TRAILING_CHARS)
+        if not candidate:
+            candidate = _take_by_char_len(text, max_len).strip() or _take_by_char_len(raw, max_len)
+
+    if candidate and _norm(candidate) not in used_keys:
+        return candidate
+    raw_cut = _take_by_char_len(text, max_len).strip()
+    if raw_cut and _norm(raw_cut) not in used_keys:
+        return raw_cut
+    for index in range(2, 10000):
+        suffix = f"-{index}"
+        stem_limit = max_len - sale_value_char_len(suffix)
+        stem = _take_by_char_len(text, stem_limit).rstrip(_TRIM_TRAILING_CHARS) or _take_by_char_len(text, stem_limit).strip()
+        unique = f"{stem}{suffix}"
+        if _norm(unique) not in used_keys:
+            return unique
+    return _take_by_char_len(text, max_len)
+
+
+def oversized_sale_values(draft: dict, *, max_len: int = MAX_CUSTOM_SALE_VALUE_LEN) -> list[dict]:
+    """Return all custom saleAttributes values whose length exceeds max_len, with collision-safe suggestions."""
+    if not isinstance(draft, dict):
+        return []
+    found = []
+    for axis_index, axis in enumerate(draft.get("saleAttributes") or []):
+        if not isinstance(axis, dict):
+            continue
+        values = axis.get("values") or []
+        if not isinstance(values, list):
+            continue
+        axis_name = str(axis.get("name") or "销售规格").strip() or "销售规格"
+        key_counts = Counter(
+            str(v.get("skuKey") or "").strip()
+            for v in values
+            if isinstance(v, dict) and str(v.get("skuKey") or "").strip()
+        )
+        used = {
+            _norm(v["name"])
+            for v in values
+            if isinstance(v, dict) and isinstance(v.get("name"), str)
+            and not (is_custom_sale_value(v) and sale_value_char_len(v["name"]) > max_len)
+            and _norm(v["name"])
+        }
+        for value in values:
+            if not (is_custom_sale_value(value) and isinstance(value.get("name"), str)):
+                continue
+            length = sale_value_char_len(value["name"])
+            if length <= max_len:
+                continue
+            sku_key = str(value.get("skuKey") or "").strip()
+            repairable = bool(sku_key and key_counts[sku_key] == 1)
+            suggested = ""
+            if repairable:
+                suggested = shorten_sale_value_name(value["name"], used=used, max_len=max_len)
+                if suggested:
+                    used.add(_norm(suggested))
+            found.append({
+                "axis_index": axis_index,
+                "axis_name": axis_name,
+                "sku_key": sku_key,
+                "name": value["name"],
+                "length": length,
+                "suggested": suggested,
+                "repairable": repairable,
+            })
+    return found
+
+
+def sync_size_chart_names(payload: dict, before_trim_draft: dict, trimmed_patches: list[dict]) -> None:
+    """Keep sizeCharts sizeName entries aligned when a custom sale-attribute option was trimmed."""
+    charts = payload.get("sizeCharts")
+    if not isinstance(charts, list) or not charts or not trimmed_patches:
+        return
+    direct = {}
+    ambiguous = set()
+    for patch in trimmed_patches:
+        old, new = patch.get("previous"), patch.get("value")
+        if not isinstance(old, str) or not isinstance(new, str) or old == new:
+            continue
+        if old in direct and direct[old] != new:
+            ambiguous.add(old)
+        else:
+            direct[old] = new
+    for old in ambiguous:
+        direct.pop(old, None)
+
+    def _sku_label_map(draft: dict) -> dict[str, str]:
+        axes = [a for a in (draft.get("saleAttributes") or []) if isinstance(a, dict)]
+        size_axes = [a for a in axes if _is_size_axis(a)]
+        if len(size_axes) == 1 and _populated_values(size_axes[0]):
+            active = [_populated_values(size_axes[0])]
+        else:
+            active = [_populated_values(a) for a in axes if a not in size_axes and _populated_values(a)]
+        if not active:
+            return {}
+        out = {}
+        for sku_key in (draft.get("skuMap") or {}):
+            tokens = set(str(sku_key).strip(";").split(";")) - {""}
+            parts = []
+            for vals in active:
+                matches = [v for v in vals if str(v.get("skuKey") or "") in tokens and str(v.get("name") or "").strip()]
+                if len(matches) != 1:
+                    parts = []
+                    break
+                parts.append(str(matches[0]["name"]).strip())
+            if parts:
+                out[sku_key] = " / ".join(parts)
+        return out
+
+    old_labels = _sku_label_map(before_trim_draft)
+    new_labels = _sku_label_map(payload)
+    mapping = dict(direct)
+    for sku_key, old_label in old_labels.items():
+        new_label = new_labels.get(sku_key)
+        if new_label and old_label != new_label:
+            mapping[old_label] = new_label
+
+    if not mapping:
+        return
+    for table in charts:
+        if not isinstance(table, dict):
+            continue
+        items = table.get("sizeItems") or []
+        if not isinstance(items, list):
+            continue
+        renamed = [mapping.get(item.get("sizeName"), item.get("sizeName")) if isinstance(item, dict) else None for item in items]
+        names = [n for n in renamed if isinstance(n, str)]
+        if len(names) != len(set(names)):
+            continue
+        for item, new_name in zip(items, renamed):
+            if isinstance(item, dict) and isinstance(new_name, str) and item.get("sizeName") != new_name:
+                item["sizeName"] = new_name

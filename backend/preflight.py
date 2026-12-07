@@ -6,6 +6,7 @@ from time import monotonic
 from .package_volume import package_problem
 from .return_checks import return_gaps
 from .miaoshou import MiaoshouError, MiaoshouGlobalError, validation_draft
+from .sale_attributes import MAX_CUSTOM_SALE_VALUE_LEN, oversized_sale_values, sale_value_char_len
 from .sku_return import MissingPacking, MissingQuantities, with_quantity_repairs
 from .storage import PREFLIGHT_TIMEOUT
 from .writeback_repair import (RepairAgentError, _patch_identity, _sku_label, apply_pre_sku_patches, packaging_fact,
@@ -161,6 +162,7 @@ def simulate(dry_run, agent, result, *, previous=(), package_evidence=None):
             return report("review", message, issues, verified=assembled)
         # Deterministic evidence has priority. The model never gets to override these keys.
         accepted = {}
+        oversized = None
         for identity in targets:
             if identity[0] == "set_sku_field":
                 try:
@@ -169,6 +171,26 @@ def simulate(dry_run, agent, result, *, previous=(), package_evidence=None):
                     return report("review", str(exc), issues, verified=assembled)
                 if patch:
                     accepted[identity] = patch
+            elif identity[0] == "trim_sale_value":
+                if oversized is None:
+                    oversized = {(item["axis_index"], item["sku_key"]): item
+                                 for item in oversized_sale_values(draft) if item["repairable"]}
+                item = oversized.get((identity[1], identity[2]))
+                if item and item["suggested"]:
+                    new_len = sale_value_char_len(item["suggested"])
+                    reason = (f"原长度 {item['length']} 字超出 {MAX_CUSTOM_SALE_VALUE_LEN} 字上限，"
+                              f"已自动删减至 {new_len} 字")
+                    patch = validate_patch(dict(
+                        op="trim_sale_value",
+                        axis_index=item["axis_index"],
+                        axis_name=item["axis_name"],
+                        sku_key=item["sku_key"],
+                        previous=item["name"],
+                        value=item["suggested"],
+                        reason=reason,
+                    ), draft, source="rule")
+                    if patch:
+                        accepted[identity] = patch
         pending = {k: v for k, v in targets.items() if k not in accepted}
         package_targets = {k[1]: estimates[k[1]] for k in pending if k[0] == "reestimate_package"}
         for identity, error in feedback.items():

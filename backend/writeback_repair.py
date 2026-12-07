@@ -17,6 +17,8 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 from .attributes import _active, _choices, _entry, _set_values
 from .package_volume import checked_estimate, package_snapshot
 from .results import PACKAGING_FIELDS, _sku_names
+from .sale_attributes import (MAX_CUSTOM_SALE_VALUE_LEN, _norm as _norm_sale_text,
+                              is_custom_sale_value, sale_value_char_len)
 
 DEFAULT_SETTINGS = Path(__file__).resolve().parents[2] / "自用 ERP/data/settings.json"
 
@@ -203,6 +205,50 @@ def validate_patch(raw_patch, draft, *, rules=None, result=None, stage="dry_run"
             return None
         return dict(op=op, sku_key=key, sku_name=_sku_label(key, draft, result), field=field,
                     value=value, reason=reason or "补填" + SAFE_SKU_FIELDS[field], source=source, stage=stage)
+    if op == "trim_sale_value":
+        if source != "rule":
+            return None
+        axis_index, sku_key = raw_patch.get("axis_index"), raw_patch.get("sku_key")
+        axes = draft.get("saleAttributes") or []
+        if (type(axis_index) is not int or not 0 <= axis_index < len(axes)
+                or not isinstance(axes[axis_index], dict) or not isinstance(sku_key, str) or not sku_key.strip()):
+            return None
+        axis = axes[axis_index]
+        values = axis.get("values") or []
+        if not isinstance(values, list):
+            return None
+        sku_key = sku_key.strip()
+        matches = [v for v in values if isinstance(v, dict) and str(v.get("skuKey") or "").strip() == sku_key]
+        if len(matches) != 1:
+            return None
+        entry = matches[0]
+        current_name = entry.get("name")
+        if not (is_custom_sale_value(entry) and isinstance(current_name, str)
+                and sale_value_char_len(current_name) > MAX_CUSTOM_SALE_VALUE_LEN):
+            return None
+        if "previous" in raw_patch and raw_patch["previous"] != current_name:
+            return None
+        new_value = raw_patch.get("value")
+        if (not isinstance(new_value, str) or not new_value.strip()
+                or sale_value_char_len(new_value) > MAX_CUSTOM_SALE_VALUE_LEN):
+            return None
+        target_norm = _norm_sale_text(new_value)
+        if any(v is not entry and isinstance(v, dict) and isinstance(v.get("name"), str)
+               and _norm_sale_text(v["name"]) == target_norm for v in values):
+            return None
+        axis_name = str(axis.get("name") or "销售规格").strip() or "销售规格"
+        return dict(
+            op=op,
+            axis_index=axis_index,
+            axis_name=axis_name,
+            sku_key=sku_key,
+            previous=current_name,
+            value=new_value,
+            reason=reason or (f"原长度 {sale_value_char_len(current_name)} 字超出 {MAX_CUSTOM_SALE_VALUE_LEN} 字上限，"
+                              f"已自动删减至 {sale_value_char_len(new_value)} 字"),
+            source="rule",
+            stage=stage,
+        )
     if op != "set_attribute":
         return None
     attr_rules = rules.get("productAttributeRules") if isinstance(rules, dict) else rules
@@ -234,6 +280,8 @@ def _patch_identity(patch):
         return (op, patch.get("sku_key"))
     if op == "set_sku_field":
         return (op, patch.get("sku_key"), patch.get("field"))
+    if op == "trim_sale_value":
+        return (op, patch.get("axis_index"), patch.get("sku_key"))
     if op == "set_attribute":
         return (op, str(patch.get("pid")), str(patch.get("template_pid") or ""))
     return (op,)
@@ -280,6 +328,35 @@ def apply_post_draft_patches(payload, patches, *, rules=None):
     return applied
 
 
+def apply_sale_value_repairs(payload, patches):
+    """Shorten oversized custom sale-attribute names only while still unchanged and > 40 chars."""
+    applied = []
+    axes = payload.get("saleAttributes") or []
+    for patch in patches or ():
+        if not isinstance(patch, dict) or patch.get("op") != "trim_sale_value":
+            continue
+        axis_index, sku_key = patch.get("axis_index"), patch.get("sku_key")
+        if (type(axis_index) is not int or not 0 <= axis_index < len(axes)
+                or not isinstance(axes[axis_index], dict) or not isinstance(sku_key, str) or not sku_key.strip()):
+            continue
+        matches = [v for v in (axes[axis_index].get("values") or [])
+                   if isinstance(v, dict) and str(v.get("skuKey") or "").strip() == sku_key.strip()]
+        if len(matches) != 1:
+            continue
+        entry = matches[0]
+        current_name = entry.get("name")
+        if not (is_custom_sale_value(entry) and isinstance(current_name, str)
+                and sale_value_char_len(current_name) > MAX_CUSTOM_SALE_VALUE_LEN):
+            # Ignore obsolete repairs when the seller already shortened this option in Miaoshou.
+            continue
+        checked = validate_patch(patch, payload, source="rule")
+        if not checked:
+            raise ValueError("SKU 规格选项与预检建议不符，请重新预检。")
+        entry["name"] = checked["value"]
+        applied.append(checked)
+    return applied
+
+
 def _format_patch_value(patch):
     op = patch.get("op")
     field = patch.get("field")
@@ -312,6 +389,19 @@ def public_repair_patches(patches, before=None, result=None):
                 changes.append(f"{PACKAGING_FIELDS[field]} {previous} → {new} {unit}")
             items.append(dict(kind="packaging", label=f"SKU {patch['sku_name']} · 包装",
                               value="，".join(changes), reason=patch["reason"], source="ai", stage="dry_run"))
+            continue
+        if op == "trim_sale_value":
+            axis_name = str(patch.get("axis_name") or "销售规格")
+            previous = str(patch.get("previous") or "")
+            label = f"SKU 规格 · {axis_name}（{previous}）" if previous else f"SKU 规格 · {axis_name}"
+            items.append({
+                "kind": "sale_value",
+                "label": label,
+                "value": str(patch.get("value") or ""),
+                "reason": str(patch.get("reason") or ""),
+                "source": str(patch.get("source") or "rule"),
+                "stage": str(patch.get("stage") or "dry_run"),
+            })
             continue
         if op == "set_sku_field":
             sku_name = patch.get("sku_name") or _sku_label(patch.get("sku_key", ""), before, result)
