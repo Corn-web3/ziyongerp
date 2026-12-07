@@ -22,7 +22,8 @@ from .results import native_size_charts, populated_native_chart, required_chart_
 from .sale_attributes import (apply_autofilled_size_to_draft, inject_autofilled_size_axis,
                               migrated_sku_key_map, plan_required_sale_size)
 from .size_chart_return import coze_size_rows, mapped_size_chart
-from .size_templates import AmbiguousSizeTemplateError, NoSizeTemplateError, resolve_size_template
+from .size_templates import (AmbiguousSizeTemplateError, IncompatibleSizeTemplateError,
+                             NoSizeTemplateError, resolve_size_template)
 from .sku_return import SAVED_PLATFORM_SKU
 
 HOST = "openapi-erp.91miaoshou.com"
@@ -580,6 +581,17 @@ class Miaoshou:
                 return {"status": "unsupported", "catalogEmpty": True,
                         "reason": "该类目在妙手不支持尺码表模板，回传将跳过尺码表；发布前请确认轮播图包含尺寸图。"}
             return {"status": "unavailable", "reason": str(exc), "catalogEmpty": True}
+        except IncompatibleSizeTemplateError as exc:
+            info = {"status": "unavailable", "reason": str(exc), "incompatible": True}
+            if exc.recommended_columns:
+                info["recommendedColumns"] = exc.recommended_columns
+            if exc.compatible_columns:
+                info["compatibleColumns"] = exc.compatible_columns
+            if exc.incompatible_columns:
+                info["incompatibleColumns"] = exc.incompatible_columns
+            if exc.existing_templates:
+                info["existingTemplates"] = exc.existing_templates
+            return info
         except (ValueError, MiaoshouError) as exc:
             # Missing template metadata still allows the workflow to find and report product evidence.
             return {"status": "unavailable", "reason": str(exc)}

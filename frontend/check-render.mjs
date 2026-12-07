@@ -96,9 +96,44 @@ try {
   assert.match(renderCollection('?status=queued'), /商品列表<\/h2><span>1 件.*草稿61/s)
   assert.match(renderCollection('?status=completed'), /已完成商品<\/h2><span>47 件/)
 
-  const { default: TemplatePrompt } = await vite.ssrLoadModule('/src/TemplatePrompt.jsx')
+  const { default: TemplatePrompt, submitGeneration } = await vite.ssrLoadModule('/src/TemplatePrompt.jsx')
   const prompt = { product: collection[0], template: { cid: '3', category_name: '宠物窝' }, missing: true }
   assert.match(render(TemplatePrompt, { prompt }), /缺少必填尺码表模板.*宠物窝.*去妙手创建模板/s)
+  const incompatiblePrompt = {
+    product: collection[0],
+    template: {
+      cid: '1707', category_name: '狗普通胸背带、牵引带',
+      category_path: '宠物用品 > 狗普通胸背带、牵引带',
+      reason: '妙手模板与当前尺码表不兼容：该测量列单位尚无法换算：适合重量 lbs',
+      recommended_columns: ['胸围全围(cm)', '颈围(cm)'],
+      compatible_columns: ['长度(cm)', '胸围全围(cm)', '颈围(cm)'],
+      incompatible_columns: ['适合重量(lbs)'],
+      existing_templates: ['狗背带'],
+    },
+    missing: false, incompatible: true,
+  }
+  const incompatibleMarkup = render(TemplatePrompt, { prompt: incompatiblePrompt })
+  assert.match(incompatibleMarkup,
+    /当前没有兼容的尺码模板.*宠物用品 &gt; 狗普通胸背带、牵引带.*适合重量 lbs.*已有：狗背带.*推荐直接勾选.*胸围全围\(cm\)、颈围\(cm\).*请勿勾选.*适合重量\(lbs\).*只保留.*one-size.*href="https:\/\/erp\.91miaoshou\.com\/pddkj\/move_collect\/template_management\/sizeChart"[^>]*target="_blank"[^>]*>.*去妙手创建模板/s)
+  const prevFetch = globalThis.fetch
+  try {
+    let asked = null
+    globalThis.fetch = async () => ({
+      ok: false, status: 409,
+      json: async () => ({
+        error: '当前没有兼容的尺码模板，尚未开始生成。',
+        code: 'size_template_incompatible',
+        template: incompatiblePrompt.template,
+      }),
+    })
+    const submitted = await submitGeneration(collection[0], 'run', async req => { asked = req })
+    assert.equal(submitted, false)
+    assert.equal(asked?.incompatible, true)
+    assert.equal(asked?.missing, false)
+    assert.equal(asked?.template?.cid, '1707')
+  } finally {
+    globalThis.fetch = prevFetch
+  }
 
   const { ImageSettingsProvider, SettingsForm } = await vite.ssrLoadModule('/src/ImageSettings.jsx')
   const { default: ImageManager } = await vite.ssrLoadModule('/src/ImageManager.jsx')

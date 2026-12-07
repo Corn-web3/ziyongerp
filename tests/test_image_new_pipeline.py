@@ -285,6 +285,76 @@ class NewImagePipelineTests(TestCase):
         # OCR-guided prompt mentions exact OCR text
         self.assertIn("买一送一", clean_chinese_prompt(_ocr_report("买一送一")))
 
+    def test_pool_a_screens_second_wave_and_pool_b_skips_unusable_chunk_and_provider_error_free(self):
+        # 1) Pool A has 10 0-Chinese images; first 8 have only 3 usable -> wave 2 checks #8, #9 and fills 5/5!
+        urls = [f"https://cdn.example.com/a-{i}.jpg" for i in range(10)]
+        for i, u in enumerate(urls):
+            self._register(u, (i * 25 % 255, (i * 60) % 255, (i * 95) % 255), "")
+
+        bad_a = {urls[0], urls[1], urls[2], urls[3], urls[4]}
+
+        def screen_a(data, _title):
+            u = next(k for k, v in self.bytes_map.items() if v == data)
+            if u in bad_a:
+                return {"usable": False, "has_chinese": False, "category": "other", "score": 10, "reason": "无关"}
+            return {"usable": True, "has_chinese": False, "category": "product", "score": 90, "reason": "商品"}
+
+        out = process_images(
+            {"source_title": "Cat Toy"},
+            self._before(urls),
+            {**DEFAULT_SETTINGS, "mode": "smart", "review_limit": 15},
+            FakeProvider(lambda *a: ""),
+            vision=FakeVision(screen_fn=screen_a),
+            cache=self._cache(),
+        )
+        self.assertEqual(len(out["image_plan"]["selected"]), 5)
+        self.assertEqual(out["image_plan"]["stats"]["edited"], 0)
+
+        # 2) Pool B: first 8 unusable, #8 and #9 usable; #8 hits provider error (should NOT burn edit_limit=1), #9 succeeds!
+        self.bytes_map.clear()
+        self.ocr_map.clear()
+        b_urls = [f"https://cdn.example.com/b-{i}.jpg" for i in range(10)]
+        for i, u in enumerate(b_urls):
+            self._register(u, (i * 23 % 255, (i * 71) % 255, (i * 41) % 255), "大促")
+        self._register("https://cdn.example.com/b-cleaned.jpg", (250, 250, 10), "")
+
+        def screen_b(data, _title):
+            u = next(k for k, v in self.bytes_map.items() if v == data)
+            if u in b_urls[:8]:
+                return {"usable": False, "has_chinese": True, "category": "other", "score": 20, "reason": "海报"}
+            return {"usable": True, "has_chinese": True, "category": "product", "score": 90 if u == b_urls[8] else 88, "reason": "商品"}
+
+        def handle_b(url, mode, call_no):
+            if url == b_urls[8]:
+                raise ImageProviderError("Service internal error")
+            return "https://cdn.example.com/b-cleaned.jpg"
+
+        provider_b = FakeProvider(handle_b)
+        provider_b.concurrency = 1
+        out_b = process_images(
+            {"source_title": "Cat Toy"},
+            self._before(b_urls),
+            {**DEFAULT_SETTINGS, "mode": "smart", "review_limit": 15, "edit_limit": 1, "generate_scenes": False},
+            provider_b,
+            vision=FakeVision(screen_fn=screen_b),
+            cache=self._cache(),
+        )
+        self.assertEqual(len(out_b["image_plan"]["selected"]), 1)
+        self.assertEqual(out_b["image_plan"]["stats"]["edited"], 1)
+
+        # 3) CozeImageEditProvider retries once on transient Service internal error
+        mock_coze = Mock()
+        mock_coze.token = "tok"
+        mock_coze.edit_image.side_effect = [
+            {"code": -1, "msg": "Service internal error", "data": {}},
+            {"code": 0, "msg": "success", "data": {"code": 10000, "data": {"image_urls": ["https://p26.byteimg.com/ok.png"]}}},
+        ]
+        with patch("backend.image_provider.isinstance", side_effect=lambda obj, cls: True if obj is mock_coze else isinstance(obj, cls)), \
+                patch("backend.image_provider.interruptible_sleep"):
+            cp = CozeImageEditProvider(mock_coze, workflow_id="7716113443350593590", cooldown=0)
+            self.assertEqual(cp.edit("https://a.com/1.jpg", "去中文"), "https://p26.byteimg.com/ok.png")
+            self.assertEqual(mock_coze.edit_image.call_count, 2)
+
     def test_legacy_settings_and_unreadable_error_detail_are_handled(self):
         validated = validate_settings({**DEFAULT_SETTINGS, "translate_dimensions": True, "filter_ads": False})
         self.assertNotIn("translate_dimensions", validated)

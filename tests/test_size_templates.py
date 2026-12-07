@@ -3,7 +3,8 @@ from copy import deepcopy
 from unittest.mock import Mock, patch
 
 from backend.miaoshou import SAVE, Miaoshou, MiaoshouError, MiaoshouMissingTemplate, allow_estimated_net_weight
-from backend.size_templates import AmbiguousSizeTemplateError, NoSizeTemplateError, resolve_size_template
+from backend.size_templates import (AmbiguousSizeTemplateError, IncompatibleSizeTemplateError,
+                                    NoSizeTemplateError, resolve_size_template)
 
 
 class TemplateSelectionTests(unittest.TestCase):
@@ -147,8 +148,15 @@ class TemplateSelectionTests(unittest.TestCase):
     def test_no_compatible_template_never_reaches_miaoshou_save(self):
         for definition in self.defs.values():
             definition["sizeSpecMeta"]["elementList"][3]["unit"] = "cm"
-        with self.assertRaisesRegex(ValueError, "净重"):
+        with self.assertRaisesRegex(IncompatibleSizeTemplateError, "净重") as bad:
             self.resolve()
+        self.assertIn("长(cm)（必选）", bad.exception.compatible_columns)
+        self.assertIn("净重(cm)（必选）", bad.exception.incompatible_columns)
+        # A malformed definition response must stay a plain ValueError, not prompt template creation.
+        self.defs["1"]["sizeTemplateId"] = "wrong"
+        with self.assertRaises(ValueError) as caught:
+            self.resolve()
+        self.assertNotIsInstance(caught.exception, IncompatibleSizeTemplateError)
         self.catalog["sizeTemplateList"] = []
         with self.assertRaisesRegex(NoSizeTemplateError, "未提供.*尺码模板"):
             self.resolve()

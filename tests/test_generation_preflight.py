@@ -367,3 +367,83 @@ class GenerationPreflightTests(unittest.TestCase):
         self.model.generate.assert_called_once()
         self.assertEqual(self.calls_to(SIZE_TEMPLATES), [])
         self.assertEqual(self.calls_to(CATEGORY_TREE), [])
+
+    @patch("backend.workbench.open_template_editor", return_value={"opened": True, "selected": True})
+    def test_incompatible_templates_prompt_creation_and_open_miaoshou_editor(self, editor):
+        bad = {"sizeTemplateId": "7", "sizeTemplateSource": "erp", "name": "狗背带"}
+        self.templates = [bad]
+
+        def with_lbs(endpoint, data):
+            if endpoint == SIZE_TEMPLATE_DETAIL and str(data["sizeTemplateId"]) == "7":
+                return {"sizeTemplateId": "7", "sizeSpecMeta": {"groupList": [], "elementList": [
+                    {"id": 10002, "name": "胸围全围", "unit": "cm", "necessary": False},
+                    {"id": 10037, "name": "适合重量", "unit": "lbs", "necessary": False}]},
+                        "sizeCharts": {"elementIds": [10002, 10037],
+                                       "elementIdAndIsRangeMap": {"10002": False, "10037": False}}}
+            return self.remote(endpoint, data)
+
+        self.catalog._call.side_effect = with_lbs
+        error = self.blocked(lambda: self.app.run(self.uid))
+        self.assertEqual((error.status, error.code), (409, "size_template_incompatible"))
+        self.assertIn("当前没有兼容的尺码模板", str(error))
+        self.assertIn("适合重量 lbs", error.template["reason"])
+        self.assertEqual(error.template["cid"], "3")
+        self.assertEqual(error.template["category_name"], "宠物窝")
+        self.assertEqual(error.template["category_path"], "宠物用品 > 宠物窝")
+        self.assertEqual(error.template["recommended_columns"], ["胸围全围(cm)"])
+        self.assertEqual(error.template["compatible_columns"], ["胸围全围(cm)"])
+        self.assertEqual(error.template["incompatible_columns"], ["适合重量(lbs)"])
+        self.assertEqual(error.template["existing_templates"], ["狗背带"])
+        self.assertEqual(self.app.open_editor({"cid": "3"}), {"opened": True, "selected": True})
+        editor.assert_called_once_with("宠物用品 > 宠物窝")
+
+        # Even if the old incompatible template stays in Miaoshou, adding a compatible one unblocks generation.
+        editor.reset_mock()
+        self.templates = [bad, self.length]
+        self.catalog._call.reset_mock()
+        self.app.run(self.uid)
+        detail = self.wait_for_job(self.uid)
+        self.assertEqual(detail["status"], "completed", detail["error"])
+        selected = self.model.generate.call_args.args[0]["rules"]["sizeChartTemplate"]
+        self.assertEqual((selected["status"], selected["sizeTemplateId"]), ("selected", "5"))
+        with self.assertRaises(RequestError):
+            self.app.open_editor({"cid": "3"})
+        editor.assert_not_called()
+
+    @patch("backend.workbench.open_template_editor")
+    def test_malformed_template_detail_does_not_open_incompatible_modal(self, editor):
+        self.templates = [self.length]
+
+        def broken_detail(endpoint, data):
+            if endpoint == SIZE_TEMPLATE_DETAIL:
+                return {"sizeTemplateId": "999", "sizeSpecMeta": {}, "sizeCharts": {}}
+            return self.remote(endpoint, data)
+
+        self.catalog._call.side_effect = broken_detail
+        error = self.blocked(lambda: self.app.run(self.uid))
+        self.assertEqual(error.status, 409)
+        self.assertNotIn(error.code, ("size_template_missing", "size_template_incompatible", "size_template_choice"))
+        with self.assertRaises(RequestError):
+            self.app.open_editor({"cid": "3"})
+        editor.assert_not_called()
+
+    @patch("backend.workbench.open_template_editor", return_value={"opened": True, "selected": True})
+    def test_required_chart_with_incompatible_template_prompts_creation_even_if_template_flag_false(self, editor):
+        bad = {"sizeTemplateId": "7", "sizeTemplateSource": "erp", "name": "狗背带"}
+        self.templates = [bad]
+
+        def with_range(endpoint, data):
+            if endpoint == RULES:
+                return {"requiredSizeChart": True, "requiredSizeTemplate": False}
+            if endpoint == SIZE_TEMPLATE_DETAIL:
+                return {"sizeTemplateId": "7", "sizeSpecMeta": {"groupList": [], "elementList": [
+                    {"id": 4, "name": "长", "unit": "cm", "necessary": True}]},
+                        "sizeCharts": {"elementIds": [4], "elementIdAndIsRangeMap": {"4": True}}}
+            return self.remote(endpoint, data)
+
+        self.catalog._call.side_effect = with_range
+        error = self.blocked(lambda: self.app.run(self.uid))
+        self.assertEqual((error.status, error.code), (409, "size_template_incompatible"))
+        self.assertIn("范围", error.template["reason"])
+        self.assertEqual(self.app.open_editor({"cid": "3"}), {"opened": True, "selected": True})
+        editor.assert_called_once_with("宠物用品 > 宠物窝")

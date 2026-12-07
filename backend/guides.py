@@ -4,13 +4,17 @@ import re
 from urllib.parse import urlsplit
 
 
+_DEFAULT_CAT_TREE_GUIDE = {
+    "name": "猫爬架.PDF", "override": True,
+    "url": ("https://earth-rt.chengji-inc.com/app_attach_file/15235074/pddkj/2026-11-18/"
+            "391543b6-b261-44fa-a1bc-307c7677a708.pdf"),
+}
+
 # Existing installation default. An explicit empty binding disables it for that shop.
 CATEGORY_GUIDES = {
-    "1497": {
-        "name": "猫爬架.PDF", "override": True,
-        "url": ("https://earth-rt.chengji-inc.com/app_attach_file/15235074/pddkj/2026-11-18/"
-                "391543b6-b261-44fa-a1bc-307c7677a708.pdf"),
-    },
+    "1497": _DEFAULT_CAT_TREE_GUIDE,
+    "12407": {**_DEFAULT_CAT_TREE_GUIDE, "override": False},
+    "12503": {**_DEFAULT_CAT_TREE_GUIDE, "override": False},
 }
 
 # Verified leaf names from the Temu shop category tree. Supplier labels can differ.

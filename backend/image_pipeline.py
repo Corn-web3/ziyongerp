@@ -21,7 +21,7 @@ from .results import MAIN_IMAGE_COUNT, _draft_image_sources, _list, _mapping, _o
 DEFAULT_SETTINGS = {
     "mode": "stable",
     "review_limit": 15,
-    "edit_limit": 8,
+    "edit_limit": 12,
     "scene_limit": 2,
     "retries": 1,
     "auto_edit": True,
@@ -329,7 +329,7 @@ def _attempt_edit(item, mode, prompt, title, provider, cache, vision):
     try:
         edited_url = provider.edit(item["original"], prompt, mode=mode, title=title)
     except ImageProviderError as exc:
-        return {"ok": False, "reason": str(exc), "retryable": False}
+        return {"ok": False, "reason": str(exc), "retryable": False, "provider_error": True}
     check_stop()
     try:
         edited_bytes = cache.get_bytes(edited_url)
@@ -501,11 +501,16 @@ def _batch(raw, before, settings, provider, vision, title, previous, cache):
             return {"ok": False, "error": str(exc)}
 
     # Phase 2: Concurrent REPAIR_AI vision screening on Pool A (0-Chinese originals).
-    # Approve ALL passing items in the screened wave so _order() keeps the highest-scoring 5.
+    # Screen in waves until 5 approved or Pool A / review_budget is exhausted, approving ALL
+    # passing items in each screened wave so _order() keeps the highest-scoring 5.
     review_budget = settings["review_limit"]
-    if len(approved_items) < MAIN_IMAGE_COUNT and pool_a and review_budget > 0:
-        wave_a_limit = min(len(pool_a), review_budget, max(MAIN_IMAGE_COUNT + 3, 8))
-        batch_a = pool_a[:wave_a_limit]
+    a_pos = 0
+    while len(approved_items) < MAIN_IMAGE_COUNT and a_pos < len(pool_a) and review_budget > 0:
+        check_stop()
+        needed_a = MAIN_IMAGE_COUNT - len(approved_items)
+        wave_a_limit = min(len(pool_a) - a_pos, review_budget, max(needed_a + 3, 8))
+        batch_a = pool_a[a_pos:a_pos + wave_a_limit]
+        a_pos += wave_a_limit
         for item, res in _run_in_pool(batch_a, screen_one, max_workers=4):
             stats["reviewed"] += 1
             review_budget -= 1
@@ -551,47 +556,51 @@ def _batch(raw, before, settings, provider, vision, title, previous, cache):
 
         raw_pos = 0
         ready_queue = list(pool_b_screened)
+        ready_queue.sort(key=rank_candidate)
         retry_queue = []  # (item, last_reason) for optional second attempt with corrective feedback
 
-        def refill_ready():
+        def refill_ready(min_ready=1):
             nonlocal raw_pos, review_budget
-            if raw_pos >= len(pool_b_raw):
-                return
-            needed_now = MAIN_IMAGE_COUNT - len(approved_items)
-            if vision is None:
-                take = min(len(pool_b_raw) - raw_pos, max(needed_now + 2, settings["edit_limit"]))
-                ready_queue.extend(pool_b_raw[raw_pos:raw_pos + take])
-                raw_pos += take
-                return
-            if review_budget <= 0:
-                return
-            batch_size = min(len(pool_b_raw) - raw_pos, review_budget, max(needed_now + 4, 8))
-            chunk = pool_b_raw[raw_pos:raw_pos + batch_size]
-            raw_pos += batch_size
-            for item, res in _run_in_pool(chunk, screen_one, max_workers=4):
-                stats["reviewed"] += 1
-                review_budget -= 1
-                if not res["ok"]:
-                    _reject(item, res["error"])
-                    continue
-                item["score"] = res["score"]
-                item["category"] = res["category"]
-                if not res["usable"]:
-                    _reject(item, res["reason"] or "非合格商品图，跳过修图。")
-                    continue
-                ready_queue.append(item)
-            ready_queue.sort(key=rank_candidate)
+            while len(ready_queue) < min_ready and raw_pos < len(pool_b_raw):
+                check_stop()
+                needed_now = MAIN_IMAGE_COUNT - len(approved_items)
+                if vision is None:
+                    take = min(len(pool_b_raw) - raw_pos, max(needed_now + 2, settings["edit_limit"]))
+                    ready_queue.extend(pool_b_raw[raw_pos:raw_pos + take])
+                    raw_pos += take
+                    break
+                if review_budget <= 0:
+                    break
+                batch_size = min(len(pool_b_raw) - raw_pos, review_budget, max(needed_now + 4, 8))
+                chunk = pool_b_raw[raw_pos:raw_pos + batch_size]
+                raw_pos += batch_size
+                for item, res in _run_in_pool(chunk, screen_one, max_workers=4):
+                    stats["reviewed"] += 1
+                    review_budget -= 1
+                    if not res["ok"]:
+                        _reject(item, res["error"])
+                        continue
+                    item["score"] = res["score"]
+                    item["category"] = res["category"]
+                    if not res["usable"]:
+                        _reject(item, res["reason"] or "非合格商品图，跳过修图。")
+                        continue
+                    ready_queue.append(item)
+                ready_queue.sort(key=rank_candidate)
 
         edit_workers = getattr(provider, "concurrency", None) or image_edit_concurrency()
+        provider_failures = 0
+        max_provider_failures = max(4, settings["edit_limit"])
 
-        # Pass 3A: Fresh Pool B candidates first (screen next wave automatically if needed).
-        while len(approved_items) < MAIN_IMAGE_COUNT and stats["edited"] < settings["edit_limit"]:
+        # Pass 3A: Fresh Pool B candidates first (screen next waves automatically if needed).
+        while (len(approved_items) < MAIN_IMAGE_COUNT and stats["edited"] < settings["edit_limit"]
+               and provider_failures < max_provider_failures):
             check_stop()
-            if not ready_queue:
-                refill_ready()
-                if not ready_queue:
-                    break
             needed = MAIN_IMAGE_COUNT - len(approved_items)
+            if len(ready_queue) < min(needed, edit_workers):
+                refill_ready(min_ready=min(needed, edit_workers))
+            if not ready_queue:
+                break
             remaining_edits = settings["edit_limit"] - stats["edited"]
             wave_size = min(needed, edit_workers, remaining_edits, len(ready_queue))
             wave = [ready_queue.pop(0) for _ in range(wave_size)]
@@ -601,6 +610,10 @@ def _batch(raw, before, settings, provider, vision, title, previous, cache):
                 return _attempt_edit(item, "clean", prompt, title, provider, cache, vision)
 
             for item, out in _run_in_pool(wave, run_fresh, max_workers=wave_size):
+                if out.get("provider_error"):
+                    provider_failures += 1
+                    _reject(item, out["reason"])
+                    continue
                 stats["edited"] += 1
                 ok, reason = _apply_edit_result(item, out, "clean", approved_items)
                 if ok:
@@ -610,10 +623,12 @@ def _batch(raw, before, settings, provider, vision, title, previous, cache):
 
         # Pass 3B: If STILL < 5 and edit_limit allows and retries > 0, retry failed items with feedback.
         if (len(approved_items) < MAIN_IMAGE_COUNT and settings["retries"] > 0
-                and stats["edited"] < settings["edit_limit"] and retry_queue):
+                and stats["edited"] < settings["edit_limit"] and provider_failures < max_provider_failures
+                and retry_queue):
             retry_queue.sort(key=lambda pair: rank_candidate(pair[0]))
             r_idx = 0
-            while len(approved_items) < MAIN_IMAGE_COUNT and stats["edited"] < settings["edit_limit"] and r_idx < len(retry_queue):
+            while (len(approved_items) < MAIN_IMAGE_COUNT and stats["edited"] < settings["edit_limit"]
+                   and provider_failures < max_provider_failures and r_idx < len(retry_queue)):
                 check_stop()
                 needed = MAIN_IMAGE_COUNT - len(approved_items)
                 remaining_edits = settings["edit_limit"] - stats["edited"]
@@ -627,6 +642,10 @@ def _batch(raw, before, settings, provider, vision, title, previous, cache):
                     return _attempt_edit(item, "clean", prompt, title, provider, cache, vision)
 
                 for (item, _), out in _run_in_pool(wave_pairs, run_retry, max_workers=wave_size):
+                    if out.get("provider_error"):
+                        provider_failures += 1
+                        _reject(item, out["reason"])
+                        continue
                     stats["edited"] += 1
                     ok, _ = _apply_edit_result(item, out, "clean", approved_items)
                     if ok:

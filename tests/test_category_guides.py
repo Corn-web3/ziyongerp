@@ -21,7 +21,7 @@ class CategoryGuideTests(unittest.TestCase):
         store = Store(self.path)
         self.drafts = {}
         self.ids = {}
-        for shop, draft, cid in (("1", "2", "3"), ("1", "4", "3"), ("5", "6", "3"), ("1", "7", "1497")):
+        for shop, draft, cid in (("1", "2", "3"), ("1", "4", "3"), ("5", "6", "3"), ("1", "7", "1497"), ("1", "8", "12503"), ("1", "9", "12407")):
             self.drafts[draft] = dict(shopId=shop, detailId=draft, cid=cid, title="商品",
                                       imgUrls=[f"https://example.com/{n}.jpg" for n in range(5)],
                                       skuMap={";a;": {"price": 19}}, attributes=[])
@@ -142,6 +142,23 @@ class CategoryGuideTests(unittest.TestCase):
         self.app.configure_guide(dict(shop_id="1", cid="1497", remove=True))
         self.app = self.open_app(Store(self.path))
         self.assertFalse(self.app.detail(self.ids["7"])["guide"]["url"])
+
+    def test_builtin_furniture_categories_default_to_cat_tree_guide_without_overriding_draft(self):
+        for draft_id in ("8", "9"):
+            with self.subTest(draft_id=draft_id):
+                self.drafts[draft_id].update(productGuideFileName="custom.pdf", productGuideFileUrl="https://files.example/custom.pdf")
+                kept = self.check(draft_id)
+                self.assertEqual(kept["guide"]["source"], "draft")
+                self.assertEqual(kept["guide"]["file_name"], "custom.pdf")
+
+                self.drafts[draft_id].update(productGuideFileName="", productGuideFileUrl="")
+                ready = self.check(draft_id)
+                self.assertEqual(ready["guide"]["source"], "configured")
+                self.assertEqual(ready["guide"]["file_name"], "猫爬架.PDF")
+                self.submit(ready)
+                payload = self.client._call.call_args.args[1]["shopCollectItemInfo"]
+                self.assertEqual(payload["productGuideFileName"], "猫爬架.PDF")
+                self.assertTrue(payload["productGuideFileUrl"].endswith("391543b6-b261-44fa-a1bc-307c7677a708.pdf"))
 
     def test_config_change_cancels_stale_worker_and_does_not_cross_accounts(self):
         uid = self.ids["2"]

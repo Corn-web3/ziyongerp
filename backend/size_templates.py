@@ -41,6 +41,21 @@ class NoSizeTemplateError(ValueError):
     """Miaoshou returned no size-chart templates for this category."""
 
 
+class IncompatibleSizeTemplateError(ValueError):
+    """Miaoshou returned templates for this category, but none are compatible with this product."""
+    def __init__(self, message, *, compatible_columns=(), incompatible_columns=(),
+                 recommended_columns=(), existing_templates=()):
+        super().__init__(message)
+        self.compatible_columns = list(compatible_columns)
+        self.incompatible_columns = list(incompatible_columns)
+        self.recommended_columns = list(recommended_columns)
+        self.existing_templates = list(existing_templates)
+
+
+class MalformedSizeTemplateError(ValueError):
+    """Miaoshou returned malformed or inconsistent template definition data."""
+
+
 class AmbiguousSizeTemplateError(ValueError):
     """Several equally ranked, compatible templates require a human decision."""
     def __init__(self, matches):
@@ -90,26 +105,26 @@ def select_size_template(catalog, draft, report):
 def active_template_columns(template, definition):
     tid, source = str(template["sizeTemplateId"]), template["sizeTemplateSource"]
     if not isinstance(definition, dict) or str(definition.get("sizeTemplateId")) != tid:
-        raise ValueError("尺码模板详情与妙手所选模板不一致，请重新核对模板。")
+        raise MalformedSizeTemplateError("尺码模板详情与妙手所选模板不一致，请重新核对模板。")
     chart = definition.get("sizeCharts") or {}
     if chart.get("manualEntryIds"):
         raise ValueError("尺码模板含自定义输入列，请先核对对应字段。")
     if (str(chart.get("sizeTemplateId") or tid) != tid
             or chart.get("sizeTemplateSource") not in (None, source)):
-        raise ValueError("妙手返回的尺码模板来源或 ID 不一致。")
+        raise MalformedSizeTemplateError("妙手返回的尺码模板来源或 ID 不一致。")
     ranges = chart.get("elementIdAndIsRangeMap") or {}
     elements = (definition.get("sizeSpecMeta") or {}).get("elementList") or []
     by_id = {}
     for col in elements:
         if (not isinstance(col, dict) or type(col.get("id")) is not int or col["id"] <= 0
                 or col["id"] in by_id or not isinstance(col.get("name"), str) or not col["name"].strip()):
-            raise ValueError("妙手尺码模板的列名或元素 ID 无法唯一对应。")
+            raise MalformedSizeTemplateError("妙手尺码模板的列名或元素 ID 无法唯一对应。")
         by_id[col["id"]] = col
     selected = chart.get("elementIds")
     if selected is None:
         selected = [cid for cid in by_id if str(cid) in ranges]
     if not isinstance(selected, list) or any(type(i) is not int or i not in by_id for i in selected):
-        raise ValueError("妙手尺码模板已选列和列定义不一致。")
+        raise MalformedSizeTemplateError("妙手尺码模板已选列和列定义不一致。")
     active = dict.fromkeys([*selected, *(i for i, col in by_id.items() if col.get("necessary"))])
     if not active:
         raise ValueError("妙手未返回该尺码模板的有效列。")
@@ -156,6 +171,47 @@ def _measurement_subjects(name):
     return tuple(label for label, markers in qualifiers.items() if any(m in text for m in markers))
 
 
+def _template_column_hints(inspected):
+    """Summarize Miaoshou's category elementList into recommended, compatible, and unsupported labels."""
+    compatible, incompatible, recommended = [], [], []
+    seen, rec_seen, names = set(), set(), []
+    for template, definition in inspected:
+        tname = str(template.get("name") or "").strip() if isinstance(template, dict) else ""
+        if tname and tname not in names:
+            names.append(tname)
+        elements = (definition.get("sizeSpecMeta") or {}).get("elementList") if isinstance(definition, dict) else None
+        if not isinstance(elements, list):
+            continue
+        chart = (definition.get("sizeCharts") or {}) if isinstance(definition, dict) else {}
+        selected = chart.get("elementIds")
+        if not isinstance(selected, list):
+            ranges = chart.get("elementIdAndIsRangeMap") or {}
+            selected = [col.get("id") for col in elements if isinstance(col, dict) and str(col.get("id")) in ranges]
+        selected_set = {i for i in selected if type(i) is int}
+        by_id = {}
+        for col in elements:
+            if (not isinstance(col, dict) or type(col.get("id")) is not int or col["id"] <= 0
+                    or not isinstance(col.get("name"), str) or not col["name"].strip()):
+                continue
+            cid = col["id"]
+            name = col["name"].strip()
+            unit = str(col.get("unit") or "").strip()
+            label = f"{name}({unit})" if unit else name
+            if col.get("necessary"):
+                label += "（必选）"
+            is_ok = bool(native_unit_factor(col)) and "package" not in _measurement_subjects(name)
+            by_id[cid] = (label, is_ok, bool(col.get("necessary")))
+            if cid not in seen:
+                seen.add(cid)
+                (compatible if is_ok else incompatible).append(label)
+        for cid in (*selected, *(i for i, (_, _, req) in by_id.items() if req)):
+            entry = by_id.get(cid)
+            if entry and entry[1] and cid not in rec_seen:
+                rec_seen.add(cid)
+                recommended.append(entry[0])
+    return compatible, incompatible, recommended, names
+
+
 def resolve_size_template(catalog, draft, report, load_definition, *, preferred_template=None, template_choice=None):
     choices = _candidates(catalog, draft, report)
     if template_choice is not None:
@@ -184,7 +240,8 @@ def resolve_size_template(catalog, draft, report, load_definition, *, preferred_
 
     # Avoid a detail request for every template when the established default or
     # a single product-specific name resolves the choice. Validate that one first.
-    matches, rejected = [], []
+    matches, rejected, inspected = [], [], []
+    has_malformed = False
     best_rank = -1
     for template in sorted(choices, key=priority, reverse=True):
         rank = priority(template)
@@ -196,6 +253,7 @@ def resolve_size_template(catalog, draft, report, load_definition, *, preferred_
             rejected.append("模板适用物种与商品标题不一致：" + str(template.get("name")))
             continue
         definition = load_definition(template)
+        inspected.append((template, definition))
         try:
             columns = active_template_columns(template, definition)
             native_group_ids(definition)
@@ -217,6 +275,10 @@ def resolve_size_template(catalog, draft, report, load_definition, *, preferred_
                 body = "body" in subject
                 if scopes and scopes != {"人体" if body else "商品"}:
                     raise ValueError("AI 的测量部位与尺码模板不符，请区分人体和商品成品尺寸：" + col["name"])
+        except MalformedSizeTemplateError as exc:
+            has_malformed = True
+            rejected.append(str(exc))
+            continue
         except ValueError as exc:
             rejected.append(str(exc))
             continue
@@ -226,7 +288,13 @@ def resolve_size_template(catalog, draft, report, load_definition, *, preferred_
     if len(matches) == 1:
         return matches[0]
     if not matches:
-        raise ValueError("妙手模板与当前尺码表不兼容：" + "；".join(dict.fromkeys(rejected)))
+        message = "妙手模板与当前尺码表不兼容：" + "；".join(dict.fromkeys(rejected))
+        if template_choice is None and not has_malformed:
+            compatible, incompatible, recommended, existing_names = _template_column_hints(inspected)
+            raise IncompatibleSizeTemplateError(
+                message, compatible_columns=compatible, incompatible_columns=incompatible,
+                recommended_columns=recommended, existing_templates=existing_names)
+        raise ValueError(message)
     remaining = matches
     if fields:
         complete = [m for m in remaining if {_column_name(c["name"]) for c in m[2]} == fields]

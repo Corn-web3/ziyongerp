@@ -158,19 +158,30 @@ class CozeImageEditProvider(ImageEditProvider):
         problem = self.ready_error()
         if problem:
             raise ImageProviderError(problem)
-        self._acquire_slot()
-        try:
-            check_stop()
-            result = self.workflow.edit_image(image_url, prompt, workflow_id=self.workflow_id)
-        except CozeError as exc:
-            raise ImageProviderError(str(exc)) from None
-        finally:
-            self._slots.release()
-        url = _extract_image_url(result)
-        if not url:
+        last_err = "图像编辑模型未返回有效图片链接。"
+        for attempt in range(2):
+            self._acquire_slot()
+            try:
+                check_stop()
+                result = self.workflow.edit_image(image_url, prompt, workflow_id=self.workflow_id)
+            except CozeError as exc:
+                last_err = str(exc)
+                if attempt == 0 and any(tok in last_err.lower() for tok in ("internal error", "timeout", "500", "502", "503")):
+                    interruptible_sleep(2.0)
+                    continue
+                raise ImageProviderError(last_err) from None
+            finally:
+                self._slots.release()
+            url = _extract_image_url(result)
+            if url:
+                return url
             detail = _extract_error_msg(result)
-            raise ImageProviderError(detail or "图像编辑模型未返回有效图片链接。")
-        return url
+            last_err = detail or "图像编辑模型未返回有效图片链接。"
+            if attempt == 0 and any(tok in last_err.lower() for tok in ("internal error", "timeout", "busy", "overloaded", "500", "502", "503")):
+                interruptible_sleep(2.0)
+                continue
+            break
+        raise ImageProviderError(last_err)
 
 
 class CustomHttpImageEditProvider(ImageEditProvider):

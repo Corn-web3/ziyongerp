@@ -384,7 +384,7 @@ class Workbench:
             paths = (path for cid, path in self._editor_targets.values() if cid == body["cid"])
             path = max(paths, key=bool, default=None)
             if self.mode != "live" or self.syncing or path is None:
-                raise RequestError("请先在商品上重新执行，确认该类目缺少必填尺码模板。", 409)
+                raise RequestError("请先在商品上重新执行，确认该类目需要创建尺码模板。", 409)
         if not self._editor_lock.acquire(blocking=False):
             raise RequestError("正在打开妙手，请稍后再试。", 409)
         try:
@@ -826,23 +826,44 @@ class Workbench:
             if batch.cancelled:
                 raise RequestError("本次生成已停止，未提交扣子。", 409)
             template = rules.get("sizeChartTemplate") or {}
-            required = rules.get("requiredSizeTemplate") is True and not populated_native_chart(before.get("sizeCharts"))
+            has_chart = populated_native_chart(before.get("sizeCharts"))
+            required = rules.get("requiredSizeTemplate") is True and not has_chart
             missing = required and template.get("catalogEmpty") is True
+            incompatible = (
+                not has_chart
+                and template.get("incompatible") is True
+                and (rules.get("requiredSizeTemplate") is True or rules.get("requiredSizeChart") is True)
+            )
+            needs_template = missing or incompatible
             cid = str(before["cid"])
             if template.get("status") == "selected" or template.get("choices"):
                 self._template_available(cid)
-            if (required or choice) and template.get("status") != "selected":
-                path = category_path(self.catalog, cid) if missing else ()
+            if (required or incompatible or choice) and template.get("status") != "selected":
+                path = category_path(self.catalog, cid) if needs_template else ()
                 name = path[-1] if path else before.get("categoryName") or before.get("category") or before.get("category_name")
                 info = dict(cid=cid, category_name=name if isinstance(name, str) else "",
                             category_path=" > ".join(path or ()))
-                if missing:
+                if needs_template:
                     with self.sync_lock:
                         # A concurrent sync can remove the draft while the live check is in flight.
                         if self.store.get(uid, self.scope)["listed"]:
                             self._editor_targets[shop, draft] = (cid, info["category_path"])
-                    raise RequestError("该类目缺少必填尺码表模板，尚未开始生成。", 409,
-                                       code="size_template_missing", template=info)
+                    if missing:
+                        raise RequestError("该类目缺少必填尺码表模板，尚未开始生成。", 409,
+                                           code="size_template_missing", template=info)
+                    reason = str(template.get("reason") or "")
+                    detail = dict(info, reason=reason)
+                    if template.get("recommendedColumns"):
+                        detail["recommended_columns"] = template["recommendedColumns"]
+                    if template.get("compatibleColumns"):
+                        detail["compatible_columns"] = template["compatibleColumns"]
+                    if template.get("incompatibleColumns"):
+                        detail["incompatible_columns"] = template["incompatibleColumns"]
+                    if template.get("existingTemplates"):
+                        detail["existing_templates"] = template["existingTemplates"]
+                    raise RequestError("当前没有兼容的尺码模板，尚未开始生成。" + reason, 409,
+                                       code="size_template_incompatible",
+                                       template=detail)
                 if template.get("choices"):
                     raise RequestError("该类目有多个可用模板，请选择本次使用的尺码模板。", 409,
                                        code="size_template_choice", template=dict(info, choices=template["choices"]))
