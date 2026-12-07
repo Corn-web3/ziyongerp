@@ -17,6 +17,31 @@ try {
     id: run_state, job_status: 'running', status: 'running', run_state,
   }))
   const list = render(App, { initialData: { items, mode: "live" } })
+  const stopButton = markup => markup.match(/<button[^>]*class="sync-btn stop-all-btn"[^>]*>.*?<\/button>/s)?.[0]
+  assert.match(stopButton(list), /停止本工作台的扣子任务并清空排队.*全部停止/s)
+  assert.doesNotMatch(stopButton(list), /disabled/)
+  assert.match(stopButton(render(App, { initialData: { items, coze_active: 0 } })), /disabled/)
+  assert.doesNotMatch(stopButton(render(App, { initialData: { items: [], coze_active: 1 } })), /disabled/)
+  const { stopAllCoze } = await vite.ssrLoadModule('/src/api.js')
+  const originalFetch = globalThis.fetch
+  try {
+    const requests = []
+    const receipt = { stopped: 3, queued: 2, unconfirmed: 1, message: '本地已停止 3 项。1 项扣子运行结果待确认。' }
+    globalThis.fetch = async (url, opts) => {
+      requests.push([url, opts.method, opts.body])
+      return { ok: true, json: async () => receipt }
+    }
+    assert.deepEqual(await stopAllCoze(), receipt)
+    assert.deepEqual(requests, [['/api/coze/stop-all', 'POST', '{}']])
+    globalThis.fetch = async () => ({ ok: false, status: 404, json: async () => ({}) })
+    await assert.rejects(stopAllCoze, /重启工作台/)
+    globalThis.fetch = async () => ({ ok: true, json: async () => ({ stopped: 1 }) })
+    await assert.rejects(stopAllCoze, /停止结果不完整/)
+    globalThis.fetch = async () => { throw new TypeError('connection closed') }
+    await assert.rejects(stopAllCoze, /未收到停止结果/)
+  } finally {
+    globalThis.fetch = originalFetch
+  }
   assert.match(list, /生成中，2 件/)
   assert.match(list, /排队中，?1 件|排队中 1 件/)
   assert.match(list, /未生成，0 件/)
@@ -57,6 +82,9 @@ try {
     finally { delete globalThis.location }
   }
   const all = renderCollection('?tab=missing')
+  for (const search of ['', '?status=running', '?status=queued', '?status=pending', '?status=completed']) {
+    assert.match(stopButton(renderCollection(search)), /全部停止/)
+  }
   assert.equal(all.match(/role="tab"/g).length, 4)
   assert.doesNotMatch(all, /缺少模板|检查缺项|tab-missing/)
   assert.match(all, /aria-labelledby="tab-all".*商品列表<\/h2><span>62 件/s)
@@ -82,7 +110,7 @@ try {
   } }
   const stable = { ready: false, settings: { ...smart.settings, mode: 'stable' }, reason: '测试用未配置' }
   const settingView = render(SettingsForm, { config: smart })
-  assert.match(settingView, /独立图片工作流.*审核原图上限.*AI 场景图上限.*保留商品本身的印字.*中英文、序号和尺寸标注.*保存设置/s)
+  assert.match(settingView, /自动去中文选图.*筛选原图上限.*AI 去中文上限.*AI 场景图上限.*只去除中文文字.*保存设置/s)
   assert.doesNotMatch(settingView, /待复核|尺寸单位转英文|逐张确认|直接淘汰广告图/)
   assert.match(render(SettingsForm, { config: stable }), /disabled.*测试用未配置/)
   assert.match(render(App, { initialData: { items: [], image_settings: smart } }), /图片设置.*新版/)
@@ -100,12 +128,12 @@ try {
   const gallery = (config, overrides = {}) => render(ImageSettingsProvider, { config,
     children: createElement(ImageManager, { plan, product: sample, ...overrides }, '旧版数据'),
   })
-  assert.match(gallery(smart), /上传并审核.*生成场景图.*还缺 4 张.*查看对比/s)
+  assert.match(gallery(smart), /添加图片链接.*生成场景图.*还缺 4 张.*查看对比/s)
   assert.match(gallery(smart), /设为首图.*备用图片.*加入主图.*未采用.*文字边界不清.*工厂宣传图.*未处理/s)
   assert.doesNotMatch(gallery(smart), /人工复核|待复核|人工确认|对照审核场景图/)
-  assert.match(gallery(smart), /重新去字/)
+  assert.match(gallery(smart), /AI 去中文/)
   assert.match(gallery(smart, { draft: ['2', '1'] }), /保存选图.*AI 场景图.*去字通过/s)
-  assert.doesNotMatch(gallery(stable), /仅重新处理图片|上传并审核|重新去字|替换主图/)
+  assert.doesNotMatch(gallery(stable), /仅重新处理图片|添加图片链接|AI 去中文|替换主图/)
   assert.match(gallery(smart, { plan: null }), /仅重新处理图片.*旧版数据/s)
   assert.match(gallery(stable, { plan: null }), /稳定版结果.*旧版数据/s)
   assert.doesNotMatch(gallery(smart, { product: { ...sample, writeback: { status: 'success' } } }), /人工确认|替换主图/)

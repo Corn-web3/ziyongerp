@@ -86,6 +86,17 @@ class ChartRepairWritebackTests(unittest.TestCase):
         return {"cells": [{"id": item["id"], "g": 600 + i * 100, "reason": "按商品尺寸及内衬结构推断"}
                           for i, item in enumerate(context["missing"])]}
 
+    def test_stop_during_chart_estimation_prevents_later_save(self):
+        def stop():
+            self.assertEqual(self.app.listing()["coze_active"], 1)
+            self.assertEqual(self.app.stop_all()["stopped"], 1)
+        self.during_estimate = stop
+        with self.assertRaisesRegex(RequestError, "已停止"):
+            self.app.writeback(self.uid, self.body)
+        self.assertFalse(self.saved)
+        self.assertEqual(self.app.detail(self.uid)["writeback"]["status"], "failed")
+        self.assertEqual(self.app.listing()["coze_active"], 0)
+
     def test_agent_previews_legacy_chart_and_saves_the_same_estimate(self):
         from backend.writeback_repair import WritebackRepairAgent
         app = Workbench(self.store, self.catalog, self.model, "live", repair_agent=WritebackRepairAgent())

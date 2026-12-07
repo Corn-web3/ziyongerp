@@ -39,6 +39,17 @@ class ServerTests(unittest.TestCase):
         head, result = bytes(sock.sent).split(b"\r\n\r\n", 1)
         return int(head.split()[1]), json.loads(result)
 
+    def test_coze_stop_all_only_accepts_a_local_empty_post(self):
+        result = dict(stopped=3, queued=2, unconfirmed=1, message="已停止本地任务")
+        self.app.stop_all = Mock(return_value=result)
+        path = "/api/coze/stop-all"
+        self.assertEqual(self.request("GET", path)[0], 404)
+        self.assertEqual(self.request("POST", path, {}, origin="https://example.org")[0], 403)
+        self.assertEqual(self.request("POST", path, {"scope": "foreign"})[0], 400)
+        self.app.stop_all.assert_not_called()
+        self.assertEqual(self.request("POST", path, {}), (200, result))
+        self.app.stop_all.assert_called_once_with()
+
     def test_guide_settings_use_local_json_api(self):
         settings = {"shops": [], "categories": []}
         self.app.guide_settings = Mock(return_value=settings)

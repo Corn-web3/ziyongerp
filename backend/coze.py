@@ -7,32 +7,14 @@ import os
 import re
 import socket
 import time
-from http.client import HTTPException
+from contextlib import ExitStack
+from http.client import HTTPConnection, HTTPException, HTTPSConnection
 from urllib.error import HTTPError, URLError
-from urllib.request import HTTPRedirectHandler, Request, build_opener
+from urllib.request import HTTPRedirectHandler, HTTPSHandler, Request, build_opener
 from uuid import uuid4
 
 from . import image_ids
-
-
-def image_audit_task(payload, rows):
-    """Explicit schema for the visual model, including the empty OCR case."""
-    candidate = payload.get("mode") == "candidate"
-    instructions = ("本次只检查成品，不能再修图。没有提供任何编号，两组 id 必须都是 []。"
-                    "只有商品本身的印字可保留。没有后加文字且画面完整自然时必须 keep，"
-                    "纯装饰的非文字符号不算字。"
-                    if candidate else
-                    "请将每个 OCR 编号准确对应到当前图片，不能引用格式示例里的数字。"
-                    "中英标题及相邻的 01、02 等排版序号均为叠字。仅实体表面文字可进 print_ids。"
-                    "没有实物印字就让 print_ids 为空，后加字的编号全部归入 erase_ids。")
-    if not rows:
-        instructions += "OCR 行数为零，erase_ids 和 print_ids 只能是 []，无叠字时 unlocated=false。"
-    return {**payload, "ocr": rows, "ocr_count": len(rows), "classification_rules": instructions,
-            "required_output": {"category": "product / detail / scene / ad / other",
-                                "action": "keep / reject" if candidate else "keep / erase / reject",
-                                "reason": "具体中文依据", "score": "0-100 整数",
-                                "clean": "boolean", "complete": "boolean", "unlocated": "boolean",
-                                "erase_ids": [], "print_ids": []}}
+from .cancellation import check_stop, current_token, interruptible_sleep
 
 
 class CozeError(RuntimeError):
@@ -62,6 +44,37 @@ def _retry_delay_seconds():
 class _NoRedirect(HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         return None
+
+
+class _CozeConnection(HTTPSConnection):
+    """Keep the socket registered until urllib finishes reading the response."""
+
+    def __init__(self, *args, stop_stack, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._stop_stack = stop_stack
+
+    def _tunnel(self):
+        with current_token().watch_socket(self.sock):
+            super()._tunnel()
+
+    def connect(self):
+        check_stop()
+        # Keep the standard proxy CONNECT and TLS certificate/hostname checks.
+        # Register *before* the handshake so stop also wakes a stalled TLS peer.
+        HTTPConnection.connect(self)
+        check_stop()
+        self.sock = self._context.wrap_socket(self.sock, server_hostname=self._tunnel_host or self.host,
+                                              do_handshake_on_connect=False)
+        self._stop_stack.enter_context(current_token().watch_socket(self.sock))
+        self.sock.do_handshake()
+        check_stop()
+
+
+class _CozeHTTPSHandler(HTTPSHandler):
+    def https_open(self, req):
+        if current_token() is None:
+            return super().https_open(req)
+        return self.do_open(_CozeConnection, req, context=self._context, stop_stack=req._stop_stack)
 
 
 def _unpack(payload, *, size_estimates=False):
@@ -101,11 +114,8 @@ class Coze:
         self.writeback_id = os.getenv("COZE_WRITEBACK_WORKFLOW_ID", "").strip()
         self.size_chart_id = os.getenv("COZE_SIZE_CHART_WORKFLOW_ID", "7715794209534361640").strip()
         self.smart_id = os.getenv("COZE_SMART_WORKFLOW_ID", image_ids.COZE_SMART_WORKFLOW_ID).strip()
-        self.image_ids = {
-            "process": os.getenv("COZE_IMAGE_PROCESS_WORKFLOW_ID", image_ids.COZE_IMAGE_PROCESS_WORKFLOW_ID).strip(),
-            "generate": os.getenv("COZE_IMAGE_GENERATE_WORKFLOW_ID", image_ids.COZE_IMAGE_GENERATE_WORKFLOW_ID).strip(),
-        }
-        self.opener = build_opener(_NoRedirect())
+        self.image_edit_id = os.getenv("COZE_IMAGE_EDIT_WORKFLOW_ID", image_ids.COZE_IMAGE_EDIT_WORKFLOW_ID).strip()
+        self.opener = build_opener(_NoRedirect(), _CozeHTTPSHandler())
 
     @property
     def ready(self):
@@ -119,11 +129,10 @@ class Coze:
     def image_config_error(self):
         if not self.token:
             return "请先配置扣子令牌。"
-        flows = [self.smart_id, *self.image_ids.values()]
-        if any(not value.isascii() or not value.isdecimal() or value.startswith("0") for value in flows):
-            return "请先配置新版商品、图片处理和场景图生成三个已发布的扣子工作流。"
-        if len(set(flows)) != 3 or set(flows).intersection((self.workflow_id, self.writeback_id, self.size_chart_id)):
-            return "新版工作流 ID 必须各自独立，不能与稳定版、尺码补齐或回传工作流重复。"
+        if not self.smart_id or not self.smart_id.isascii() or not self.smart_id.isdecimal() or self.smart_id.startswith("0"):
+            return "请先配置已发布的新版商品工作流 ID（COZE_SMART_WORKFLOW_ID）。"
+        if self.smart_id in (self.workflow_id, self.writeback_id, self.size_chart_id):
+            return "新版商品工作流 ID 不能与稳定版、尺码补齐或回传工作流重复。"
         return ""
 
     def generate_smart(self, product_input, on_started=None):
@@ -134,47 +143,50 @@ class Coze:
         return self._run(self.smart_id, product_input, asynchronous, on_started,
                          standalone=True, retry_on_5000=not asynchronous)
 
-    def process_image(self, kind, payload):
-        problem = self.image_config_error()
-        if problem or kind not in self.image_ids:
-            raise CozeError(problem or "未知图片操作。")
-        # A lost edit/generation response must not replay a potentially paid call.
-        try:
-            return self._run(self.image_ids[kind], payload, standalone=True, source_image=payload["source_image"])
-        except CozeUncertain as exc:
-            raise CozeError("图片工作流未取得有效结果，请核对扣子运行记录。") from exc
-
-    def _upload_file(self, content, mime):
-        problem = self.image_config_error()
-        if problem:
-            raise CozeError(problem)
-        boundary = uuid4().hex
-        extension = {"image/jpeg": "jpg", "image/png": "png", "image/webp": "webp"}[mime]
-        data = (f'--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="product.{extension}"'
-                f'\r\nContent-Type: {mime}\r\n\r\n').encode() + content + f'\r\n--{boundary}--\r\n'.encode()
-        request = Request("https://api.coze.cn/v1/files/upload", data=data, headers={
-            "Authorization": "Bearer " + self.token, "Content-Type": "multipart/form-data; boundary=" + boundary})
-        uploaded = self._fetch(request).get("data")
-        file_id = str(uploaded.get("id", "")) if isinstance(uploaded, dict) else ""
-        if not file_id.isascii() or not file_id.isdecimal():
-            raise CozeError("扣子未返回有效图片文件 ID，请检查令牌上传权限。")
-        return json.dumps({"file_id": file_id})
-
-    def inspect_candidate(self, content, title):
-        """Have Coze inspect the actual lossless file, without showing it the source text."""
-        file_ref = self._upload_file(content, "image/png")
-        task = image_audit_task({"mode": "candidate", "title": title}, [])
-        return self._run(self.image_ids["process"], task,
-                         standalone=True, source_image=file_ref)
-
-    def upload_image(self, content, mime):
-        """Resolve a Coze file reference to an image URL via the upload-only branch."""
-        file_ref = self._upload_file(content, mime)
-        hosted = self._run(self.image_ids["process"], {"mode": "upload"}, standalone=True,
-                           source_image=file_ref)
-        if hosted.get("status") != "uploaded" or not isinstance(hosted.get("url"), str):
-            raise CozeError("扣子未返回可用的图片链接，请重新上传或使用图片网址。")
-        return hosted["url"]
+    def edit_image(self, source_image, prompt, *, workflow_id=None):
+        """Invoke the simplified 3-node Coze image edit workflow (source_image + prompt -> result)."""
+        if not self.token:
+            raise CozeError("尚未配置扣子令牌 COZE_API_TOKEN。")
+        target_id = (workflow_id or self.image_edit_id).strip()
+        if not target_id or not target_id.isascii() or not target_id.isdecimal() or target_id.startswith("0"):
+            raise CozeError("尚未配置已发布的扣子图像编辑工作流 ID。")
+        body = {
+            "workflow_id": target_id,
+            "parameters": {
+                "source_image": source_image,
+                "prompt": prompt,
+            },
+        }
+        encoded = json.dumps(body, ensure_ascii=False).encode("utf-8")
+        headers = {"Authorization": "Bearer " + self.token, "Content-Type": "application/json"}
+        allow_retry = _retry_transient_enabled()
+        attempt = 0
+        while True:
+            request = Request("https://api.coze.cn/v1/workflow/run", data=encoded, headers=headers, method="POST")
+            try:
+                api = self._fetch(request, timeout=150)
+                break
+            except CozeError as exc:
+                code = exc.coze_code
+                max_retries = (2 if code == "4013" else 1 if code == "5000" else 0) if allow_retry else 0
+                if attempt < max_retries:
+                    attempt += 1
+                    base = min(_retry_delay_seconds(), 6.0)
+                    delay = base * (1.5 * attempt) if code == "4013" else base
+                    logging.warning("Coze image edit workflow %s returned %s; retrying (%d/%d) after %.1fs",
+                                    target_id, code, attempt, max_retries, delay)
+                    interruptible_sleep(delay)
+                    continue
+                raise
+        raw_data = api.get("data")
+        if isinstance(raw_data, str):
+            try:
+                raw_data = json.loads(raw_data)
+            except ValueError as exc:
+                raise CozeError("图像编辑工作流返回数据无法解析。") from exc
+        if not isinstance(raw_data, dict):
+            raise CozeError("图像编辑工作流未返回有效结果。")
+        return raw_data
 
     def estimate_size_cells(self, context):
         """Run only the independent text model for the selected template's missing cells."""
@@ -230,7 +242,7 @@ class Coze:
                     delay = base * (1.5 * attempt) if code == "4013" else base
                     logging.warning("Coze workflow %s returned %s; retrying (%d/%d) after %.1fs",
                                     workflow_id, code, attempt, max_retries, delay)
-                    time.sleep(delay)
+                    interruptible_sleep(delay)
                     continue
                 raise
         if asynchronous:
@@ -245,9 +257,15 @@ class Coze:
         return _unpack(api.get("data"), size_estimates=size_estimates)
 
     def _fetch(self, request, allow_execute_id=False, timeout=95):
+        check_stop()
         try:
-            with self.opener.open(request, timeout=timeout) as response:
-                api = json.load(response)
+            # A response may own the socket after HTTPSConnection.close().
+            # Unregister it only after the body and response have been closed.
+            with ExitStack() as stack:
+                request._stop_stack = stack
+                with self.opener.open(request, timeout=timeout) as response:
+                    check_stop()
+                    api = json.load(response)
         except HTTPError as exc:
             # Auth/validation/rate limiting rejects the call before execution.
             if exc.code in (400, 401, 403, 404, 405, 413, 415, 422, 429):
@@ -259,6 +277,9 @@ class Coze:
             raise CozeUncertain("扣子连接中断，无法确认工作流是否已执行。") from exc
         except (OSError, HTTPException, ValueError) as exc:
             raise CozeUncertain("扣子响应超时、不完整或无法解析，请核对远端运行结果。") from exc
+        finally:
+            # A shutdown can look like EOF, a network error or a late success.
+            check_stop()
 
         if not isinstance(api, dict) or (
             "code" not in api and not (allow_execute_id and api.get("execute_id"))
@@ -306,7 +327,7 @@ class Coze:
             if status != "Running":
                 code = str(history.get("error_code") or status)[:32]
                 raise CozeUncertain(f"扣子任务 {execute_id} 未成功（{code}），请核对远端运行记录。")
-            time.sleep(3)
+            interruptible_sleep(3)
         raise CozeUncertain(f"扣子任务 {execute_id} 仍在执行，可再次查询原任务。")
 
     def retry_write(self, product_input, result, pending_changes):

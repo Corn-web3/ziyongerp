@@ -12,12 +12,14 @@ from copy import deepcopy
 from uuid import uuid4
 
 from .attributes import attribute_approval_key, draft_required_attributes, review_attributes
+from .cancellation import StopToken, Stopped, check_stop, current_token, interruptible_sleep, stop_context
 from .chart_repair import repair_required_chart
 from .coze import Coze, CozeError, CozeUncertain
 from .guides import guide_info, validate_setting
 from .image_actions import image_action
-from .image_dispatch import ImageDispatch
 from .image_pipeline import process_images, validate_settings
+from .image_provider import ImageProviderError, build_image_provider
+from .image_vision import ImageVisionClient, ImageVisionError
 from .miaoshou import (MiaoshouError, MiaoshouMissingTemplate, MiaoshouWriteUncertain,
                        ReturnValidationError, SizeChartRepairNeeded)
 from .package_evidence import collect_package_evidence
@@ -127,7 +129,8 @@ def _needs_generation_slot(row):
 
 
 class Workbench:
-    def __init__(self, store, catalog, workflow, mode, *, repair_agent=None):
+    def __init__(self, store, catalog, workflow, mode, *, repair_agent=None,
+                 image_provider=None, image_vision=None):
         self.store = store
         self.catalog = catalog
         self.workflow = workflow
@@ -135,6 +138,11 @@ class Workbench:
         self._guide_names = {}
         self.mode = mode
         self.repair_agent = repair_agent
+        self.image_provider = image_provider if image_provider is not None else build_image_provider(workflow)
+        self.image_vision = (
+            image_vision if image_vision is not None
+            else (ImageVisionClient.from_config() if mode == "live" else None)
+        )
         self._unfinished_checks = set()
         self._unfinished_lock = threading.Lock()
         self.repair_pool = (ThreadPoolExecutor(max_workers=1, thread_name_prefix="preflight")
@@ -144,7 +152,10 @@ class Workbench:
         self._coze_slots = threading.Semaphore(self._gen_limit)
         self._coze_cooldown_lock = threading.Lock()
         self._last_coze_finished = 0.0
-        self._gen_lock = threading.Lock()
+        self._gen_lock = threading.RLock()
+        self._batch = StopToken()
+        self._coze_jobs = set()
+        self._chart_jobs = set()
         self._gen_queue = deque()
         self._gen_active = set()
         self._gen_starting = set()
@@ -157,6 +168,44 @@ class Workbench:
         self._editor_targets = {}
         self._editor_lock = threading.Lock()
         self.store.recover(self.scope)
+
+    def stop_all(self):
+        """Cut off the current batch, leaving new submissions and Miaoshou saves independent."""
+        with self._gen_lock:
+            stopped, queued, unconfirmed = self.store.stop_coze_jobs(self.scope, self._coze_jobs)
+            stopped += len(self._preflighting) + len(self._chart_jobs)
+            unconfirmed += len(self._chart_jobs)
+            self._batch.cancel()
+            self._batch = StopToken()
+            self._coze_jobs.clear()
+            self._chart_jobs.clear()
+            self._preflighting.clear()
+            self._gen_queue.clear()
+            self._gen_active.clear()
+            self._gen_starting.clear()
+            # A canceled worker may still be unwinding its old semaphore.
+            self._coze_slots = threading.Semaphore(self._gen_limit)
+        message = f"已停止本地任务 {stopped} 个，其中排队 {queued} 个。" if stopped else "当前没有可停止的扣子任务。"
+        if unconfirmed:
+            message += f"有 {unconfirmed} 个任务无法确认远端已停止，扣子仍可能运行和计费，请先核对运行记录。"
+        return dict(stopped=stopped, queued=queued, unconfirmed=unconfirmed, message=message)
+
+    @contextmanager
+    def _chart_workflow(self, batch):
+        """Only the Coze repair step of a preflight or manual return is cancellable."""
+        key = object()
+        with self._gen_lock:
+            if batch is not self._batch:
+                raise Stopped()
+            self._chart_jobs.add(key)
+        try:
+            with stop_context(batch):
+                check_stop()
+                yield
+                check_stop()
+        finally:
+            with self._gen_lock:
+                self._chart_jobs.discard(key)
 
     def _queue_snapshot(self):
         with self._gen_lock:
@@ -188,6 +237,12 @@ class Workbench:
 
     def _submit_work(self, row, job):
         uid = row["id"]
+        if row["manual_receipt"] or (row["action"] == "check" and not row["execute_id"] and not row["raw_json"]):
+            # A manual receipt / read-only verification cannot trigger a workflow.
+            self.pool.submit(self._work, row, job)
+            return
+        row["_batch"] = self._batch
+        self._coze_jobs.add(job)
         if _needs_generation_slot(row):
             # Freeze the policy at enqueue time so a later switch cannot change a queued job.
             row["_image_settings"] = self.image_settings()["settings"]
@@ -217,45 +272,55 @@ class Workbench:
                     self._gen_starting.discard(uid)
 
     def _run_generation(self, row, job):
+        self._run_worker(row, job, generation=True)
+
+    def _run_direct(self, row, job):
+        self._run_worker(row, job, generation=False)
+
+    def _run_worker(self, row, job, *, generation):
+        batch = row["_batch"]
         try:
-            self._work(row, job)
+            with stop_context(batch):
+                check_stop()
+                self._work(row, job)
+        except Stopped:
+            pass  # stop_all already revoked the job and recorded the correct recovery action.
         finally:
-            self._finish_generation(row["id"])
+            with self._gen_lock:
+                self._coze_jobs.discard(job)
+                if batch is self._batch:
+                    if generation:
+                        self._finish_generation(row["id"])
+                    else:
+                        self._gen_starting.discard(row["id"])
 
     def _finish_generation(self, uid):
-        next_item = None
         with self._gen_lock:
             self._gen_active.discard(uid)
             self._gen_starting.discard(uid)
             if self._gen_queue and len(self._gen_active) < self._gen_limit:
-                next_item = self._gen_queue.popleft()
-                next_uid = next_item[0]["id"]
+                row, job = self._gen_queue.popleft()
+                next_uid = row["id"]
                 self._gen_active.add(next_uid)
                 self._gen_starting.add(next_uid)
-        if next_item is not None:
-            next_row, next_job = next_item
-            try:
-                self.pool.submit(self._run_generation, next_row, next_job)
-            except RuntimeError:
-                with self._gen_lock:
-                    self._gen_active.discard(next_row["id"])
-                    self._gen_starting.discard(next_row["id"])
-
-    def _run_direct(self, row, job):
-        try:
-            self._work(row, job)
-        finally:
-            with self._gen_lock:
-                self._gen_starting.discard(row["id"])
+                try:
+                    self.pool.submit(self._run_generation, row, job)
+                except RuntimeError:
+                    self._gen_active.discard(next_uid)
+                    self._gen_starting.discard(next_uid)
 
     @contextmanager
     def _coze_slot(self, on_cooldown=None, on_wait=None):
-        acquired = self._coze_slots.acquire(blocking=False)
+        slots = self._coze_slots
+        check_stop()
+        acquired = slots.acquire(blocking=False)
         if not acquired:
             if on_wait is not None:
                 on_wait()
-            self._coze_slots.acquire()
+            while not slots.acquire(timeout=0.1):
+                check_stop()
         try:
+            check_stop()
             cooldown = _coze_cooldown_seconds(self.workflow)
             if cooldown > 0:
                 with self._coze_cooldown_lock:
@@ -264,14 +329,16 @@ class Workbench:
                 if wait > 0:
                     if on_cooldown is not None:
                         on_cooldown()
-                    time.sleep(wait)
+                    interruptible_sleep(wait)
+            check_stop()
             try:
                 yield
+                check_stop()
             finally:
                 with self._coze_cooldown_lock:
                     self._last_coze_finished = time.monotonic()
         finally:
-            self._coze_slots.release()
+            slots.release()
 
     def sync(self, initial=False):
         with self.sync_lock:
@@ -369,12 +436,16 @@ class Workbench:
     def image_settings(self):
         check = getattr(self.workflow, "image_config_error", None)
         problem = check() if check else "本地演示模式未连接扣子图片工作流。"
+        if not problem and self.image_provider is not None:
+            problem = self.image_provider.ready_error()
+        if not problem and self.mode == "live" and (self.image_vision is None or not self.image_vision.ready):
+            problem = "请先配置多模态视觉审核模型（REPAIR_AI），用于原图初筛与去字终检。"
         if not problem:
             try:
                 from PIL import Image
                 Image.Resampling.LANCZOS
             except (ImportError, AttributeError):
-                problem = "图片审核依赖 Pillow，请在工作台环境安装 requirements.txt 后重启。"
+                problem = "图片处理依赖 Pillow，请在工作台环境安装 requirements.txt 后重启。"
         return dict(settings=validate_settings(self.store.image_settings(self.scope)),
                     ready=not problem, reason=problem)
 
@@ -389,20 +460,6 @@ class Workbench:
         self.store.save_image_settings(self.scope, settings)
         return {**state, "settings": settings}
 
-    def _call_image(self, kind, payload):
-        with self._coze_slot():
-            return self.workflow.process_image(kind, payload)
-
-    def _image_dispatch(self, settings):
-        if not isinstance(self.workflow, Coze):
-            return self._call_image
-
-        def inspect_upload(content, title):
-            with self._coze_slot():
-                return self.workflow.inspect_candidate(content, title)
-
-        return ImageDispatch(self._call_image, inspect_upload, retries=settings.get("retries", 1))
-
     def change_images(self, uid, body):
         try:
             action = image_action(body)
@@ -410,12 +467,27 @@ class Workbench:
             raise RequestError(str(exc)) from exc
         state = self.image_settings()
         if state["settings"]["mode"] != "smart" or not state["ready"]:
-            raise RequestError(state["reason"] or "请先启用智能图片处理。", 409)
+            raise RequestError(state["reason"] or "请先启用新版图片处理。", 409)
         job = uuid4().hex
         try:
-            row = self.store.claim_image_action(uid, self.scope, body["generation_id"], job)
+            with self._gen_lock:
+                row = self.store.claim_image_action(uid, self.scope, body["generation_id"], job)
+                batch = self._batch if action["action"] != "select" else None
+                if batch:
+                    self._coze_jobs.add(job)
         except ValueError as exc:
             raise RequestError(str(exc), 409) from exc
+        try:
+            with stop_context(batch):
+                check_stop()
+                return self._process_image_action(uid, state, action, row, job)
+        except Stopped:
+            raise RequestError("已停止图片处理，原有图片已保留。", 409) from None
+        finally:
+            with self._gen_lock:
+                self._coze_jobs.discard(job)
+
+    def _process_image_action(self, uid, state, action, row, job):
         committed = False
         try:
             raw = json.loads(row["generated_raw"])
@@ -424,16 +496,17 @@ class Workbench:
                 raise RequestError("当前生成结果与商品不符，请刷新后重新生成。", 409)
             if action["action"] != "process" and not isinstance(raw.get("image_plan"), dict):
                 raise RequestError("请先处理这件商品的图片。", 409)
-            if "file" in action:
-                with self._coze_slot():
-                    action["url"] = self.workflow.upload_image(*action.pop("file"))
-            updated = process_images(raw, before, state["settings"], self._image_dispatch(state["settings"]), action=action)
+            updated = process_images(
+                raw, before, state["settings"], self.image_provider,
+                vision=self.image_vision, action=action,
+            )
+            check_stop()
             committed = self.store.finish_image_action(row, job, updated)
             if not committed:
                 raise RequestError("图片已更新，请刷新后重试。", 409)
         except ValueError as exc:
             raise RequestError(str(exc)) from exc
-        except CozeError as exc:
+        except (CozeError, ImageProviderError, ImageVisionError) as exc:
             raise RequestError(str(exc), 502) from exc
         finally:
             if not committed:
@@ -463,6 +536,8 @@ class Workbench:
             for item in result["items"]:
                 item.update(preflight_status="", preflight_id=None)
         self._apply_queue_state(result["items"])
+        with self._gen_lock:
+            result["coze_active"] = len(self._coze_jobs) + len(self._preflighting) + len(self._chart_jobs)
         result["image_settings"] = self.image_settings()
         return result
 
@@ -532,6 +607,7 @@ class Workbench:
             # A partial recheck can reuse confirmed images only within this same generation.
             previous = current.get("preflight") or {}
             confirmed = previous.get("patches", []) if previous.get("status") == "review" else []
+            row["_batch"] = current_token() or self._batch
             self.repair_pool.submit(self._inspect_return, row, attempt, confirmed)
         except RuntimeError as exc:
             self._finish_preflight(uid, row["generation_id"], attempt, dict(
@@ -609,7 +685,8 @@ class Workbench:
                     # Resolve it during preflight so the user sees the actual candidate.
                     if repaired_chart is not None:
                         raise
-                    repaired, problem = self._complete_chart(result, gap.draft, gap.rules)
+                    with self._chart_workflow(row["_batch"]):
+                        repaired, problem = self._complete_chart(result, gap.draft, gap.rules)
                     if problem:
                         raise MiaoshouError(problem) from gap
                     repaired_chart = repaired["size_chart"]
@@ -621,12 +698,15 @@ class Workbench:
                               package_evidence=_package_evidence(row, before, result))
             if repaired_chart and report["status"] == "passed":
                 report["repaired_chart"] = repaired_chart
+        except Stopped:
+            report = dict(status="review", message="扣子尺码表补齐已停止，请重新检查。", issues=[], patches=[], rounds=0)
         except Exception as exc:
             logging.error("Writeback preflight failed (%s)", type(exc).__name__)
             report = dict(status="failed", message="回传预检未完成，请重新检查。", issues=[], patches=[], rounds=0)
         self._finish_preflight(uid, generation, attempt, report)
 
     def writeback(self, uid, body):
+        batch = self._batch
         if not isinstance(body, dict) or set(body) - {"generation_id", "approved_attribute_pids", "preflight_id"}:
             raise RequestError("回传参数有误，请从当前商品的生成结果提交。")
         generation = body.get("generation_id")
@@ -678,7 +758,8 @@ class Workbench:
                 if self.repair_pool:
                     raise ReturnValidationError("尺码表要求已变化，请重新预检后回传。") from gap
                 # Preserve the manual repair path when the preflight agent is disabled.
-                result, problem = self._complete_chart(result, gap.draft, gap.rules)
+                with self._chart_workflow(batch):
+                    result, problem = self._complete_chart(result, gap.draft, gap.rules)
                 if problem:
                     raise MiaoshouError(problem) from gap
                 self.store.record_repaired_chart(uid, generation, attempt, result["size_chart"])
@@ -687,6 +768,8 @@ class Workbench:
             chart = template_receipt.get("sizeChartTemplate") or {}
             if chart.get("status") == "selected" and template_receipt.get("cid"):
                 saved_template = (template_receipt["cid"], str(chart["sizeTemplateId"]), chart["sizeTemplateSource"])
+        except Stopped:
+            status, message = "failed", "扣子尺码表补齐已停止，未提交妙手保存。"
         except (ReturnValidationError, MiaoshouMissingTemplate) as exc:
             invalidate_preflight = self.repair_pool is not None
             status, message = "failed", str(exc)
@@ -727,15 +810,21 @@ class Workbench:
             if uid in self._preflighting:
                 raise RequestError("该商品正在检查尺码模板，请稍候。", 409)
             self._preflighting.add(uid)
+            batch = self._batch
+            row["_admission"] = batch
         try:
             with self.sync_lock:
                 self._editor_targets.pop((shop, draft), None)
             try:
                 before = self.catalog.detail(shop, draft)
+                if batch.cancelled:
+                    raise RequestError("本次生成已停止，未提交扣子。", 409)
                 rules = self.catalog.generation_rules(shop, before, template_choice=choice,
                                                       **self._template_options(shop, before))
             except MiaoshouError as exc:
                 raise RequestError(str(exc), 502) from exc
+            if batch.cancelled:
+                raise RequestError("本次生成已停止，未提交扣子。", 409)
             template = rules.get("sizeChartTemplate") or {}
             required = rules.get("requiredSizeTemplate") is True and not populated_native_chart(before.get("sizeCharts"))
             missing = required and template.get("catalogEmpty") is True
@@ -761,7 +850,8 @@ class Workbench:
             yield before, rules
         finally:
             with self._gen_lock:
-                self._preflighting.discard(uid)
+                if batch is self._batch:
+                    self._preflighting.discard(uid)
 
     def _complete_chart(self, result, before, rules):
         problem = required_chart_error(result, before, rules)
@@ -793,7 +883,10 @@ class Workbench:
         try:
             if estimator:
                 with self._coze_slot():
-                    repaired = repair_required_chart(candidate, before, rules, estimator)
+                    def estimate(context):
+                        check_stop()
+                        return estimator(context)
+                    repaired = repair_required_chart(candidate, before, rules, estimate)
             else:
                 repaired = repair_required_chart(candidate, before, rules, None)
         except CozeError as exc:
@@ -903,12 +996,16 @@ class Workbench:
                                          input_json=None, raw_json=None, manual_receipt=0, view_json=review_view)
 
     def _resolve_attempt(self, row, *, prepared=None, **fields):
-        updated = self.store.resolve(row, **fields)
-        if updated is None:
-            raise RequestError("商品状态已更新，请刷新详情", 409)
-        if updated["job"]:
-            updated["_prepared"] = prepared
-            self._submit_work(updated, updated["job"])
+        with self._gen_lock:
+            if row.get("_admission", self._batch) is not self._batch:
+                raise RequestError("本次生成已停止，未提交扣子。", 409)
+            updated = self.store.resolve(row, **fields)
+            if updated is None:
+                raise RequestError("商品状态已更新，请刷新详情", 409)
+            if updated["job"]:
+                self._preflighting.discard(row["id"])
+                updated["_prepared"] = prepared
+                self._submit_work(updated, updated["job"])
         return self.detail(row["id"])
 
     def run(self, uid, body=None):
@@ -930,17 +1027,20 @@ class Workbench:
                                              phase="queued", stage="等候处理", last_run_at=now(timespec="microseconds"))
         if choice:
             raise RequestError("该操作不需要选择尺码模板。", 409)
-        row = self.store.claim(uid, self.scope, job, expected_action=state["action"])
-        if row:
-            self._submit_work(row, job)
+        with self._gen_lock:
+            row = self.store.claim(uid, self.scope, job, expected_action=state["action"])
+            if row:
+                self._submit_work(row, job)
         return self.detail(uid)
 
     def _work(self, row, job):
         uid, shop, draft = row["id"], row["shop_id"], row["draft_id"]
         def save(**fields):
+            check_stop()
             self.store.update(uid, job, **fields)
             if "phase" in fields and fields["phase"] != "queued":
                 with self._gen_lock:
+                    check_stop()
                     self._gen_starting.discard(uid)
 
         def end(action, message, error="", view=None):
@@ -953,6 +1053,7 @@ class Workbench:
             save(**fields)
             if (self.repair_pool is not None and view is not None and not row["manual_receipt"]
                     and new_response and matches_product(raw, before, shop, draft)):
+                check_stop()
                 self._auto_preflight(uid, job)
 
         raw = json.loads(row["raw_json"] or "null")
@@ -1057,15 +1158,21 @@ class Workbench:
                     # Crash-safe checkpoint: never present unchecked originals as approved images.
                     raw = {**raw, "image_plan": {"items": [], "selected": [], "stats": {},
                                                  "error": "图片处理未完成，请重新处理图片。"}}
+                check_stop()
                 self.store.received(uid, job, raw, before, shop, draft, attribute_review=attributes,
                                     price_bases=input_price_bases(payload, before), template_choice=choice)
                 if run_images:
-                    save(stage="正在审核商品图并补充场景图", phase="images")
+                    save(stage="正在自动筛选并去除图片中文", phase="images")
                     try:
-                        raw = process_images(raw, before, image_settings, self._image_dispatch(image_settings),
-                                             previous_plan=previous_plan)
+                        raw = process_images(
+                            raw, before, image_settings, self.image_provider,
+                            vision=self.image_vision, previous_plan=previous_plan,
+                        )
+                    except Stopped:
+                        raise
                     except Exception as exc:
-                        logging.error("Image processing stopped (%s)", type(exc).__name__)
+                        logging.error("Image processing stopped (%s: %s)", type(exc).__name__, exc)
+                    check_stop()
                     self.store.finish_generation_images(uid, job, raw)
 
             def read_result():
@@ -1082,7 +1189,9 @@ class Workbench:
                 save(stage="补写未成功的字段", phase="writing", view_json=encode(view))
                 self.catalog.unpublished(shop, draft)
                 pending = [change for change in view["changes"] if not change["verified"]]
+                check_stop()
                 raw = self.workflow.retry_write(payload, raw, pending)
+                check_stop()
                 save(raw_json=encode(raw), phase="verify")
                 view = read_result()
 
@@ -1090,7 +1199,10 @@ class Workbench:
                       "conflict": "review"}[view["outcome"]]
             msg = view["message"]
             end(action, msg, msg if action != "details" else "", view)
+        except Stopped:
+            raise
         except Exception as exc:
+            check_stop()
             expected = isinstance(exc, (CozeError, MiaoshouError))
             if not expected:
                 logging.error("Product worker failed (%s)", type(exc).__name__)

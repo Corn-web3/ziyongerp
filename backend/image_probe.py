@@ -2,6 +2,7 @@
 from hashlib import sha256
 import http.client
 import ipaddress
+import os
 import socket
 import ssl
 import time
@@ -10,12 +11,46 @@ from urllib.parse import urljoin, urlsplit, quote
 
 MAX_BYTES = 16 * 1024 * 1024
 MAX_PIXELS = 32_000_000
+# Clash / Mihomo / Surge / sing-box TUN Fake-IP default range (RFC 2544).
+_FAKE_IP_NETWORK = ipaddress.IPv4Network("198.18.0.0/15")
+_FAKE_IP_GATEWAY = ipaddress.IPv4Address("198.18.0.1")
+_LOCAL_SUFFIXES = (".localhost", ".local", ".lan", ".localdomain", ".internal", ".home.arpa", ".arpa")
 
 
-def _public(address):
+def _allow_fake_ip():
+    return os.getenv("IMAGE_PROBE_ALLOW_FAKE_IP", "1").strip().lower() not in ("0", "false", "no", "off")
+
+
+def _is_int_label(label):
+    try:
+        int(label, 0)
+        return True
+    except ValueError:
+        return False
+
+
+def _is_public_domain(host):
+    name = host.rstrip(".").lower()
+    if not name or "." not in name:
+        return False
+    try:
+        ipaddress.ip_address(name)
+        return False
+    except ValueError:
+        pass
+    labels = name.split(".")
+    if any(not label for label in labels) or all(_is_int_label(label) for label in labels) or labels[-1].isdigit():
+        return False
+    return not any(name.endswith(suffix) for suffix in _LOCAL_SUFFIXES)
+
+
+def _public(address, *, allow_fake_ip=False):
     ip = ipaddress.ip_address(address)
     if getattr(ip, "ipv4_mapped", None):
         ip = ip.ipv4_mapped
+    if (allow_fake_ip and isinstance(ip, ipaddress.IPv4Address) and ip in _FAKE_IP_NETWORK
+            and _FAKE_IP_GATEWAY < ip < _FAKE_IP_NETWORK.broadcast_address):
+        return str(ip)
     if not ip.is_global or ip.is_multicast or ip.is_reserved or ip.is_link_local:
         raise ValueError("图片地址必须指向公网。")
     return str(ip)
@@ -33,7 +68,9 @@ def _fetch(url, deadline):
                 or parsed.port not in (None, port) or "%" in host):
             raise ValueError("请使用公开的 HTTP 或 HTTPS 图片链接。")
         host = host.encode("idna").decode("ascii")
-        addresses = [_public(info[4][0]) for info in socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)]
+        allow_fake = _allow_fake_ip() and _is_public_domain(host)
+        addresses = [_public(info[4][0], allow_fake_ip=allow_fake)
+                     for info in socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)]
         # Connect to the checked numeric address; use the original host for SNI and Host.
         sock = None
         for addr in sorted(set(addresses), key=lambda value: ":" in value):

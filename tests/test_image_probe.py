@@ -68,3 +68,71 @@ class ProductImageProbeTests(TestCase):
             with self.assertRaises(ValueError):
                 probe("http://1.1.1.1/a.jpg")
             self.assertEqual(connect.call_count, 1)
+
+    def test_allows_fake_ip_for_public_domain_with_tls_and_host(self):
+        tls = Mock()
+        tls.makefile.return_value = BytesIO(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+        with patch("backend.image_probe.socket.getaddrinfo",
+                   return_value=[(0, 0, 0, "", ("198.18.0.16", 443))]), \
+                patch("backend.image_probe.socket.create_connection") as connect, \
+                patch("backend.image_probe.ssl.create_default_context") as context:
+            context.return_value.wrap_socket.return_value = tls
+            self.assertEqual(download_image("https://cbu01.alicdn.com/img/test.jpg"), b"ok")
+            self.assertEqual(connect.call_args.args[0], ("198.18.0.16", 443))
+            context.return_value.wrap_socket.assert_called_once_with(connect.return_value,
+                                                                     server_hostname="cbu01.alicdn.com")
+            sent = tls.sendall.call_args.args[0]
+            self.assertIn(b"Host: cbu01.alicdn.com\r\n", sent)
+
+    def test_blocks_literal_local_gateway_mixed_and_disabled_fake_ip(self):
+        with patch("backend.image_probe.socket.create_connection") as connect:
+            for url in [
+                "http://198.18.0.16/a.jpg",
+                "https://198.18.0.1/a.jpg",
+                "http://198.18.16/a.jpg",
+                "http://0xc6.0x12.0.0x10/a.jpg",
+                "https://[::ffff:198.18.0.16]/a.jpg",
+            ]:
+                with patch("backend.image_probe.socket.getaddrinfo",
+                           return_value=[(0, 0, 0, "", ("198.18.0.16", 443))]):
+                    with self.assertRaises(ValueError):
+                        download_image(url)
+            for local_url in [
+                "http://localhost/a.jpg",
+                "https://foo.local/a.jpg",
+                "https://router.lan/a.jpg",
+                "https://svc.internal/a.jpg",
+                "https://box.home.arpa/a.jpg",
+            ]:
+                with patch("backend.image_probe.socket.getaddrinfo",
+                           return_value=[(0, 0, 0, "", ("198.18.0.16", 443))]):
+                    with self.assertRaises(ValueError):
+                        download_image(local_url)
+            for bad_ips in [
+                ["198.18.0.0"],
+                ["198.18.0.1"],
+                ["198.19.255.255"],
+                ["198.18.0.16", "10.0.0.1"],
+            ]:
+                with patch("backend.image_probe.socket.getaddrinfo",
+                           return_value=[(0, 0, 0, "", (ip, 443)) for ip in bad_ips]):
+                    with self.assertRaises(ValueError):
+                        download_image("https://cbu01.alicdn.com/a.jpg")
+            with patch.dict("os.environ", {"IMAGE_PROBE_ALLOW_FAKE_IP": "0"}), \
+                    patch("backend.image_probe.socket.getaddrinfo",
+                          return_value=[(0, 0, 0, "", ("198.18.0.16", 443))]):
+                with self.assertRaises(ValueError):
+                    download_image("https://cbu01.alicdn.com/a.jpg")
+            connect.assert_not_called()
+
+    def test_redirect_from_fake_ip_domain_to_literal_fake_ip_is_blocked(self):
+        with patch("backend.image_probe.socket.getaddrinfo",
+                   return_value=[(0, 0, 0, "", ("198.18.0.16", 80))]), \
+                patch("backend.image_probe.socket.create_connection") as connect, \
+                patch("backend.image_probe.http.client.HTTPConnection") as conn:
+            response = conn.return_value.getresponse.return_value.__enter__.return_value
+            response.status = 302
+            response.getheader.return_value = "http://198.18.0.16/secret.jpg"
+            with self.assertRaises(ValueError):
+                download_image("http://cbu01.alicdn.com/a.jpg")
+            self.assertEqual(connect.call_count, 1)

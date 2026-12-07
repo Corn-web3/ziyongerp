@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
+import { stopAllCoze } from './api'
 import ProductDrawer, { OriginalDrawer } from './ProductDrawer'
 import ResultsPage from './ResultsPage'
 import GuideSettingsButton, { GuideSettingsProvider } from './GuideSettings'
@@ -164,6 +165,9 @@ export function App({ initialData = null }) {
   const [loadError, setLoadError] = useState('')
   const [syncError, setSyncError] = useRequestError(data?.sync_error)
   const [busySync, setBusySync] = useState(false)
+  const [stopping, setStopping] = useState(false)
+  const [stopNotice, setStopNotice] = useState(null)
+  const stopLock = useRef(false)
   const [{ filter, runFilter, productId }, setSelection] = useState(initialSelection)
   const [query, setQuery] = useState('')
   const [opened, setOpened] = useState(null)
@@ -183,7 +187,7 @@ export function App({ initialData = null }) {
       if (!alive.current || key !== request.current) return
       setData(d)
       setLoadError('')
-      if (d.syncing ||
+      if (d.syncing || d.coze_active > 0 ||
         d.items.some(p => inCollection(p) && (isRunning(p) || p.preflight_status === 'running'))) delay = 1500
     } catch (e) {
       if (alive.current && key === request.current) setLoadError(e.message)
@@ -216,6 +220,23 @@ export function App({ initialData = null }) {
       if (e.status === 409) await refresh()
     }
     finally { setBusySync(false) }
+  }
+  async function stopAll() {
+    if (stopLock.current || !cozeActive) return
+    stopLock.current = true
+    setStopping(true)
+    setStopNotice(null)
+    try {
+      const { message, unconfirmed } = await stopAllCoze()
+      setStopNotice({ message, warn: unconfirmed > 0 })
+    } catch (error) {
+      setStopNotice({ message: error.message, warn: true })
+    } finally {
+      // The POST may have succeeded even if the response was lost. Only re-read.
+      await refresh()
+      stopLock.current = false
+      setStopping(false)
+    }
   }
   // Checks for different products may complete together. Show their dialogs
   // one at a time and retain each product lock until the user responds.
@@ -252,6 +273,7 @@ export function App({ initialData = null }) {
   const items = (data?.items || []).filter(inCollection)
   const term = query.trim().toLowerCase()
   const runningItems = items.filter(isRunning)
+  const cozeActive = data?.coze_active ?? runningItems.length
   const generatingCount = runningItems.filter(isGenerating).length
   const queuedCount = runningItems.filter(isQueued).length
   const filteredItems = items.filter(p => {
@@ -302,10 +324,29 @@ export function App({ initialData = null }) {
     <main>
       <div className="page-heading">
         <div><div className="collection"><Icon name="box" size={15} />Temu 全托管采集箱</div><h1>商品生成工作台</h1></div>
-        <div className="sync-area"><button className="sync-btn" onClick={sync} disabled={isSyncing}>
-          <Icon name="sync" size={16} className={isSyncing ? 'spin' : ''} />{isSyncing ? '正在同步' : '刷新商品'}</button>
+        <div className="sync-area">
+          <div className="workbench-actions">
+            <button type="button" className="sync-btn stop-all-btn" onClick={stopAll} disabled={stopping || !cozeActive}
+              aria-busy={stopping} title={cozeActive
+                ? '停止本工作台的扣子任务并清空排队。已提交的任务仍可能在扣子端运行。'
+                : '当前没有可停止的扣子任务'}>
+              <Icon name={stopping ? 'sync' : 'stop'} size={16} className={stopping ? 'spin' : ''} />
+              {stopping ? '正在停止' : '全部停止'}
+            </button>
+            <button className="sync-btn" onClick={sync} disabled={isSyncing}>
+              <Icon name="sync" size={16} className={isSyncing ? 'spin' : ''} />{isSyncing ? '正在同步' : '刷新商品'}
+            </button>
+          </div>
           <small>上次同步　{formatTime(data?.synced_at)}</small></div>
       </div>
+      {stopNotice && <div className={'notice stop-notice' + (stopNotice.warn ? ' warn' : '')}
+        role={stopNotice.warn ? 'alert' : 'status'}>
+        <Icon name={stopNotice.warn ? 'info' : 'circled'} size={17} />
+        <span>{stopNotice.message}</span>
+        <button type="button" className="text-btn" onClick={() => setStopNotice(null)} aria-label="关闭停止结果">
+          <Icon name="close" size={16} />
+        </button>
+      </div>}
       {error && (filter !== 'completed' || !loadError) && <div className="notice warn" role="alert"><Icon name="info" size={17} /><span>{error}</span></div>}
       {data?.mode === 'live' && data.coze_ready === false && <CozeSetup envManaged={data.coze_env_managed} onSaved={refresh} />}
       <StatusTabs selected={filter} counts={data ? counts : {}}

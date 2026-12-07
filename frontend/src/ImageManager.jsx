@@ -7,14 +7,13 @@ import { imageGroups, imageLock, imageFeedback, hasReference as hasSceneReferenc
 const categories = { product: '商品图', scene: '场景图', detail: '细节图', dimensions: '尺寸图', ad: '广告图' }
 const groups = { main: '回传主图', spare: '备用图片', rejected: '未采用', pending: '未处理' }
 const commands = {
-  process: '仅重新处理图片', generate: '生成场景图', review: '重新审核', edit: '重新去字',
-  select: '保存选图', upload: '上传并审核',
+  process: '仅重新处理图片', generate: '生成场景图', review: '重新审核', edit: 'AI 去中文',
+  select: '保存选图', upload: '添加图片链接',
 }
 const http = url => typeof url === 'string' && /^https?:\/\//i.test(url)
 const displayUrl = item => item.generated && http(item.failed_candidate) ? item.failed_candidate : item.url || item.original
 
 function ActionDialog({ action, item, onCancel, onSubmit, busy, error }) {
-  const [file, setFile] = useState(null)
   const [issue, setIssue] = useState('')
   const [reading, setReading] = useState(false)
   const label = action === 'generate' && item ? '重新生成场景图' : commands[action]
@@ -26,7 +25,7 @@ function ActionDialog({ action, item, onCancel, onSubmit, busy, error }) {
     setReading(true)
     setIssue('')
     try {
-      const data = await importPayload(file, e.currentTarget.elements.address.value)
+      const data = await importPayload(null, e.currentTarget.elements.address.value)
       await onSubmit(action, data)
     } catch (err) {
       setIssue(err.message)
@@ -41,19 +40,16 @@ function ActionDialog({ action, item, onCancel, onSubmit, busy, error }) {
           ? displayUrl(item) : item.original || item.url, label: item.role || '原图',
       }} /></span><span>{item.reason || item.kind}</span></div>}
       {action === 'upload' && <div className="image-import">
-        <label>本地图片（JPEG、PNG、WebP，最大 5 MB）
-          <input type="file" accept="image/png,image/jpeg,image/webp" onChange={e => setFile(e.target.files[0])} disabled={locked} />
+        <label>填写可公开访问的 HTTPS 图片地址
+          <input type="url" pattern="https://.*" name="address" placeholder="https://" disabled={locked} required />
         </label>
-        <label>或填写可公开访问的 HTTPS 图片地址
-          <input type="url" pattern="https://.*" name="address" placeholder="https://" disabled={!!file || locked} required={!file} />
-        </label>
-        <p className="muted">图片会发送到扣子处理。审核通过后才能选用。</p>
+        <p className="muted">系统会自动检测无中文（含中文时自动调用 AI 去除中文）并通过终检后加入主图。</p>
       </div>}
-      {action === 'process' && <p>将从原始商品资料重新筛选图片。已上传的图片、手动选图及生成的场景图将被替换，标题、属性和 SKU 等资料保持不变。</p>}
-      {action === 'generate' && <p>将参考合格实拍图生成一张场景图。系统自动检查商品细节和文字，只选用通过检查的图片。</p>}
-      {action === 'review' && <p>将重新审核{item.status === 'approved' && item.url !== item.original ? '当前修图' : '原图'}，保留其他商品资料。</p>}
-      {action === 'edit' && <p>将自动去除中英文叠字和后加的尺寸标注，保留商品本身的印字。无法安全处理时会跳过这张图。</p>}
-      <p className="muted">本次操作会消耗扣子额度。更新图片后会重新预检，不会直接回传妙手。</p>
+      {action === 'process' && <p>将从原始商品资料重新筛选并自动去中文凑齐 5 张主图，标题、属性和 SKU 等资料保持不变。</p>}
+      {action === 'generate' && <p>将参考合格实拍图生成一张无中文的 AI 场景图并自动终检。</p>}
+      {action === 'review' && <p>将重新检测这张原图是否含中文及符合商品主图要求。</p>}
+      {action === 'edit' && <p>将调用 AI 图像编辑模型去除图中所有中文（保留英文和数字）并自动终检。</p>}
+      <p className="muted">更新图片后会重新预检，不会直接回传妙手。</p>
       {(issue || error) && <p role="alert" className="notice warn">{issue || error}</p>}
       <footer><button type="button" className="text-btn" disabled={locked} onClick={onCancel}>取消</button>
         <button className="sync-btn" disabled={locked}>{locked ? '处理中…' : label}</button></footer>
@@ -121,8 +117,8 @@ function ImageCard({ item, index, group, count, disabled, busy, onAction, onSele
       {!disabled && <div className="managed-actions">
         {item.generated ? hasReference && <button className="text-btn" disabled={busy} onClick={() => onAction('generate', item)}>重新生成场景图</button>
           : <>
-            <button className="text-btn" disabled={busy} onClick={() => onAction('review', item)}>{group === 'pending' ? '审核原图' : '重新审核'}</button>
-            <button className="text-btn" disabled={busy} onClick={() => onAction('edit', item)}>重新去字</button>
+            <button className="text-btn" disabled={busy} onClick={() => onAction('review', item)}>{group === 'pending' ? '检测原图' : '重新检测'}</button>
+            <button className="text-btn" disabled={busy} onClick={() => onAction('edit', item)}>AI 去中文</button>
           </>}
       </div>}
     </details>}
@@ -199,14 +195,14 @@ export default function ImageManager({ plan, product, onSaved, onReload, draft, 
     {config && <div className="image-tools">
       <strong>{plan ? '新版选图' : '稳定版结果'}</strong>
       {smart && <div>
-          {plan && !malformed && <button className="text-btn" disabled={disabled || !!draft} onClick={() => request('upload')}>上传并审核</button>}
+          {plan && !malformed && <button className="text-btn" disabled={disabled || !!draft} onClick={() => request('upload')}>添加图片链接</button>}
           {plan && hasReference && <button className="text-btn" disabled={disabled || !!draft} onClick={() => request('generate')}>生成场景图</button>}
           <button className="run-btn" disabled={disabled || !!draft} onClick={() => request('process')}><Icon name="sync" size={13} />仅重新处理图片</button>
       </div>}
       <button type="button" className="text-btn" onClick={config.open}>图片设置</button>
     </div>}
-    {config && !busy && <p className="image-helper">{lock || (!smart ? '在图片设置中启用新版后，可以单独处理图片。' : !plan
-      ? '保留标题、属性和规格，仅用新版重新筛选这件商品的图片。' : '系统自动去除后加文字，保留商品本身的印字。拖动主图可调整顺序。')}</p>}
+    {config && !busy && <p className="image-helper">{lock || (!smart ? '在图片设置中启用新版后，可以自动去中文并处理图片。' : !plan
+      ? '保留标题、属性和规格，仅用新版自动筛选并去中文凑齐 5 张主图。' : '自动优先选无中文原图，不足时调用 AI 去中文或补场景图。拖动主图可调整顺序。')}</p>}
     {busy && <p className="notice" role="status"><Icon name="sync" className="spin" size={15} />正在{busy === 'process' ? '重新处理图片' : commands[busy]}，完成后会更新预览。可先查看其他商品。</p>}
     {feedback && !busy && !draft && !error && <p role="status" className="notice">{feedback}</p>}
     {error && !prompt && <p className="notice warn" role="alert">{error}</p>}

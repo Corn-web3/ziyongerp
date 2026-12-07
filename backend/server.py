@@ -107,6 +107,10 @@ def make_handler(app, dist, token_path, env_managed=False):
                     if not 0 <= size <= limit:
                         raise RequestError("请求体过大", 413)
                     body = json.loads(self.rfile.read(size)) if size else {}
+                    if path == "/api/coze/stop-all":
+                        if body != {}:
+                            raise RequestError("全部停止无需参数。")
+                        return self.reply(app.stop_all())
                     if path == "/api/config/coze":
                         return self.reply(configure(body))
                     if path == "/api/guide-settings":

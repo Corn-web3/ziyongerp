@@ -1,8 +1,4 @@
-"""Validate local picture commands before any workflow or upload is invoked."""
-import base64
-import binascii
-
-from .image_probe import fingerprint
+"""Validate local picture commands before any workflow or provider call is invoked."""
 from .results import _url
 
 
@@ -24,29 +20,12 @@ def image_action(body):
         if fields != {"id"} or not isinstance(command["id"], str) or not 0 < len(command["id"]) <= 256:
             raise ValueError("请选择要处理的图片。")
     elif action == "upload":
-        if fields == {"url"}:
-            url = _url(command["url"])
-            if not url.startswith("https://") or len(url) > 8192:
-                raise ValueError("请提供有效的公开 HTTPS 图片网址。")
-            return command
-        if fields != {"file"} or not isinstance(command["file"], str):
-            raise ValueError("请上传图片或提供图片网址。")
-        header, _, encoded = command.pop("file").partition(",")
-        try:
-            data = base64.b64decode(encoded, validate=True)
-        except (binascii.Error, ValueError) as exc:
-            raise ValueError("图片编码无效。") from exc
-        if not 0 < len(data) <= 5 * 1024 * 1024:
-            raise ValueError("请上传 5 MB 以内的图片。")
-        signatures = {"image/jpeg": data.startswith(b"\xff\xd8\xff"),
-                      "image/png": data.startswith(b"\x89PNG\r\n\x1a\n"),
-                      "image/webp": data[:4] == b"RIFF" and data[8:12] == b"WEBP"}
-        mime = next((m for m, ok in signatures.items() if ok and header == f"data:{m};base64"), None)
-        if not mime:
-            raise ValueError("请上传有效的 JPEG、PNG 或 WebP 图片。")
-        # Validate the bytes and pixel budget before sending anything to Coze.
-        fingerprint(data)
-        command["file"] = (data, mime)
+        if fields != {"url"}:
+            raise ValueError("请提供可公开访问的 HTTPS 图片网址。")
+        url = _url(command["url"])
+        if not url.startswith("https://") or len(url) > 8192:
+            raise ValueError("请提供有效的公开 HTTPS 图片网址。")
+        return command
     elif action != "process" or fields:
         raise ValueError("图片操作参数有误。")
     return command

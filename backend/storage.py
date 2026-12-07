@@ -651,6 +651,42 @@ class Store:
             row = db.execute("SELECT * FROM products WHERE id=?", (previous["id"],)).fetchone()
             return dict(row)
 
+    def stop_coze_jobs(self, scope, jobs):
+        """Revoke only this workbench's job IDs. Late workers cannot commit over a new run."""
+        stopped = queued = unconfirmed = 0
+        with self.transaction() as db:
+            db.execute("BEGIN IMMEDIATE")
+            rows = db.execute("""SELECT id,job,phase,action,execute_id,raw_json IS NOT NULL AS received
+                                 FROM products WHERE scope=? AND status='running'""", (scope,)).fetchall()
+            for row in rows:
+                if row["job"] not in jobs:
+                    continue
+                phase = row["phase"]
+                stopped += 1
+                queued += int(phase == "queued")
+                if phase in ("images:pending", "images:completed"):
+                    # A manual image edit reserves the existing result without replacing it.
+                    unconfirmed += 1
+                    db.execute("UPDATE products SET status=?,job=NULL,phase='' WHERE id=? AND job=?",
+                               (phase.split(":")[1], row["id"], row["job"]))
+                    continue
+                submitted = phase in ("dispatch", "writing", "images") or bool(row["execute_id"])
+                unconfirmed += int(submitted)
+                check = submitted or row["received"] or row["action"] == "check"
+                if phase == "images":
+                    message = "图片处理已停止，已保留商品资料。请核对扣子记录后按需重新处理图片。"
+                elif submitted:
+                    message = "已停止本地处理，扣子端可能仍在运行。请核对运行记录，避免重复执行。"
+                elif check:
+                    message = "已停止，原记录已保留，请核对执行结果。"
+                else:
+                    message = "已取消排队，可重新执行。" if phase == "queued" else "已停止，可重新执行。"
+                db.execute("""UPDATE products SET status='pending',job=NULL,phase='',action=?,stage=?,error=?
+                              WHERE id=? AND job=?""",
+                           ("check" if check else "retry", "已停止，结果待核对" if check else "已停止",
+                            message, row["id"], row["job"]))
+        return stopped, queued, unconfirmed
+
     def recover(self, scope):
         with self.transaction() as db:
             self._recover_preflights(db, scope, restart=True)

@@ -1,10 +1,10 @@
 """An explicitly selected local catalog using the same execution/verification pipeline."""
 import json
 import sqlite3
-import time
 from contextlib import closing
 from pathlib import Path
 
+from .cancellation import interruptible_sleep
 from .draft_return import return_main_images
 from .miaoshou import MiaoshouError
 from .storage import encode
@@ -93,7 +93,7 @@ class DemoWorkflow:
         self.catalog = catalog
 
     def generate(self, product_input, on_started=None):
-        time.sleep(0.9)
+        interruptible_sleep(0.9)
         detail = product_input["detail"]
         draft = detail["detailId"]
         title, english = CASES[draft]

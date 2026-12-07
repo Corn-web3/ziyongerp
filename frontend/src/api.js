@@ -12,6 +12,22 @@ export async function api(path, method = 'GET', signal, payload = {}) {
   return body
 }
 
+export async function stopAllCoze() {
+  let result
+  try {
+    result = await api('/api/coze/stop-all', 'POST')
+  } catch (error) {
+    if (error.status === 404) throw new Error('当前服务尚未加载全部停止功能，请重启工作台后刷新页面。')
+    if (!error.status) throw new Error('未收到停止结果，请核对任务列表和扣子运行记录。')
+    throw error
+  }
+  if (typeof result?.message !== 'string' || !result.message.trim() ||
+      ![result.stopped, result.queued, result.unconfirmed].every(n => Number.isSafeInteger(n) && n >= 0)) {
+    throw new Error('停止结果不完整，请核对任务列表和扣子运行记录。')
+  }
+  return result
+}
+
 // Only this exact GET reads a local SQLite snapshot. Never replay a submission
 // or requests for original drafts and attributes, which can contact Miaoshou.
 export function watchProductDetail(id, { onData, onError, pollAfter }) {

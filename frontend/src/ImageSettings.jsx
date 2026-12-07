@@ -22,15 +22,15 @@ export function ImageModal({ title, children, onClose, busy, className = '' }) {
 }
 
 const limits = [
-  ['review_limit', '审核原图上限', 1, 50],
-  ['edit_limit', '修图上限', 0, 50],
-  ['retries', '复检缺项补审', 0, 1],
+  ['review_limit', '筛选原图上限', 1, 50],
+  ['edit_limit', 'AI 去中文上限', 0, 50],
+  ['retries', '去字失败重试', 0, 1],
   ['scene_limit', 'AI 场景图上限', 0, 5],
 ]
 const options = [
-  ['auto_edit', '自动去除后加文字'],
-  ['deduplicate', '审核前排除重复画面'],
-  ['generate_scenes', '主图不足时生成 AI 场景图，通过自动检查后选用'],
+  ['auto_edit', '自动用 AI 去除中文（保留英文和数字）'],
+  ['deduplicate', '筛选前排除重复画面'],
+  ['generate_scenes', '不足 5 张时自动生成 AI 场景图'],
 ]
 
 export function SettingsForm({ config, onClose, onSaved }) {
@@ -60,9 +60,9 @@ export function SettingsForm({ config, onClose, onSaved }) {
         <label><input type="radio" name="mode" checked={!smart} onChange={() => update('mode', 'stable')} />
           <span><strong>稳定版</strong>沿用商品工作流，候选图不足时用原图补齐，可能含未审核的图片。</span></label>
         <label><input type="radio" name="mode" checked={smart} disabled={!config.ready} onChange={() => update('mode', 'smart')} />
-          <span><strong>新版 · 独立图片工作流</strong>自动筛选合格实拍图，跳过广告和不合格图片。少于 5 张时暂停回传。</span></label>
+          <span><strong>新版 · 自动去中文选图</strong>优先选无中文原图，缺额调用 AI 图像编辑去除中文，自动凑齐 5 张合规主图。</span></label>
       </fieldset>
-      {!config.ready && <p className="notice warn">{config.reason || '请先配置独立图片工作流。'}</p>}
+      {!config.ready && <p className="notice warn">{config.reason || '请先配置图像编辑工作流与视觉模型。'}</p>}
       {smart && <fieldset className="image-rules" disabled={saving}>
         <legend>每件商品的自动处理预算</legend>
         <div className="image-limits">{limits.map(([name, label, min, max]) =>
@@ -71,8 +71,7 @@ export function SettingsForm({ config, onClose, onSaved }) {
             {name === 'retries' ? '次' : '张'}</span></label>)}</div>
         <div className="image-options">{options.map(([name, label]) =>
           <label key={name}><input type="checkbox" checked={values[name]} onChange={e => update(name, e.target.checked)} />{label}</label>)}</div>
-        <p className="muted">去字时保留商品本身的印字，去除后加的中英文、序号和尺寸标注。无法安全处理的图片会自动跳过。</p>
-        <p className="muted">补审只复查原候选图，不重复修图。图片审核和场景生成会消耗扣子额度。</p>
+        <p className="muted">只去除中文文字，保留英文和数字；AI 去字与场景图均自动过无中文和商品一致性终检，无需人工审核。</p>
       </fieldset>}
       <p className="muted">切换版本仅影响后续执行，不改动已生成的结果，也不会回传妙手。</p>
       {error && <p role="alert" className="notice warn">{error}</p>}
