@@ -65,8 +65,10 @@ function Preflight({ report, pending, disabled, onCheck, error, stale, onReview 
             <ul>{patches.map((patch, i) => <li key={i}>
               {patch.label || [patch.target, patch.field_label].filter(Boolean).join(' · ')}
               {patch.kind === 'packaging' ? '　' : ' → '}<strong>{patch.value_label ?? patch.value}</strong>
-              <div>{({ packaging: 'AI 重新估算', quantity: 'AI 重新识图', sale_value: '规则精简' })[patch.kind] ||
-                ({ ai: 'AI 判断', default: '默认值', rule: '规则补填' })[patch.source] || '自动补填'}
+              <div>{patch.kind === 'packaging'
+                ? (patch.source === 'rule' ? '规则收敛' : 'AI 重新估算')
+                : ({ quantity: 'AI 重新识图', sale_value: '规则精简' })[patch.kind] ||
+                  ({ ai: 'AI 判断', default: '默认值', rule: '规则补填' })[patch.source] || '自动补填'}
                 {patch.reason && ' · ' + patch.reason}</div>
             </li>)}</ul>
           </details>}

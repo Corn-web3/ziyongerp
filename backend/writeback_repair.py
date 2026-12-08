@@ -192,7 +192,7 @@ def validate_patch(raw_patch, draft, *, rules=None, result=None, stage="dry_run"
         if not values:
             return None
         return dict(op=op, sku_key=key, sku_name=_sku_label(key, draft, result), values=values,
-                    previous=package_snapshot(sku), reason=reason, source="ai", stage=stage)
+                    previous=package_snapshot(sku), reason=reason, source=source, stage=stage)
     if op == "set_sku_field":
         key, field = raw_patch.get("sku_key"), raw_patch.get("field")
         if not isinstance(key, str) or not isinstance(field, str) or field not in PRE_SKU_FIELDS:
@@ -388,7 +388,8 @@ def public_repair_patches(patches, before=None, result=None):
                 previous = patch["previous"][field] or "未填"
                 changes.append(f"{PACKAGING_FIELDS[field]} {previous} → {new} {unit}")
             items.append(dict(kind="packaging", label=f"SKU {patch['sku_name']} · 包装",
-                              value="，".join(changes), reason=patch["reason"], source="ai", stage="dry_run"))
+                              value="，".join(changes), reason=patch["reason"],
+                              source=str(patch.get("source") or "ai"), stage=str(patch.get("stage") or "dry_run")))
             continue
         if op == "trim_sale_value":
             axis_name = str(patch.get("axis_name") or "销售规格")

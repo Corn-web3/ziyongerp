@@ -3,7 +3,7 @@ from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from time import monotonic
 
-from .package_volume import package_problem
+from .package_volume import PACKAGE_LIMITS, clamp_package_weight, package_problem
 from .return_checks import return_gaps
 from .miaoshou import MiaoshouError, MiaoshouGlobalError, validation_draft
 from .sale_attributes import MAX_CUSTOM_SALE_VALUE_LEN, oversized_sale_values, sale_value_char_len
@@ -41,6 +41,17 @@ def _rule_patch(identity, draft, result, *, allow_default=False):
         value, source, reason = 1, "rule", "已记录售卖件数，补齐计数单位「件」"
     return validate_patch(dict(op="set_sku_field", sku_key=key, field=field, value=value, reason=reason),
                           draft, result=result, source=source)
+
+
+def _weight_clamp_patch(key, draft, result, package_estimates):
+    sku = (draft.get("skuMap") or {}).get(key)
+    clamped = clamp_package_weight(sku, (package_estimates or {}).get(key))
+    if clamped is None:
+        return None
+    low, high = PACKAGE_LIMITS["weight"]
+    reason = f"包装毛重 {sku.get('weight')} g 超出妙手允许范围 {low}–{high} g，已自动收敛至 {clamped} g"
+    return validate_patch(dict(op="reestimate_package", sku_key=key, values={"weight": clamped}, reason=reason),
+                          draft, result=result, source="rule", package_estimates=package_estimates)
 
 
 def _identify_missing(tasks, draft, result, agent, deadline, previous):
@@ -230,11 +241,17 @@ def simulate(dry_run, agent, result, *, previous=(), package_evidence=None):
         if package_options:
             package_attempts.append(_package_attempt(len(package_attempts) + 1, package_targets, accepted,
                                                      feedback, package_cache))
+        allow_weight_clamp = rounds == MAX_REPAIRS or not agent.ready or bool(model_note)
         for identity in pending:
             if identity[0] == "set_sku_field" and identity not in accepted:
                 patch = _rule_patch(identity, draft, result, allow_default=True)
                 if patch:
                     accepted[identity] = patch
+            elif allow_weight_clamp and identity[0] == "reestimate_package" and identity not in accepted:
+                patch = _weight_clamp_patch(identity[1], draft, result, package_targets)
+                if patch:
+                    accepted[identity] = patch
+                    feedback.pop(identity, None)
         if (not accepted and not feedback) or any(_patch_identity(p) in targets for p in patches):
             patches = [p for p in patches if _patch_identity(p) not in targets]
             return report("review", "未获得可安全应用的修复建议，请核对。", issues, verified=assembled)

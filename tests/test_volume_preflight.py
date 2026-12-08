@@ -482,6 +482,76 @@ class PackagePreflightTests(unittest.TestCase):
                 self.assertFalse(report["patches"])
                 self.assertLessEqual(self.agent._call_llm.call_count, 3)
 
+    def test_unresolved_out_of_range_weight_clamps_into_limit_while_preserving_ai_estimates(self):
+        self.before["skuMap"] = {
+            ";std;": dict(length="60", width="60", height="60", weight=216000),
+            ";custom;": dict(length="60", width="60", height="60", weight=216000),
+        }
+        self.result["sku_packaging"]["rows"] = [
+            dict(sku_key=";std;", name="原木色 / 31.5\"", length="60", width="60", height="60", weight=216000,
+                 sources={k: "original" for k in ("length", "width", "height", "weight")}),
+            dict(sku_key=";custom;", name="原木色 / 定制尺寸", length="60", width="60", height="60", weight=216000,
+                 sources={k: "original" for k in ("length", "width", "height", "weight")}),
+        ]
+        self.agent._call_llm.side_effect = [
+            {"patches": [estimate(";std;", weight=28000)]},
+            {"cannot_repair": True},
+            {"cannot_repair": True},
+        ]
+        report = self.check()
+        self.assertEqual((report["status"], report["rounds"]), ("passed", 4), report)
+        by_key = {p["sku_key"]: p for p in report["patches"]}
+        self.assertEqual((by_key[";std;"]["values"]["weight"], by_key[";std;"]["source"]), (28000, "ai"))
+        self.assertEqual((by_key[";custom;"]["values"]["weight"], by_key[";custom;"]["source"]), (99999, "rule"))
+        public_by_label = {p["label"]: p for p in public_preflight(report)["patches"]}
+        self.assertEqual(public_by_label["SKU 原木色 / 定制尺寸 · 包装"]["source"], "rule")
+        self.assertIn("216000 → 99999 g", public_by_label["SKU 原木色 / 定制尺寸 · 包装"]["value"])
+        skus = self.save(report)
+        self.assertEqual((skus[";std;"]["weight"], skus[";custom;"]["weight"]), (28000, 99999))
+        self.assertIs(type(skus[";custom;"]["weight"]), int)
+
+    def test_low_weight_clamps_to_minimum_even_when_agent_disabled(self):
+        for raw_weight in (1, 0.5, "1"):
+            with self.subTest(raw_weight=raw_weight):
+                self.before["skuMap"] = {";a;": dict(length="10", width="10", height="5", weight=raw_weight)}
+                self.result["sku_packaging"]["rows"] = [
+                    dict(sku_key=";a;", name="蓝色", length="10", width="10", height="5", weight=raw_weight,
+                         sources={k: "original" for k in ("length", "width", "height", "weight")})]
+                self.agent.enabled = False
+                self.client._call.reset_mock()
+                report = self.check()
+                self.assertEqual((report["status"], report["rounds"]), ("passed", 2), report)
+                self.assertEqual(report["patches"][0]["source"], "rule")
+                self.assertEqual(report["patches"][0]["values"], {"weight": 2})
+                sku = self.save(report)[";a;"]
+                self.assertEqual(sku["weight"], 2)
+                self.assertIs(type(sku["weight"]), int)
+
+    def test_weight_clamp_respects_dimensions_net_weight_and_seller_edits(self):
+        # Invalid dimension still blocks even when weight is out of range.
+        self.before["skuMap"] = {";a;": dict(length="60", width="60", height="300", weight=216000)}
+        self.result["sku_packaging"]["rows"] = [
+            dict(sku_key=";a;", name="定制尺寸", length="60", width="60", height="300", weight=216000,
+                 sources={k: "original" for k in ("length", "width", "height", "weight")})]
+        self.agent._call_llm.return_value = {"cannot_repair": True}
+        self.assertEqual(self.check()["status"], "review")
+
+        # Clamping 1 g to 2 g cannot violate netWeight=5 g.
+        self.before["skuMap"] = {";a;": dict(length="10", width="10", height="5", weight=1, netWeight=5)}
+        self.result["sku_packaging"]["rows"] = [
+            dict(sku_key=";a;", name="小件", length="10", width="10", height="5", weight=1,
+                 sources={k: "original" for k in ("length", "width", "height", "weight")})]
+        self.assertEqual(self.check()["status"], "review")
+
+        # Seller manual edit to an out-of-range weight after generation is never clamped.
+        self.before["skuMap"] = {";a;": dict(length="60", width="60", height="60", weight=500)}
+        self.result["sku_packaging"]["rows"] = [
+            dict(sku_key=";a;", name="定制尺寸", length="60", width="60", height="60", weight=500,
+                 sources={k: "original" for k in ("length", "width", "height", "weight")})]
+        current = deepcopy(self.before)
+        current["skuMap"][";a;"]["weight"] = 216000
+        self.assertEqual(self.check(current)["status"], "review")
+
 
 if __name__ == "__main__":
     unittest.main()

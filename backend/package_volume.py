@@ -44,6 +44,22 @@ def package_problem(sku, *, required=True) -> str:
     return ""
 
 
+def clamp_package_weight(sku, allowed):
+    """Clamp an out-of-range positive weight into Miaoshou's 2–99999 g limit."""
+    if not isinstance(sku, dict) or not allowed or "weight" not in allowed:
+        return None
+    weight = _amount(sku.get("weight"))
+    if weight is None:
+        return None
+    low, high = PACKAGE_LIMITS["weight"]
+    if low <= weight <= high:
+        return None
+    clamped = int(low if weight < low else high)
+    if package_problem({**sku, "weight": clamped}):
+        return None
+    return clamped
+
+
 def package_snapshot(sku):
     return {k: sku.get(k) for k in (*PACKAGING_FIELDS, "netWeight")}
 

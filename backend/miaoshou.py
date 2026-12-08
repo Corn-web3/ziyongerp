@@ -474,7 +474,8 @@ class Miaoshou:
             raise ReturnValidationError(str(exc)) from exc
         except (KeyError, TypeError, AttributeError) as exc:
             raise ReturnValidationError("生成结果或妙手草稿的字段格式不完整，无法组装回传数据。") from exc
-        size_note_label = f"补填尺码：{autofilled_size}" if autofilled_size else (f"拆分尺码：{split_summary}" if split_summary else "")
+        autofill_axis = str(sale_plan.get("axis_name") or "尺码").strip() or "尺码"
+        size_note_label = f"补填{autofill_axis}：{autofilled_size}" if autofilled_size else (f"拆分尺码：{split_summary}" if split_summary else "")
         return ({"detailId": int(draft_id), "shopId": int(shop_id), "shopCollectItemInfo": payload},
                 receipt, category_rules.get("requiredSizeChart") is True, size_note_label, sku_key_map)
 

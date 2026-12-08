@@ -12,6 +12,9 @@ MAX_CUSTOM_SALE_VALUE_LEN = 40
 _CLOSING_TO_OPENING = {"】": "【", "）": "（", ")": "(", "]": "["}
 _TRIM_TRAILING_CHARS = " \t\r\n([【（-_/、，,:：+·"
 _SIZE_AXIS_NAMES = frozenset({"尺码", "尺寸", "大小", "size"})
+_COLOR_AXIS_NAMES = frozenset({"颜色", "color"})
+_DEFAULT_EMPTY_SALE_VALUE = "主图款"
+_DEFAULT_EMPTY_SIZE_VALUE = "均码"
 _ONE_SIZE_CANONICAL = frozenset({
     "均码", "通码", "onesize", "one-size", "one size", "freesize", "free-size", "free size",
 })
@@ -360,6 +363,136 @@ def _is_size_axis(item: dict) -> bool:
     return _norm(item.get("name")) in _SIZE_AXIS_NAMES
 
 
+def _is_color_axis(item: dict) -> bool:
+    if not isinstance(item, dict):
+        return False
+    if item.get("parentSpecId") == 1001 or item.get("pid") == 13:
+        return True
+    return _norm(item.get("name")) in _COLOR_AXIS_NAMES
+
+
+def _is_empty_single_sku(draft: dict, axes: list[dict]) -> bool:
+    if any(_populated_values(a) for a in axes):
+        return False
+    sku_map = draft.get("skuMap")
+    if not isinstance(sku_map, dict) or len(sku_map) != 1:
+        return False
+    return not any(tok for key in sku_map for tok in str(key).split(";") if tok)
+
+
+def _plan_empty_sale_attributes(draft: dict, axes: list[dict], sale_rules: list) -> dict:
+    """Autofill one safe default sale option when a single-SKU draft has no sale spec names at all."""
+    if not _is_empty_single_sku(draft, axes):
+        return {"status": "ok"}
+
+    valid_rules = [
+        rule for rule in (sale_rules or [])
+        if isinstance(rule, dict) and not (isinstance(rule.get("chooseMaxNum"), int) and rule["chooseMaxNum"] < 1)
+    ]
+
+    def _matched_axis(rule: dict):
+        matches = [(idx, axis) for idx, axis in enumerate(axes) if _rule_matches_axis(rule, axis)]
+        return matches[0] if len(matches) == 1 else None
+
+    def _make_autofill(axis_meta: dict, matched, option_name: str, option_vid: int) -> dict:
+        sku_key = _generate_sku_key(option_name, option_vid, _existing_sku_keys(draft))
+        return {
+            "status": "autofill",
+            "axis_name": axis_meta["name"],
+            "axis_index": matched[0] if matched else len(axes),
+            "axis_exists": matched is not None,
+            "axis_meta": axis_meta,
+            "option": {
+                "vid": option_vid,
+                "skuKey": sku_key,
+                "name": option_name,
+                "imgUrls": None,
+                "itemNum": None,
+            },
+            "sku_count": 1,
+        }
+
+    string_candidates = []
+    for order, rule in enumerate(valid_rules):
+        if rule.get("valueType") == "STRING" or (rule.get("valueType") != "SELECT" and not (rule.get("values") or [])):
+            matched = _matched_axis(rule)
+            is_size = _is_size_axis(rule)
+            if matched is not None and not is_size:
+                rank = 0
+            elif _is_color_axis(rule):
+                rank = 1
+            elif not is_size:
+                rank = 2
+            elif matched is not None:
+                rank = 3
+            else:
+                rank = 4
+            string_candidates.append((rank, order, rule, matched))
+
+    if string_candidates:
+        string_candidates.sort(key=lambda item: (item[0], item[1]))
+        _, _, rule, matched = string_candidates[0]
+        existing = matched[1] if matched else {}
+        axis_name = str(existing.get("name") or rule.get("name") or "颜色").strip() or "颜色"
+        axis_meta = {
+            "templatePid": existing.get("templatePid") if existing.get("templatePid") is not None else rule.get("templatePid"),
+            "pid": existing.get("pid") if existing.get("pid") is not None else rule.get("pid"),
+            "refPid": existing.get("refPid") if existing.get("refPid") is not None else rule.get("refPid"),
+            "parentSpecId": existing.get("parentSpecId") if existing.get("parentSpecId") is not None else rule.get("parentSpecId"),
+            "name": axis_name,
+        }
+        option_name = _DEFAULT_EMPTY_SIZE_VALUE if _is_size_axis(rule) else _DEFAULT_EMPTY_SALE_VALUE
+        return _make_autofill(axis_meta, matched, option_name, 0)
+
+    for rule in valid_rules:
+        if rule.get("valueType") != "SELECT":
+            continue
+        chosen = _find_one_size_option(rule.get("values") or [])
+        if chosen is not None:
+            matched = _matched_axis(rule)
+            existing = matched[1] if matched else {}
+            axis_name = str(existing.get("name") or rule.get("name") or "尺码").strip() or "尺码"
+            axis_meta = {
+                "templatePid": existing.get("templatePid") if existing.get("templatePid") is not None else rule.get("templatePid"),
+                "pid": existing.get("pid") if existing.get("pid") is not None else rule.get("pid"),
+                "refPid": existing.get("refPid") if existing.get("refPid") is not None else rule.get("refPid"),
+                "parentSpecId": existing.get("parentSpecId") if existing.get("parentSpecId") is not None else rule.get("parentSpecId"),
+                "name": axis_name,
+            }
+            return _make_autofill(axis_meta, matched, chosen["name"].strip(), int(chosen["vid"]))
+
+    if valid_rules:
+        names = "、".join(str(r.get("name") or "销售规格") for r in valid_rules[:3])
+        return {
+            "status": "blocked",
+            "kind": "other",
+            "axis_name": names,
+            "reason": f"草稿没有任何销售规格（商品规格名称为空），且当前类目不支持自定义规格或均码，请先在妙手草稿中补选规格（{names}）并保存后再试。",
+        }
+
+    if axes:
+        existing = axes[0]
+        axis_name = str(existing.get("name") or "颜色").strip() or "颜色"
+        axis_meta = {
+            "templatePid": existing.get("templatePid"),
+            "pid": existing.get("pid"),
+            "refPid": existing.get("refPid"),
+            "parentSpecId": existing.get("parentSpecId") if existing.get("parentSpecId") is not None else 1001,
+            "name": axis_name,
+        }
+        option_name = _DEFAULT_EMPTY_SIZE_VALUE if _is_size_axis(existing) else _DEFAULT_EMPTY_SALE_VALUE
+        return _make_autofill(axis_meta, (0, existing), option_name, 0)
+
+    axis_meta = {
+        "templatePid": None,
+        "pid": None,
+        "refPid": None,
+        "parentSpecId": 1001,
+        "name": "颜色",
+    }
+    return _make_autofill(axis_meta, None, _DEFAULT_EMPTY_SALE_VALUE, 0)
+
+
 def _rule_matches_axis(rule: dict, axis: dict) -> bool:
     if not isinstance(rule, dict) or not isinstance(axis, dict):
         return False
@@ -474,11 +607,13 @@ def plan_required_sale_size(draft: dict, category_rules: dict | None, *, sale_si
     """
     if not isinstance(draft, dict) or not isinstance(category_rules, dict):
         return {"status": "ok"}
+    axes = [a for a in (draft.get("saleAttributes") or []) if isinstance(a, dict)]
     sale_rules = category_rules.get("saleAttributeRules")
     if not isinstance(sale_rules, list) or not sale_rules:
-        return {"status": "ok"}
+        if sale_size_choice is not None:
+            return {"status": "ok"}
+        return _plan_empty_sale_attributes(draft, axes, [])
 
-    axes = [a for a in (draft.get("saleAttributes") or []) if isinstance(a, dict)]
     missing = []
     for rule in sale_rules:
         if not isinstance(rule, dict) or rule.get("required") is not True:
@@ -499,7 +634,7 @@ def plan_required_sale_size(draft: dict, category_rules: dict | None, *, sale_si
     if not missing:
         if sale_size_choice is not None:
             raise ValueError("妙手草稿必填尺码已存在，无需套用旧的尺码拆分方案，请重新检查。")
-        return {"status": "ok"}
+        return _plan_empty_sale_attributes(draft, axes, sale_rules)
 
     if len(missing) > 1 or not _is_size_axis(missing[0][0]):
         names = "、".join(str(r.get("name") or "销售规格") for r, _ in missing)
@@ -858,6 +993,8 @@ def inject_sale_size_notes(source: dict | None, plan: dict | None) -> dict:
 def detect_multi_size_warning(result: dict | None, before: dict | None, plan: dict | None) -> str:
     """Warn the reviewer if source observations or garment title suggest multiple sizes."""
     if not isinstance(plan, dict) or plan.get("status") != "autofill":
+        return ""
+    if not _is_size_axis(plan.get("axis_meta") or {"name": plan.get("axis_name")}):
         return ""
     option_name = str((plan.get("option") or {}).get("name") or "均码")
     observed_labels = []

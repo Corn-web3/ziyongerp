@@ -355,8 +355,9 @@ try {
     { attempt: 2, image_count: 6, accepted: 1, requested: 1, reason: '' },
   ], patches: [
     { kind: 'packaging', label: 'SKU 卫衣 · 包装高度', value: '5 cm → 3 cm', source: 'ai', reason: '按折叠后厚度估算' },
+    { kind: 'packaging', label: 'SKU 定制尺寸 · 包装', value: '毛重 216000 → 99999 g', source: 'rule', reason: '包装毛重 216000 g 超出妙手允许范围 2–99999 g，已自动收敛至 99999 g' },
   ] })
-  assert.match(packaging, /<details open="">.*SKU 卫衣 · 包装高度.*5 cm → 3 cm.*AI 重新估算 · 按折叠后厚度估算/s)
+  assert.match(packaging, /<details open="">.*SKU 卫衣 · 包装高度.*5 cm → 3 cm.*AI 重新估算 · 按折叠后厚度估算.*SKU 定制尺寸 · 包装.*毛重 216000 → 99999 g.*规则收敛 · 包装毛重 216000 g 超出妙手允许范围 2–99999 g，已自动收敛至 99999 g/s)
   assert.match(packaging, /包装重估记录（2 轮）.*参考 4 张原图.*包装估值仍超限.*参考 6 张原图.*通过包装校验 1\/1 款/s)
   const oldShortage = '图片预检未通过，当前选中 3 张合格主图，还缺 2 张。请逐张审核或补充图片。'
   const shortage = writeback({ status: 'review', message: oldShortage, issues: [oldShortage] })

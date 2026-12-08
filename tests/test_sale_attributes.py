@@ -186,7 +186,7 @@ class MiaoshouAndWorkbenchAutofillTest(unittest.TestCase):
 
     def _call_stub(self, endpoint, body):
         if endpoint == LIST:
-            return {"total": 1, "detailList": [{"collectBoxDetailId": "3548059480", "title": self.draft["title"],
+            return {"total": 1, "detailList": [{"collectBoxDetailId": self.draft["detailId"], "title": self.draft["title"],
                                                 "collectBoxDetailShopList": [{"shopId": "19148391", "shopName": "Cornpet"}]}]}
         if endpoint == DETAIL:
             return {"shopCollectItemInfo": self.draft, "claimToShopIds": [19148391], "editModel": "shop"}
@@ -541,6 +541,104 @@ class MiaoshouAndWorkbenchAutofillTest(unittest.TestCase):
         self.assertEqual(info["skuMap"][k2_new]["price"], 24.0)
         self.assertEqual(info["basePlateSkuKey"], k1_new)
         self.assertEqual([r["sizeName"] for r in info["sizeCharts"][0]["sizeItems"]], ["XS", "S"])
+
+    def test_empty_sale_attributes_single_sku_autofills_default_color_and_migrates_writeback(self):
+        single = {
+            "detailId": "3590079062",
+            "shopId": "19148391",
+            "cid": "1502",
+            "currency": "CNY",
+            "editModel": "shop",
+            "title": "椭圆形猫抓板带木质圆球猫猫益智玩具",
+            "imgUrls": [f"https://img.example/{i}.jpg" for i in range(1, 6)],
+            "attributes": [],
+            "saleAttributes": [],
+            "skuMap": {
+                ";;": {"price": 20, "weight": 1000, "length": "4", "width": "30", "height": "45", "stock": 500,
+                       "imgUrl": "https://img.example/1.jpg", "skuClassification": 1, "numberOfPieces": None,
+                       "pieceUnitCode": 1, "numberOfPiecesNew": None, "pieceNewUnitCode": 1},
+            },
+            "basePlateSkuKey": None,
+        }
+        cat_rules = {
+            "requiredSizeChart": False,
+            "requiredSizeTemplate": False,
+            "productAttributeRules": [],
+            "saleAttributeRules": [
+                {"pid": None, "templatePid": None, "refPid": None, "parentSpecId": 1001,
+                 "name": "颜色", "required": False, "valueType": "STRING", "chooseMaxNum": 20, "values": []},
+                {"pid": None, "templatePid": None, "refPid": None, "parentSpecId": 3001,
+                 "name": "尺码", "required": False, "valueType": "STRING", "chooseMaxNum": 20, "values": []},
+            ],
+        }
+        plan = plan_required_sale_size(single, cat_rules)
+        self.assertEqual(plan["status"], "autofill")
+        self.assertEqual(plan["axis_name"], "颜色")
+        self.assertEqual(plan["axis_meta"]["parentSpecId"], 1001)
+        self.assertEqual(plan["option"]["vid"], 0)
+        self.assertEqual(plan["option"]["name"], "主图款")
+        expected_key = hashlib.md5("主图款".encode("utf-8")).hexdigest()[:8]
+        self.assertEqual(plan["option"]["skuKey"], expected_key)
+        self.assertEqual(detect_multi_size_warning({}, {**single, "title": "宠物礼服衣服"}, plan), "")
+
+        # Fallback when saleAttributeRules is empty, and SELECT-only handling.
+        fallback_plan = plan_required_sale_size(single, {"productAttributeRules": [], "saleAttributeRules": []})
+        self.assertEqual((fallback_plan["status"], fallback_plan["axis_name"], fallback_plan["option"]["name"]),
+                         ("autofill", "颜色", "主图款"))
+        select_only_rules = {
+            "productAttributeRules": [],
+            "saleAttributeRules": [{"pid": 13, "templatePid": 1, "parentSpecId": 1001, "name": "颜色",
+                                    "required": False, "valueType": "SELECT", "values": [{"vid": 1, "name": "黑"}]}],
+        }
+        self.assertEqual(plan_required_sale_size(single, select_only_rules)["status"], "blocked")
+        # Non-empty token skuKey is never treated as an empty single-SKU draft.
+        non_empty = {**single, "skuMap": {";a;": single["skuMap"][";;"]}}
+        self.assertEqual(plan_required_sale_size(non_empty, cat_rules), {"status": "ok"})
+
+        self.draft = single
+        self.rules = cat_rules
+        self.catalog = {"sizeTemplateList": []}
+        generated = {
+            "source_meta": {"shop_id": "19148391", "detail_id": "3590079062"},
+            "titles": {"zh_title": "椭圆形猫抓板", "en_title": "Oval Cat Scratcher"},
+            "sku_pricing": {"currency": "CNY", "rows": [
+                {"sku_key": ";;", "status": "priced", "original_price": 20, "multiplier": 3, "adjusted_price": 60},
+            ]},
+            "sku_quantities": {"rows": [
+                {"sku_key": ";;", "status": "identified", "quantity": 1,
+                 "image_url": "https://img.example/1.jpg", "reason": "单件"},
+            ]},
+            "sku_packaging": {"rows": [
+                {"sku_key": ";;", "length": "4", "width": "30", "height": "45", "weight": 1000,
+                 "sources": {"length": "original", "width": "original", "height": "original", "weight": "original"}},
+            ]},
+        }
+        from backend.preflight import simulate
+        from backend.writeback_repair import WritebackRepairAgent
+        receipt = {}
+        with patch.object(self.client, "_call", side_effect=self._call_stub):
+            report = simulate(
+                lambda **kw: self.client.dry_run_return("19148391", "3590079062", self.draft, generated, **kw),
+                WritebackRepairAgent(), generated,
+            )
+            self.assertEqual(report["status"], "passed", report)
+            msg = self.client.return_generated(
+                "19148391", "3590079062", self.draft, generated,
+                template_receipt=receipt, repair_patches=report["patches"],
+            )
+        self.assertIn("已自动补填颜色：主图款", msg)
+        info = self.saved_body["shopCollectItemInfo"]
+        self.assertEqual(len(info["saleAttributes"]), 1)
+        self.assertEqual(info["saleAttributes"][0]["name"], "颜色")
+        self.assertEqual(info["saleAttributes"][0]["parentSpecId"], 1001)
+        self.assertEqual(info["saleAttributes"][0]["values"], [
+            {"vid": 0, "skuKey": expected_key, "name": "主图款", "imgUrls": None, "itemNum": None}
+        ])
+        new_sku_key = f";{expected_key};"
+        self.assertEqual(list(info["skuMap"].keys()), [new_sku_key])
+        self.assertEqual(info["skuMap"][new_sku_key]["price"], 60)
+        self.assertEqual(info["skuMap"][new_sku_key]["numberOfPieces"], 1)
+        self.assertEqual(receipt.get("skuKeyMap"), {";;": new_sku_key})
 
 
 if __name__ == "__main__":
