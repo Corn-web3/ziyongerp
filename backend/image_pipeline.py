@@ -9,6 +9,7 @@ Flow:
 """
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from copy import deepcopy
+import logging
 import re
 
 from .cancellation import check_stop, current_token, stop_context
@@ -22,7 +23,7 @@ DEFAULT_SETTINGS = {
     "mode": "smart",
     "review_limit": 15,
     "edit_limit": 12,
-    "scene_limit": 2,
+    "scene_limit": 4,
     "retries": 1,
     "auto_edit": True,
     "generate_scenes": True,
@@ -32,57 +33,136 @@ _LEGACY_KEYS = {"translate_dimensions", "filter_ads"}
 _LIMITS = {"review_limit": (1, 50), "edit_limit": (0, 50), "scene_limit": (0, 5), "retries": (0, 1)}
 _LABELS = {"original": "原图通过", "edited": "去字通过", "generated": "AI 场景图"}
 _CHINESE = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]")
+_PAREN_SAMPLE = re.compile(r"（[^）]{1,40}）|\([^)]{1,40}\)")
 
 CLEAN_CHINESE_PROMPT = (
     "去除图片中所有中文汉字、中文标题、中文角标、中文促销贴纸、中文价格标签、中文尺寸单位和中文水印，"
-    "自然无缝还原被文字遮挡的背景。严禁删除或改动商品本体、图案、挂绳、配件、宠物、颜色、材质和整体构图。"
+    "如果中文位于彩色圆形/方形角标、徽章、促销贴纸或文字色块框内，必须将整个角标徽章图形连同内部文字一并彻底擦除，"
+    "自然无缝还原被文字和角标遮挡的背景。严禁删除或改动商品本体、图案、挂绳、配件、连接绳、宠物、颜色、材质和整体构图。"
     "英文文字和数字可保留，不要添加任何新文字、符号或水印。"
 )
 
-_SCENE_THEMES = (
-    "自然侧光、简洁明亮的现代客厅居家使用环境",
-    "温暖柔和的木质地板与浅色沙发室内生活场景",
-    "干净通透的自然日光窗边真实生活方式摄影环境",
-    "温馨真实的现代卧室或书房角落，背景自然虚化突出商品",
-    "柔和暖光下的北欧风真实家居空间，构图简洁高级",
+_FALLBACK_SCENES = (
+    "严格保持原图商品的摆放视角、位置与配件连接形态不变，仅将原背景替换为干净自然的浅色原木纹理表面，带柔和自然侧光投影",
+    "严格保持原图商品的摆放视角、位置与配件连接形态不变，仅将原背景替换为质感细腻的浅灰色微水泥商业静物台面，光影通透自然",
+    "严格保持原图商品的摆放视角、位置与配件连接形态不变，仅将原背景替换为温暖柔和的浅米色自然织物/哑光地面，突出商品主体",
+    "严格保持原图商品的摆放视角、位置与配件连接形态不变，仅将原背景替换为柔和自然日光下的户外浅灰石材/草地边干净地面，自然虚化背景",
+    "严格保持原图商品的摆放视角、位置与配件连接形态不变，仅将原背景替换为干净简约的柔光商业棚拍背景与真实柔和地面投影",
 )
 
+_REGION_LABELS = {
+    ("top", "left"): "左上角",
+    ("top", "center"): "顶部",
+    ("top", "right"): "右上角",
+    ("mid", "left"): "左侧",
+    ("mid", "center"): "画面中部",
+    ("mid", "right"): "右侧",
+    ("bottom", "left"): "左下角",
+    ("bottom", "center"): "底部",
+    ("bottom", "right"): "右下角",
+}
 
-def clean_chinese_prompt(ocr_info=None, feedback=""):
-    """Build an OCR-guided prompt so the image edit model knows exact Chinese overlays to remove."""
-    snippets = []
-    if isinstance(ocr_info, dict):
-        for row in ocr_info.get("rows") or ():
-            text = str(row.get("text") or "").strip() if isinstance(row, dict) else ""
-            if text and _CHINESE.search(text) and text not in snippets:
-                snippets.append(text[:30])
-            if len(snippets) >= 6:
-                break
-        if not snippets and ocr_info.get("chinese"):
-            snippets.append(str(ocr_info["chinese"])[:40])
+
+def _describe_chinese_regions(ocr_info):
+    """Map Apple Vision normalized [x1,y1,x2,y2] (0..1000) Chinese boxes to spatial labels without leaking text."""
+    if not isinstance(ocr_info, dict):
+        return []
+    regions = []
+    for row in ocr_info.get("rows") or ():
+        if not isinstance(row, dict):
+            continue
+        text = str(row.get("text") or "").strip()
+        if not text or not _CHINESE.search(text):
+            continue
+        box = row.get("box")
+        if isinstance(box, (list, tuple)) and len(box) == 4 and all(type(v) in (int, float) for v in box):
+            cx = (box[0] + box[2]) / 2.0
+            cy = (box[1] + box[3]) / 2.0
+            v = "top" if cy < 333 else ("bottom" if cy > 667 else "mid")
+            h = "left" if cx < 333 else ("right" if cx > 667 else "center")
+            label = _REGION_LABELS[(v, h)]
+            if label not in regions:
+                regions.append(label)
+        if len(regions) >= 6:
+            break
+    return regions
+
+
+def _sanitize_feedback(feedback):
+    """Strip parenthesized OCR residual text samples so garbled Chinese is never echoed into diffusion prompts."""
+    text = _PAREN_SAMPLE.sub("", str(feedback or "")).strip()
+    return text[:120]
+
+
+def _is_low_confidence_residual(ocr_info):
+    """True only when OCR reports 1-2 Chinese chars and EVERY Chinese row has explicit numeric confidence < 0.5."""
+    if not isinstance(ocr_info, dict):
+        return False
+    cn = ocr_info.get("chinese_count", 0)
+    if not (1 <= cn <= 2):
+        return False
+    cn_rows = [
+        r for r in (ocr_info.get("rows") or ())
+        if isinstance(r, dict) and _CHINESE.search(str(r.get("text") or ""))
+    ]
+    if not cn_rows:
+        return False
+    for row in cn_rows:
+        conf = row.get("confidence")
+        if type(conf) not in (int, float) or conf >= 0.5:
+            return False
+    return True
+
+
+def clean_chinese_prompt(ocr_info=None, feedback="", *, relay=False):
+    """Build a location-guided prompt without leaking raw Chinese strings into the diffusion model."""
+    regions = _describe_chinese_regions(ocr_info)
+    cn_count = int((ocr_info or {}).get("chinese_count") or 0) if isinstance(ocr_info, dict) else 0
+    if relay:
+        loc = f"（重点清理{'、'.join(regions)}）" if regions else ""
+        return (
+            f"这是一张已初步去字的图，请彻底清除画面中{loc}残留的少量模糊文字、残余笔画、中文角标与促销贴纸；"
+            "如果残留中文位于彩色圆形/方形角标、徽章或贴纸内，请将整个角标图形连同内部文字一并彻底擦除，用周围底色或自然背景无缝填平。"
+            "严格保持商品本体、图案、颜色、配件和整体构图完全不变，不要添加任何新文字、符号或水印。"
+        )
     parts = []
-    if snippets:
-        joined = "、".join(snippets)[:110]
-        parts.append(f"请重点彻底清除图片中这些中文文案：「{joined}」。")
+    if regions:
+        parts.append(f"请重点彻底清除画面{'、'.join(regions)}区域内的所有中文文字、标题、角标、促销贴纸和说明文案。")
     parts.append(CLEAN_CHINESE_PROMPT)
-    if feedback:
-        parts.append(f"特别注意上次未通过原因：{str(feedback)[:120]}，本次务必修正且绝不删改商品本体和配件。")
+    if cn_count >= 18:
+        parts.append("对于纯色块或空白区域上的密集小号中文说明段落，请整块彻底抹平为干净平滑的纯色背景，严禁留下模糊笔画、伪字乱码或文字排版痕迹。")
+    clean_fb = _sanitize_feedback(feedback)
+    if clean_fb:
+        parts.append(f"特别注意上次未通过原因：{clean_fb}，本次务必修正且绝不删改商品本体和配件。")
     return "".join(parts)
 
 
-def scene_prompt(title, index, feedback=""):
-    theme = _SCENE_THEMES[(max(1, int(index)) - 1) % len(_SCENE_THEMES)]
+def scene_prompt(title, index, feedback="", *, planned=None):
     clean_title = str(title or "").strip()[:120]
-    prompt = (
-        f"请彻底替换原始背景，将参考图中的商品自然放入全新的{theme}中，"
-        "不要保留原图的旧墙面、旧地面或纯白底背景，让新场景真实自然且与原图有明显环境变化。"
-        "严格保持参考图商品的形状、正面图案、挂绳、结构、颜色、材质、配件数量和外观完全一致，不得删减或改动商品本体。"
+    parts = []
+    has_preserve = False
+    if isinstance(planned, dict) and planned.get("scene"):
+        parts.append(str(planned["scene"]).strip() + "。")
+        if planned.get("view") == "flat_lay":
+            parts.append("严禁改变俯拍平铺视角，严禁让商品立起、悬浮或断开原有连接结构。")
+        preserve = str(planned.get("subject_preserve") or "").strip()
+        if preserve:
+            has_preserve = True
+            parts.append(f"必须完整原样保留：{preserve}，不得删减或改动。")
+    else:
+        theme = _FALLBACK_SCENES[(max(1, int(index)) - 1) % len(_FALLBACK_SCENES)]
+        parts.append(theme + "。")
+    parts.append(
+        "不要保留原图的旧墙面、旧地面或纯白底背景，让新背景真实自然且与原图有明显变化。"
+        "严格保持参考图商品的形状、正面图案、挂绳、连接绳、卡扣、结构、颜色、材质、配件数量和外观完全一致，不得删减或改动商品本体。"
         "画面中绝不能出现任何中文文字、角标、价格或水印。"
-        + (f"商品参考名称：{clean_title}。" if clean_title else "")
     )
-    if feedback:
-        prompt += f"特别注意修正上次问题：{str(feedback)[:120]}。"
-    return prompt
+    if clean_title and not has_preserve:
+        parts.append(f"商品参考名称：{clean_title}。")
+    clean_fb = _sanitize_feedback(feedback)
+    if clean_fb:
+        parts.append(f"特别注意修正上次问题：{clean_fb}。")
+    return "".join(parts)
 
 
 def validate_settings(settings):
@@ -165,8 +245,8 @@ def _sources(raw, before):
 
 
 def _sample_candidates(items, review_limit):
-    """Keep all lead product images, then evenly sample long detail/SKU lists."""
-    budget = min(len(items), max(review_limit * 2, 20))
+    """Locally scan all unique draft images (up to 60+) at 0 AI token cost so clean photos are never missed."""
+    budget = min(len(items), max(review_limit * 4, 60))
     if len(items) <= budget:
         return list(items)
     head = items[:MAIN_IMAGE_COUNT]
@@ -324,11 +404,12 @@ def _run_in_pool(items, worker, *, max_workers):
     return [(items[i], results[i]) for i in range(len(items))]
 
 
-def _attempt_edit(item, mode, prompt, title, provider, cache, vision):
+def _attempt_edit(item, mode, prompt, title, provider, cache, vision, *, source_url=None, orig_cn=0):
     """Single shared edit + download + OCR + vision final check (thread-safe, no shared state mutation)."""
     check_stop()
+    input_url = source_url or item["original"]
     try:
-        edited_url = provider.edit(item["original"], prompt, mode=mode, title=title)
+        edited_url = provider.edit(input_url, prompt, mode=mode, title=title)
     except ImageProviderError as exc:
         return {"ok": False, "reason": str(exc), "retryable": False, "provider_error": True}
     check_stop()
@@ -338,23 +419,61 @@ def _attempt_edit(item, mode, prompt, title, provider, cache, vision):
         ocr = cache.get_ocr(edited_url)
     except ValueError as exc:
         return {"ok": False, "url": edited_url, "reason": f"生成图无法读取：{exc}", "retryable": True}
-    if edited_url == item["original"] or edited_fp == item.get("source_fingerprint"):
+    input_fp = cache.get_fingerprint(input_url) if source_url else item.get("source_fingerprint")
+    if (edited_url == item["original"] or edited_url == input_url
+            or edited_fp == item.get("source_fingerprint") or (input_fp and edited_fp == input_fp)):
         return {"ok": False, "url": edited_url, "reason": "生成图与原图相同，未完成处理。", "retryable": True}
-    if ocr["chinese_count"] > 0:
+    edited_cn = ocr["chinese_count"]
+    if edited_cn > 0:
         sample = ocr["chinese"][:16]
-        return {"ok": False, "url": edited_url, "reason": f"去字后仍检出残留中文（{sample}）。", "retryable": True}
+        if vision is not None and _is_low_confidence_residual(ocr):
+            try:
+                check = vision.verify_edited(cache.get_bytes(item["original"]), edited_bytes, title, mode=mode)
+            except ImageVisionError:
+                check = None
+            if check is not None:
+                if check["passed"]:
+                    category = "detail" if (mode == "clean" and item.get("category") == "detail") else check["category"]
+                    return {
+                        "ok": True,
+                        "url": edited_url,
+                        "fp": edited_fp,
+                        "category": category,
+                        "score": check["score"],
+                        "reason": check["reason"],
+                    }
+                out = {
+                    "ok": False,
+                    "url": edited_url,
+                    "reason": check["reason"] or f"去字后仍检出残留中文（{sample}）。",
+                    "retryable": True,
+                }
+                if mode == "clean" and check["faithful"] and check["has_chinese"]:
+                    out["relay_url"] = edited_url
+                    out["relay_ocr"] = ocr
+                return out
+        out = {"ok": False, "url": edited_url, "reason": f"去字后仍检出残留中文（{sample}）。", "retryable": True}
+        if mode == "clean" and orig_cn > 0 and edited_cn < orig_cn and edited_cn <= 10:
+            out["relay_url"] = edited_url
+            out["relay_ocr"] = ocr
+        return out
     if vision is not None:
         try:
             check = vision.verify_edited(cache.get_bytes(item["original"]), edited_bytes, title, mode=mode)
         except ImageVisionError as exc:
             return {"ok": False, "url": edited_url, "reason": str(exc), "retryable": True}
         if not check["passed"]:
-            return {"ok": False, "url": edited_url, "reason": check["reason"] or "未通过视觉终检。", "retryable": True}
+            out = {"ok": False, "url": edited_url, "reason": check["reason"] or "未通过视觉终检。", "retryable": True}
+            if mode == "clean" and check["faithful"] and check["has_chinese"]:
+                out["relay_url"] = edited_url
+                out["relay_ocr"] = ocr
+            return out
+        category = "detail" if (mode == "clean" and item.get("category") == "detail") else check["category"]
         return {
             "ok": True,
             "url": edited_url,
             "fp": edited_fp,
-            "category": check["category"],
+            "category": category,
             "score": check["score"],
             "reason": check["reason"],
         }
@@ -395,26 +514,50 @@ def _apply_edit_result(item, out, mode, approved_items, *, automatic=True):
 
 
 def _edit_one(item, mode, title, provider, cache, vision, approved_items, *,
-              ocr_info=None, retries=1, scene_index=1, automatic=True):
+              ocr_info=None, retries=1, scene_index=1, planned_scene=None, automatic=True):
     last_reason = "图像编辑未通过终检。"
     feedback = ""
+    relay_url = None
+    relay_ocr = None
+    orig_cn = int((ocr_info or {}).get("chinese_count") or 0) if isinstance(ocr_info, dict) else 0
     attempts = 1 + max(0, int(retries))
     for _ in range(attempts):
-        prompt = (
-            scene_prompt(title, scene_index, feedback=feedback)
-            if mode == "scene"
-            else clean_chinese_prompt(ocr_info, feedback=feedback)
-        )
-        out = _attempt_edit(item, mode, prompt, title, provider, cache, vision)
+        if mode == "scene":
+            prompt = scene_prompt(title, scene_index, feedback=feedback, planned=planned_scene)
+            src_url = None
+            cur_cn = 0
+        elif relay_url:
+            prompt = clean_chinese_prompt(relay_ocr, relay=True)
+            src_url = relay_url
+            cur_cn = int((relay_ocr or {}).get("chinese_count") or 0)
+        else:
+            prompt = clean_chinese_prompt(ocr_info, feedback=feedback)
+            src_url = None
+            cur_cn = orig_cn
+        out = _attempt_edit(item, mode, prompt, title, provider, cache, vision, source_url=src_url, orig_cn=cur_cn)
         ok, reason = _apply_edit_result(item, out, mode, approved_items, automatic=automatic)
         if ok:
             return True, reason
         last_reason = reason
         if not out.get("retryable"):
             break
+        relay_url = out.get("relay_url") if mode == "clean" else None
+        relay_ocr = out.get("relay_ocr") if relay_url else None
         feedback = reason
     _reject(item, last_reason)
     return False, last_reason
+
+
+def _plan_scenes_for_ref(vision, cache, ref, title, category, count):
+    """Ask the vision model to inspect the reference photo and output perspective-locked scene briefs."""
+    planner = getattr(vision, "plan_scenes", None)
+    if not callable(planner):
+        return None
+    try:
+        return planner(cache.get_bytes(ref["url"]), title, category=category, count=count)
+    except (ImageVisionError, ValueError) as exc:
+        logging.warning("Scene planning fell back to default surfaces: %s", exc)
+        return None
 
 
 def _reusable(old, source_fp, cache):
@@ -487,7 +630,7 @@ def _batch(raw, before, settings, provider, vision, title, previous, cache):
             _reject(item, "非商品图（发货须知、证书、招商或密集文字表）。")
             continue
 
-        if ocr["chinese_count"] == 0:
+        if ocr["chinese_count"] == 0 or (vision is not None and _is_low_confidence_residual(ocr)):
             pool_a.append(item)
         else:
             pool_b_raw.append(item)
@@ -540,25 +683,30 @@ def _batch(raw, before, settings, provider, vision, title, previous, cache):
                 approved_items.append(item)
 
     # Phase 3: On-demand AI Chinese removal on Pool B.
-    # Strategy: try fresh high-score candidates FIRST across waves; only spend retries if still < 5!
+    # Strategy: prioritize lightly-labeled / easiest-to-clean originals FIRST across waves;
+    # only spend retries (relay-cleaning when pass 1 removed most text) if still < 5!
     if len(approved_items) < MAIN_IMAGE_COUNT and settings["auto_edit"] and settings["edit_limit"] > 0 and (pool_b_raw or pool_b_screened):
         role_rank = {"主图": 0, "详情图": 1, "款式图": 2, "SKU图": 3}
-        pool_b_raw.sort(key=lambda it: (
-            role_rank.get(it["role"], 4),
-            ocr_by_id.get(it["id"], {}).get("chinese_count", 0),
-            ocr_by_id.get(it["id"], {}).get("line_count", 0),
-        ))
+
+        def _cn_difficulty(it):
+            info = ocr_by_id.get(it["id"], {})
+            cn = info.get("chinese_count", 0)
+            lines = info.get("line_count", 0)
+            bucket = 0 if cn <= 6 else (1 if cn <= 20 else 2)
+            return (bucket, cn, lines, role_rank.get(it["role"], 4))
+
+        pool_b_raw.sort(key=_cn_difficulty)
 
         def rank_candidate(it):
             cn = ocr_by_id.get(it["id"], {}).get("chinese_count", 0)
-            # Prefer high visual score and cleaner overlays; don't bury 85-pt scenes under 82-pt dense posters.
-            effective = it.get("score", 0) - min(12, cn // 3)
-            return (-effective, it.get("category") != "product", cn)
+            # Strongly favor cleaner/lightly-labeled images over dense 40-char posters.
+            effective = it.get("score", 0) - min(25, cn // 2)
+            return (-effective, cn, it.get("category") != "product")
 
         raw_pos = 0
         ready_queue = list(pool_b_screened)
         ready_queue.sort(key=rank_candidate)
-        retry_queue = []  # (item, last_reason) for optional second attempt with corrective feedback
+        retry_queue = []  # (item, last_reason, relay_url, relay_ocr) for second attempt
 
         def refill_ready(min_ready=1):
             nonlocal raw_pos, review_budget
@@ -607,8 +755,10 @@ def _batch(raw, before, settings, provider, vision, title, previous, cache):
             wave = [ready_queue.pop(0) for _ in range(wave_size)]
 
             def run_fresh(item):
-                prompt = clean_chinese_prompt(ocr_by_id.get(item["id"]))
-                return _attempt_edit(item, "clean", prompt, title, provider, cache, vision)
+                ocr_info = ocr_by_id.get(item["id"])
+                prompt = clean_chinese_prompt(ocr_info)
+                orig_cn = int((ocr_info or {}).get("chinese_count") or 0)
+                return _attempt_edit(item, "clean", prompt, title, provider, cache, vision, orig_cn=orig_cn)
 
             for item, out in _run_in_pool(wave, run_fresh, max_workers=wave_size):
                 if out.get("provider_error"):
@@ -620,13 +770,14 @@ def _batch(raw, before, settings, provider, vision, title, previous, cache):
                 if ok:
                     approved_items.append(item)
                 elif out.get("retryable"):
-                    retry_queue.append((item, reason))
+                    retry_queue.append((item, reason, out.get("relay_url"), out.get("relay_ocr")))
 
-        # Pass 3B: If STILL < 5 and edit_limit allows and retries > 0, retry failed items with feedback.
+        # Pass 3B: If STILL < 5 and edit_limit allows and retries > 0, relay-clean or retry with feedback.
         if (len(approved_items) < MAIN_IMAGE_COUNT and settings["retries"] > 0
                 and stats["edited"] < settings["edit_limit"] and provider_failures < max_provider_failures
                 and retry_queue):
-            retry_queue.sort(key=lambda pair: rank_candidate(pair[0]))
+            # Prefer relay-eligible items (already mostly clean!) first, then by candidate rank.
+            retry_queue.sort(key=lambda entry: (entry[2] is None, rank_candidate(entry[0])))
             r_idx = 0
             while (len(approved_items) < MAIN_IMAGE_COUNT and stats["edited"] < settings["edit_limit"]
                    and provider_failures < max_provider_failures and r_idx < len(retry_queue)):
@@ -634,15 +785,25 @@ def _batch(raw, before, settings, provider, vision, title, previous, cache):
                 needed = MAIN_IMAGE_COUNT - len(approved_items)
                 remaining_edits = settings["edit_limit"] - stats["edited"]
                 wave_size = min(needed, edit_workers, remaining_edits, len(retry_queue) - r_idx)
-                wave_pairs = retry_queue[r_idx:r_idx + wave_size]
+                wave_entries = retry_queue[r_idx:r_idx + wave_size]
                 r_idx += wave_size
 
-                def run_retry(pair):
-                    item, prev_reason = pair
-                    prompt = clean_chinese_prompt(ocr_by_id.get(item["id"]), feedback=prev_reason)
-                    return _attempt_edit(item, "clean", prompt, title, provider, cache, vision)
+                def run_retry(entry):
+                    item, prev_reason, relay_url, relay_ocr = entry
+                    if relay_url:
+                        prompt = clean_chinese_prompt(relay_ocr, relay=True)
+                        cur_cn = int((relay_ocr or {}).get("chinese_count") or 0)
+                        return _attempt_edit(
+                            item, "clean", prompt, title, provider, cache, vision,
+                            source_url=relay_url, orig_cn=cur_cn,
+                        )
+                    ocr_info = ocr_by_id.get(item["id"])
+                    prompt = clean_chinese_prompt(ocr_info, feedback=prev_reason)
+                    orig_cn = int((ocr_info or {}).get("chinese_count") or 0)
+                    return _attempt_edit(item, "clean", prompt, title, provider, cache, vision, orig_cn=orig_cn)
 
-                for (item, _), out in _run_in_pool(wave_pairs, run_retry, max_workers=wave_size):
+                for entry, out in _run_in_pool(wave_entries, run_retry, max_workers=wave_size):
+                    item = entry[0]
                     if out.get("provider_error"):
                         provider_failures += 1
                         _reject(item, out["reason"])
@@ -652,23 +813,44 @@ def _batch(raw, before, settings, provider, vision, title, previous, cache):
                     if ok:
                         approved_items.append(item)
 
-    # Phase 4: On-demand AI scene generation using FULL scene_limit budget + rotating real references!
+    # Phase 4: Last-resort AI scene generation ONLY when originals + Chinese removal still < 5.
     if len(approved_items) < MAIN_IMAGE_COUNT and settings["generate_scenes"] and settings["scene_limit"] > 0:
         refs = [i for i in approved_items if not i["generated"] and i["category"] in ("product", "scene")]
-        refs.sort(key=lambda i: (i["category"] != "product", -i.get("score", 0)))
+        refs.sort(key=lambda i: (i["category"] != "product", i["url"] != i["original"], -i.get("score", 0)))
         if refs:
+            category = str(before.get("categoryName") or before.get("category") or "")[:120]
+            scene_plans = {}
+            ref_cursors = {}
             for offset in range(settings["scene_limit"]):
                 check_stop()
                 if len(approved_items) >= MAIN_IMAGE_COUNT:
                     break
                 ref = refs[offset % len(refs)]
+                ref_id = ref["id"]
+                if ref_id not in scene_plans:
+                    # Plan enough distinct perspective-locked scenes for this reference photo once.
+                    per_ref = max(1, (settings["scene_limit"] + len(refs) - 1) // len(refs))
+                    scene_plans[ref_id] = _plan_scenes_for_ref(
+                        vision, cache, ref, title, category, count=min(5, max(per_ref, 2)),
+                    )
+                    ref_cursors[ref_id] = 0
+                planned_scene = None
+                ref_plan = scene_plans[ref_id]
+                if ref_plan and ref_plan.get("scenes"):
+                    idx = ref_cursors[ref_id]
+                    ref_cursors[ref_id] = idx + 1
+                    planned_scene = {
+                        "view": ref_plan["view"],
+                        "subject_preserve": ref_plan["subject_preserve"],
+                        "scene": ref_plan["scenes"][idx % len(ref_plan["scenes"])],
+                    }
                 scene_item = _new_item(items, ref["url"], "场景图", scene=True)
                 scene_item["source_fingerprint"] = ref["fingerprint"]
                 scene_item["reference_fingerprint"] = ref["fingerprint"]
                 stats["generated"] += 1
                 ok, _ = _edit_one(
                     scene_item, "scene", title, provider, cache, vision, approved_items,
-                    retries=settings["retries"], scene_index=offset + 1,
+                    retries=settings["retries"], scene_index=offset + 1, planned_scene=planned_scene,
                 )
                 items.append(scene_item)
                 if ok:
@@ -679,7 +861,7 @@ def _batch(raw, before, settings, provider, vision, title, previous, cache):
     return plan
 
 
-def _single(plan, action, settings, provider, vision, title, cache):
+def _single(plan, action, settings, provider, vision, title, cache, *, category=""):
     name, uid = action.get("action"), action.get("id")
     items, selected = plan["items"], plan["selected"]
     old = next((item for item in items if item["id"] == uid), None)
@@ -703,7 +885,7 @@ def _single(plan, action, settings, provider, vision, title, cache):
         new["source_fingerprint"] = fp
         if _duplicate_of(new, approved_items, fp):
             _reject(new, "与已入选主图画面重复。")
-        elif ocr["chinese_count"] == 0:
+        elif ocr["chinese_count"] == 0 or (vision is not None and _is_low_confidence_residual(ocr)):
             if vision is not None:
                 res = vision.screen_source(cache.get_bytes(url), title)
                 if not res["usable"]:
@@ -736,17 +918,25 @@ def _single(plan, action, settings, provider, vision, title, cache):
                 and i.get("category") in ("product", "scene")]
         if not refs:
             raise ValueError("缺少合格实拍主图作为参考，暂时无法生成场景图。")
-        refs.sort(key=lambda i: (i["category"] != "product", -i.get("score", 0)))
+        refs.sort(key=lambda i: (i["category"] != "product", i["url"] != i["original"], -i.get("score", 0)))
         gen_index = plan["stats"].get("generated", 0) + 1
         plan["stats"]["generated"] = gen_index
         ref = refs[(gen_index - 1) % len(refs)]
+        ref_plan = _plan_scenes_for_ref(vision, cache, ref, title, category, count=min(5, max(3, gen_index)))
+        planned_scene = None
+        if ref_plan and ref_plan.get("scenes"):
+            planned_scene = {
+                "view": ref_plan["view"],
+                "subject_preserve": ref_plan["subject_preserve"],
+                "scene": ref_plan["scenes"][(gen_index - 1) % len(ref_plan["scenes"])],
+            }
         new = _new_item(items, ref["url"], "场景图", scene=True)
         if old:
             new["id"] = old["id"]
         new["source_fingerprint"] = ref["fingerprint"]
         new["reference_fingerprint"] = ref["fingerprint"]
         _edit_one(new, "scene", title, provider, cache, vision, approved_items,
-                  retries=settings["retries"], scene_index=gen_index, automatic=False)
+                  retries=settings["retries"], scene_index=gen_index, planned_scene=planned_scene, automatic=False)
     else:
         if not old or old.get("generated") or name not in ("review", "edit"):
             raise ValueError("请选择可操作的商品原图。")
@@ -813,6 +1003,7 @@ def process_images(raw, before, settings, provider, *, vision=None, action=None,
         plan = reviewable_plan(deepcopy(raw["image_plan"]))
         _selected(plan)
         plan["stats"] = {"reviewed": 0, "edited": 0, "generated": 0, "rejected": 0, **_mapping(plan.get("stats"))}
-        _single(plan, action, settings, provider, vision, title, cache)
+        category = str(before.get("categoryName") or before.get("category") or "")[:120]
+        _single(plan, action, settings, provider, vision, title, cache, category=category)
         plan["stats"]["rejected"] = sum(i.get("status") == "rejected" for i in plan["items"])
     return {**raw, "image_plan": plan}
