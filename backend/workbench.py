@@ -29,8 +29,8 @@ from .writeback_repair import apply_pre_sku_patches
 from .results import (_original_url, _sku_names, generation_preview, matches_product, populated_native_chart, preview_result,
                       required_chart_error, verify_result)
 from .sale_attributes import apply_autofilled_size_to_draft, public_autofill_notice
-from .sku_return import (applied_price_record, apply_sku_reports, input_price_bases, pricing_input,
-                         reusable_price_bases, with_quantity_repairs)
+from .sku_return import (applied_price_record, apply_sku_reports, input_price_bases, normalize_sku_pricing,
+                         pricing_input, reusable_price_bases, with_quantity_repairs)
 from .storage import encode, now
 from .template_editor import category_path, open_template_editor
 
@@ -816,7 +816,7 @@ class Workbench:
         try:
             with self._gen_lock:
                 row = self.store.claim_image_action(uid, self.scope, body["generation_id"], job)
-                batch = self._batch if action["action"] != "select" else None
+                batch = self._batch if action["action"] not in ("select", "adopt") else None
                 if batch:
                     self._coze_jobs.add(job)
         except ValueError as exc:
@@ -1539,6 +1539,7 @@ class Workbench:
                 if isinstance(raw, dict) and "image_plan" in raw:
                     # Only a local review can authorize a new image selection.
                     raw = {key: value for key, value in raw.items() if key != "image_plan"}
+                raw = normalize_sku_pricing(raw)
             if not row["manual_receipt"] and matches_product(raw, before, shop, draft):
                 original = raw
                 rules = (payload or {}).get("rules") or {}

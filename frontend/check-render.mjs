@@ -204,7 +204,7 @@ try {
   const { ImageSettingsProvider, SettingsForm } = await vite.ssrLoadModule('/src/ImageSettings.jsx')
   const { default: ImageManager } = await vite.ssrLoadModule('/src/ImageManager.jsx')
   const { ImageViewer } = await vite.ssrLoadModule('/src/ResultGallery.jsx')
-  const { imageGroups, imageLock, importPayload, moveImage, hasReference, imageFeedback } = await vite.ssrLoadModule('/src/imagePlan.js')
+  const { canAdopt, imageGroups, imageLock, importPayload, moveImage, hasReference, imageFeedback } = await vite.ssrLoadModule('/src/imagePlan.js')
   const smart = { ready: true, settings: {
     mode: 'smart', review_limit: 15, edit_limit: 8, scene_limit: 2, retries: 1, auto_edit: true,
     translate_dimensions: true, generate_scenes: true, filter_ads: true, deduplicate: true,
@@ -232,11 +232,35 @@ try {
     children: createElement(ImageManager, { plan, product: sample, ...overrides }, '旧版数据'),
   })
   assert.match(gallery(smart), /添加图片链接.*生成场景图.*还缺 4 张.*查看对比/s)
-  assert.match(gallery(smart), /设为首图.*备用图片.*加入主图.*未采用.*文字边界不清.*工厂宣传图.*未处理/s)
+  assert.match(gallery(smart), /设为首图.*备用图片.*加入主图.*未采用.*直接加入主图.*文字边界不清.*工厂宣传图.*未处理.*直接加入主图/s)
   assert.doesNotMatch(gallery(smart), /人工复核|待复核|人工确认|对照审核场景图/)
   assert.match(gallery(smart), /AI 去中文/)
   assert.match(gallery(smart, { draft: ['2', '1'] }), /保存选图.*AI 场景图.*去字通过/s)
-  assert.doesNotMatch(gallery(unready), /仅重新处理图片|添加图片链接|AI 去中文|替换主图/)
+  assert.doesNotMatch(gallery(unready), /仅重新处理图片|添加图片链接|AI 去中文|替换主图|直接加入主图/)
+  // Full 5/5 main selection hides direct-add buttons on rejected/pending cards.
+  const fiveCards = [
+    ...Array.from({ length: 5 }, (_, i) => ({ ...photo, id: String(i + 1), url: `https://example.org/m${i}.jpg` })),
+    { ...photo, id: '6', status: 'rejected', kind: '已淘汰', reason: '残留水印' },
+    { ...photo, id: '7', status: 'pending', kind: '未审核' },
+  ]
+  const fullPlan = { items: fiveCards, selected: ['1', '2', '3', '4', '5'], stats: { reviewed: 6 } }
+  assert.doesNotMatch(gallery(smart, { plan: fullPlan }), /直接加入主图/)
+  // Manually adopted card renders in main gallery without fake score and passes imageGroups.
+  const adoptedCard = {
+    id: '8', url: 'https://example.org/orig8.jpg', original: 'https://example.org/orig8.jpg',
+    status: 'approved', verified: true, kind: '直接选用', category: 'detail',
+    score: 0, automatic: false, manual_adopted: true, reason: '已手动直接加入主图。',
+  }
+  assert.equal(imageGroups({ items: [adoptedCard] }, ['8']).main.length, 1)
+  assert.equal(imageGroups({ items: [{ ...adoptedCard, manual_adopted: false }] }, ['8']).main.length, 0)
+  assert.equal(canAdopt({ id: 'r1', status: 'rejected', original: 'https://example.org/o.jpg', generated: false }), true)
+  assert.equal(canAdopt({ id: 'r2', status: 'pending', original: 'https://example.org/o.jpg', generated: false }), true)
+  assert.equal(canAdopt({ id: 'r3', status: 'rejected', original: 'https://example.org/o.jpg', generated: true, failed_candidate: 'https://example.org/s.jpg' }), true)
+  assert.equal(canAdopt({ id: 'r4', status: 'rejected', original: 'https://example.org/o.jpg', generated: true }), false)
+  assert.match(imageFeedback({ items: [photo, adoptedCard], selected: ['1', '8'] }, 'adopt', '8'), /直接选用，当前为第 2 张主图/)
+  const adoptedMarkup = gallery(smart, { plan: { items: [adoptedCard], selected: ['8'] } })
+  assert.match(adoptedMarkup, /直接选用/)
+  assert.doesNotMatch(adoptedMarkup, /0 分/)
   assert.match(gallery(smart, { plan: null }), /仅重新处理图片.*旧版数据/s)
   assert.match(gallery(unready, { plan: null }), /历史原图结果.*测试用未配置.*旧版数据/s)
   assert.doesNotMatch(gallery(smart, { product: { ...sample, writeback: { status: 'success' } } }), /人工确认|替换主图/)

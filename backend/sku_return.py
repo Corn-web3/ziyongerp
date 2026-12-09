@@ -41,8 +41,45 @@ def input_price_bases(payload, before):
             and _number(sent[key]["price"]) != _number(sku.get("price"))}
 
 
+def _expected_price(base, multiplier):
+    with localcontext() as ctx:
+        ctx.prec = 60
+        return (base * multiplier).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+
+
+def _format_price(amount):
+    return int(amount) if amount == amount.to_integral_value() else float(amount)
+
+
+def normalize_sku_pricing(result):
+    """Upgrade exact legacy 2x rows (>30 CNY) from older Coze workflows to the current 3x tier."""
+    if not isinstance(result, dict) or not isinstance(result.get("sku_pricing"), dict):
+        return result
+    report = result["sku_pricing"]
+    if str(report.get("currency") or "").strip().upper() != "CNY" or not isinstance(report.get("rows"), list):
+        return result
+    changed = False
+    rows = []
+    for row in report["rows"]:
+        if (isinstance(row, dict) and row.get("status") == "priced"
+                and type(row.get("multiplier")) is int and row["multiplier"] == 2):
+            base = _number(row.get("original_price"))
+            adjusted = _number(row.get("adjusted_price"))
+            if (base is not None and 30 < base <= 2**53 and adjusted is not None
+                    and adjusted == _expected_price(base, 2)):
+                expected = _expected_price(base, 3)
+                if expected * 100 <= 2**53 - 1:
+                    row = {**row, "multiplier": 3, "adjusted_price": _format_price(expected)}
+                    changed = True
+        rows.append(row)
+    if not changed:
+        return result
+    return {**result, "sku_pricing": {**report, "rows": rows}}
+
+
 def applied_price_record(before, result, *, sku_key_map=None):
     """The save adapter has already validated the entire price report."""
+    result = normalize_sku_pricing(result)
     report = result.get("sku_pricing")
     if report is None:
         return None
@@ -82,16 +119,18 @@ def _price(row, basis, original, current, label):
     if (row.get("status") != "priced" or base is None or not 0 <= base <= 2**53
             or _number(row.get("original_price")) != base or adjusted is None):
         raise ValueError(f"SKU {label} 的核价或原供货价与生成时的草稿不匹配。")
-    multiplier = 4 if base < 10 else 3 if base <= 30 else 2
-    with localcontext() as ctx:
-        ctx.prec = 60
-        expected = (base * multiplier).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
-    if (type(row.get("multiplier")) is not int or row["multiplier"] != multiplier
-            or adjusted != expected or adjusted * 100 > 2**53 - 1):
+    multiplier = 4 if base < 10 else 3
+    expected = _expected_price(base, multiplier)
+    if expected * 100 > 2**53 - 1:
         raise ValueError(f"SKU {label} 返回的倍率或核算价与原供货价不一致。")
-    if _number(current.get("price")) not in (_number(original.get("price")), adjusted):
+    valid_current = type(row.get("multiplier")) is int and row["multiplier"] == multiplier and adjusted == expected
+    valid_legacy_two = (base > 30 and type(row.get("multiplier")) is int and row["multiplier"] == 2
+                        and adjusted == _expected_price(base, 2))
+    if not (valid_current or valid_legacy_two):
+        raise ValueError(f"SKU {label} 返回的倍率或核算价与原供货价不一致。")
+    if _number(current.get("price")) not in (_number(original.get("price")), expected):
         raise ValueError(f"SKU {label} 的妙手供货价已修改，请重新生成。")
-    return int(adjusted) if adjusted == adjusted.to_integral_value() else float(adjusted)
+    return _format_price(expected)
 
 
 def sku_repair_targets(draft, result, *, include_units):

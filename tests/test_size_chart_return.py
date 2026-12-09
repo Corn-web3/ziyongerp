@@ -336,3 +336,38 @@ class NativePetChartMappingTests(unittest.TestCase):
         self.definition["sizeSpecMeta"]["groupList"].append({"id": 301, "name": "US"})
         with self.assertRaisesRegex(ValueError, "地区"):
             self.mapped()
+
+    def test_size_key_matches_bracket_and_space_annotated_sizes_without_false_matches(self):
+        from backend.size_chart_return import _size_key
+        for raw, expected in (
+            ("S 码【45*35cm】建议8斤内", "S"),
+            ("M码【60㎝*45㎝】15斤内", "M"),
+            ("L 码（70*55cm）30斤内", "L"),
+            ("XL 码[80*60cm]", "XL"),
+            ("XS mini小号3斤内", "XS"),
+            ("S 小小号4斤内", "S"),
+            ("M 小号25斤内【60*50*23㎝】", "M"),
+            ("L 中号35斤内【75*60*25㎝】", "L"),
+            ("XL 大号55斤内【90*70*28㎝】", "XL"),
+            ("S/M (5-10斤)", "S/M"),
+            ("S - M", "S - M"),
+            ("SMALL", "SMALL"),
+            ("MINI", "MINI"),
+            ("MINT GREEN", "MINT GREEN"),
+            ("S1", "S1"),
+        ):
+            with self.subTest(raw=raw):
+                self.assertEqual(_size_key(raw), expected)
+
+        # End-to-end mapping with real bracketed & spaced pet-bed size labels.
+        labels = [
+            "S 码【45*35cm】建议8斤内",
+            "M 码【55*40cm】建议15斤内",
+            "L 码【65*50cm】建议30斤内",
+            "XL 码【80*60cm】建议60斤内",
+        ]
+        self.draft["saleAttributes"][0]["values"] = [{"name": label, "skuKey": s} for label, s in zip(labels, self.sizes)]
+        for row in self.rows:
+            row["cells"].append({"field": "净重", "g": 800, "basis": "estimated", "reason": "按商品结构估算"})
+        chart = self.mapped()
+        self.assertEqual([item["sizeName"] for item in chart["sizeItems"]], labels)

@@ -32,7 +32,7 @@ test("the eight observed shop SKUs use their own original supply prices", async 
 test("tier boundaries precede half-up rounding to fen and invalid prices produce no suggestion", async () => {
   const cases = [
     [0, 4, 0], [7.5, 4, 30], ["9.99", 4, 39.96], [10, 3, 30], [29.99, 3, 89.97],
-    [30, 3, 90], [30.01, 2, 60.02], ["10.005", 3, 30.02],
+    [30, 3, 90], [30.01, 3, 90.03], ["10.005", 3, 30.02],
     [null, null, null], ["", null, null], [-1, null, null], ["NaN", null, null],
   ];
   const draft = { skuMap: Object.fromEntries(cases.map(([price], i) => [";key" + i + ";", { price }])) };

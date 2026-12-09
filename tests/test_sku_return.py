@@ -7,7 +7,7 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 from backend.miaoshou import Miaoshou, MiaoshouError, MiaoshouWriteUncertain, SAVE
-from backend.sku_return import pricing_input, reusable_price_bases
+from backend.sku_return import applied_price_record, normalize_sku_pricing, pricing_input, reusable_price_bases
 from backend.storage import Store
 from backend.workbench import RequestError, Workbench
 
@@ -205,7 +205,7 @@ class SkuReturnTests(unittest.TestCase):
             rows = []
             for key, sku in payload["detail"]["skuMap"].items():
                 base = sku["price"]
-                multiplier = 4 if base < 10 else 3 if base <= 30 else 2
+                multiplier = 4 if base < 10 else 3
                 rows.append({"sku_key": key, "original_price": base, "adjusted_price": base * multiplier,
                              "multiplier": multiplier, "status": "priced"})
             return {"sku_pricing": {"currency": "CNY", "rows": rows}}
@@ -239,7 +239,7 @@ class SkuReturnTests(unittest.TestCase):
         self.assertEqual(snapshot["skuMap"]["keep"]["price"], 51)
         self.assertEqual(app.writeback(uid, {"generation_id": second["generation_id"]})["writeback"]["status"], "success")
         self.assertEqual({k: v["price"] for k, v in self.current["skuMap"].items()},
-                         {"keep": 51, "manual": 66, "replace": 102, "new": 28})
+                         {"keep": 51, "manual": 66, "replace": 153, "new": 28})
 
     def test_failed_and_unknown_save_never_establish_a_price_baseline(self):
         app, uid = self.pricing_workbench()
@@ -253,4 +253,30 @@ class SkuReturnTests(unittest.TestCase):
         self.current["skuMap"]["keep"]["price"] = 51
         second = app.resolve(uid, {"resolution": "regenerate"})
         updated = next(r for r in second["raw_result"]["sku_pricing"]["rows"] if r["sku_key"] == "keep")
-        self.assertEqual((updated["original_price"], updated["adjusted_price"]), (51, 102))
+        self.assertEqual((updated["original_price"], updated["adjusted_price"]), (51, 153))
+
+    def test_above_thirty_uses_threefold_and_upgrades_exact_legacy_twofold_coze_rows(self):
+        self.before["skuMap"][";a;"]["price"] = self.current["skuMap"][";a;"]["price"] = "30.01"
+        self.result["sku_pricing"]["rows"][1].update(original_price="30.01", multiplier=3, adjusted_price=90.03)
+        saved = self.save(self.result)
+        self.assertEqual(saved["skuMap"][";a;"]["price"], 90.03)
+
+        # Un-republished Coze workflow returning exact legacy 2x (>30 CNY) upgrades cleanly to 3x.
+        legacy = deepcopy(self.result)
+        legacy["sku_pricing"]["rows"][1].update(original_price="30.01", multiplier=2, adjusted_price=60.02)
+        normalized = normalize_sku_pricing(legacy)
+        self.assertEqual((normalized["sku_pricing"]["rows"][1]["multiplier"],
+                          normalized["sku_pricing"]["rows"][1]["adjusted_price"]), (3, 90.03))
+        saved_legacy = self.save(legacy)
+        self.assertEqual(saved_legacy["skuMap"][";a;"]["price"], 90.03)
+        applied = applied_price_record(self.before, legacy)
+        self.assertEqual(applied["rows"][";a;"]["saved_price"], 90.03)
+
+        # Malformed 2x price (>30 with wrong math) or 2x at <=30 is still rejected.
+        bad_math = deepcopy(legacy)
+        bad_math["sku_pricing"]["rows"][1]["adjusted_price"] = 60.01
+        self.assert_rejected(bad_math)
+        self.before["skuMap"][";a;"]["price"] = self.current["skuMap"][";a;"]["price"] = 30
+        bad_tier = deepcopy(self.result)
+        bad_tier["sku_pricing"]["rows"][1].update(original_price=30, multiplier=2, adjusted_price=60)
+        self.assert_rejected(bad_tier)

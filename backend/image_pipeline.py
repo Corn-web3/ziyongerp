@@ -31,7 +31,7 @@ DEFAULT_SETTINGS = {
 }
 _LEGACY_KEYS = {"translate_dimensions", "filter_ads"}
 _LIMITS = {"review_limit": (1, 50), "edit_limit": (0, 50), "scene_limit": (0, 5), "retries": (0, 1)}
-_LABELS = {"original": "原图通过", "edited": "去字通过", "generated": "AI 场景图"}
+_LABELS = {"original": "原图通过", "edited": "去字通过", "generated": "AI 场景图", "adopted": "直接选用"}
 _CHINESE = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]")
 _PAREN_SAMPLE = re.compile(r"（[^）]{1,40}）|\([^)]{1,40}\)")
 
@@ -202,12 +202,14 @@ def _new_item(items, source, role, *, scene=False):
 
 
 def _reject(item, reason):
+    item.pop("manual_adopted", None)
     item.update(status="rejected", kind="已淘汰", reason=str(reason or "未通过自动审核。")[:400],
                 verified=False, can_approve=False)
 
 
 def _approve(item, *, url, kind_key, category, score, reason, fingerprint, automatic=True):
     item.pop("failed_candidate", None)
+    item.pop("manual_adopted", None)
     item.update(
         status="approved",
         kind=_LABELS[kind_key],
@@ -222,6 +224,27 @@ def _approve(item, *, url, kind_key, category, score, reason, fingerprint, autom
     )
     if kind_key == "generated":
         item["auto_verified"] = True
+
+
+def _adopt(item, *, url, category, fingerprint):
+    item.pop("failed_candidate", None)
+    item.pop("auto_verified", None)
+    item.pop("manual", None)
+    item.update(
+        status="approved",
+        kind=_LABELS["adopted"],
+        url=url,
+        category="scene" if item.get("generated") else (
+            category if category in ("product", "scene", "detail") else "product"
+        ),
+        score=0,
+        reason="已手动直接加入主图。",
+        verified=True,
+        can_approve=False,
+        fingerprint=fingerprint,
+        automatic=False,
+        manual_adopted=True,
+    )
 
 
 def _sources(raw, before):
@@ -284,7 +307,7 @@ def _duplicate_of(item, approved_items, fp):
 
 
 def _is_valid_approved(item):
-    return (
+    if not (
         isinstance(item, dict)
         and item.get("status") == "approved"
         and item.get("verified") is True
@@ -294,8 +317,13 @@ def _is_valid_approved(item):
         and bool(_original_url(item.get("url")))
         and bool(_original_url(item.get("original")))
         and bool(item.get("fingerprint"))
-        and (not item.get("generated") or item.get("auto_verified") is True)
-    )
+    ):
+        return False
+    if item.get("manual_adopted") is True:
+        return item.get("kind") == _LABELS["adopted"] and item.get("automatic") is False
+    if item.get("kind") == _LABELS["adopted"]:
+        return False
+    return not item.get("generated") or item.get("auto_verified") is True
 
 
 def reviewable_plan(plan):
@@ -343,7 +371,9 @@ def _selected(plan, *, check_live=False, live_fingerprints=None):
         if not _is_valid_approved(item):
             raise ValueError("选中的主图未通过自动审核。")
         url = _original_url(item.get("url"))
-        if any(img["url"] == url for img in checked) or _duplicate_of(item, checked, item["fingerprint"]):
+        exact_dup = any(img["url"] == url or img["fingerprint"] == item["fingerprint"] for img in checked)
+        if exact_dup or (not item.get("manual_adopted")
+                         and _duplicate_of(item, [img for img in checked if not img.get("manual_adopted")], item["fingerprint"])):
             raise ValueError("选中的主图存在重复画面，请更换。")
         if check_live:
             try:
@@ -816,7 +846,7 @@ def _batch(raw, before, settings, provider, vision, title, previous, cache):
     # Phase 4: Last-resort AI scene generation ONLY when originals + Chinese removal still < 5.
     if len(approved_items) < MAIN_IMAGE_COUNT and settings["generate_scenes"] and settings["scene_limit"] > 0:
         refs = [i for i in approved_items if not i["generated"] and i["category"] in ("product", "scene")]
-        refs.sort(key=lambda i: (i["category"] != "product", i["url"] != i["original"], -i.get("score", 0)))
+        refs.sort(key=lambda i: (bool(i.get("manual_adopted")), i["category"] != "product", i["url"] != i["original"], -i.get("score", 0)))
         if refs:
             category = str(before.get("categoryName") or before.get("category") or "")[:120]
             scene_plans = {}
@@ -872,6 +902,41 @@ def _single(plan, action, settings, provider, vision, title, cache, *, category=
         _selected(plan)
         return
 
+    if name == "adopt":
+        if not old:
+            raise ValueError("找不到要加入主图的图片。")
+        if uid in selected:
+            raise ValueError("这张图片已在主图中。")
+        if len(selected) >= MAIN_IMAGE_COUNT:
+            raise ValueError(f"已选满 {MAIN_IMAGE_COUNT} 张主图，请先移出不需要的主图并保存后再添加。")
+        if _is_valid_approved(old):
+            selected.append(uid)
+            _selected(plan)
+            return
+        if old.get("generated"):
+            target_url = _original_url(old.get("failed_candidate"))
+            if not target_url or target_url == _original_url(old.get("original")):
+                raise ValueError("该图片无法直接加入主图。")
+        else:
+            target_url = _original_url(old.get("original"))
+            if not target_url:
+                raise ValueError("该图片缺少有效原图地址，无法直接加入主图。")
+        try:
+            fp = cache.get_fingerprint(target_url)
+        except ValueError as exc:
+            raise ValueError(f"图片无法读取：{exc}") from None
+        selected_items = [i for i in items if i["id"] in selected]
+        if any(_original_url(i.get("url")) == target_url or i.get("fingerprint") == fp for i in selected_items):
+            raise ValueError("该图片与已选主图重复，请更换其他图片。")
+        new = deepcopy(old)
+        if not new.get("generated") and not new.get("source_fingerprint"):
+            new["source_fingerprint"] = fp
+        _adopt(new, url=target_url, category=old.get("category"), fingerprint=fp)
+        items[items.index(old)] = new
+        selected.append(uid)
+        _selected(plan)
+        return
+
     if name == "upload":
         url = _original_url(action.get("url"))
         if not url or any(i["original"] == url or i["url"] == url for i in items):
@@ -918,7 +983,7 @@ def _single(plan, action, settings, provider, vision, title, cache, *, category=
                 and i.get("category") in ("product", "scene")]
         if not refs:
             raise ValueError("缺少合格实拍主图作为参考，暂时无法生成场景图。")
-        refs.sort(key=lambda i: (i["category"] != "product", i["url"] != i["original"], -i.get("score", 0)))
+        refs.sort(key=lambda i: (bool(i.get("manual_adopted")), i["category"] != "product", i["url"] != i["original"], -i.get("score", 0)))
         gen_index = plan["stats"].get("generated", 0) + 1
         plan["stats"]["generated"] = gen_index
         ref = refs[(gen_index - 1) % len(refs)]

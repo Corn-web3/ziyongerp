@@ -40,6 +40,7 @@
 .pending .managed-label strong { color: var(--muted); }
 .managed-actions { gap: 0 10px; min-height: 24px; color: var(--muted); }
 .managed-actions .text-btn { padding: 4px 0; }
+.managed-actions .adopt-btn { font-weight: 600; }
 .managed-actions select { min-width: 0; max-width: 100%; padding: 3px; border: 1px solid var(--line); background: white; border-radius: 5px; font: inherit; color: var(--green); }
 .order-actions { border-top: 1px solid #edf0eb; margin-top: 3px; padding: 3px 0; }
 .image-manager button:disabled { cursor: not-allowed; opacity: .5; }

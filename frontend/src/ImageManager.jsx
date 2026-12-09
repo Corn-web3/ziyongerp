@@ -2,13 +2,13 @@ import React, { useRef, useState } from 'react'
 import { api, Icon } from './ui'
 import { ImageViewer, Picture } from './ResultGallery'
 import { ImageModal, useImageSettings } from './ImageSettings'
-import { imageGroups, imageLock, imageFeedback, hasReference as hasSceneReference, importPayload, moveImage, target } from './imagePlan'
+import { canAdopt, imageGroups, imageLock, imageFeedback, hasReference as hasSceneReference, importPayload, moveImage, target } from './imagePlan'
 
 const categories = { product: '商品图', scene: '场景图', detail: '细节图', dimensions: '尺寸图', ad: '广告图' }
 const groups = { main: '回传主图', spare: '备用图片', rejected: '未采用', pending: '未处理' }
 const commands = {
   process: '仅重新处理图片', generate: '生成场景图', review: '重新审核', edit: 'AI 去中文',
-  select: '保存选图', upload: '添加图片链接',
+  select: '保存选图', upload: '添加图片链接', adopt: '直接加入主图',
 }
 const http = url => typeof url === 'string' && /^https?:\/\//i.test(url)
 const displayUrl = item => item.generated && http(item.failed_candidate) ? item.failed_candidate : item.url || item.original
@@ -57,7 +57,7 @@ function ActionDialog({ action, item, onCancel, onSubmit, busy, error }) {
   </ImageModal>
 }
 
-function ImageCard({ item, index, group, count, disabled, busy, onAction, onSelect, onMove, onView, hasReference }) {
+function ImageCard({ item, index, group, count, disabled, busy, onAction, onAdopt, onSelect, onMove, onView, hasReference }) {
   const main = group === 'main'
   const spare = group === 'spare'
   const [hover, setHover] = useState(false)
@@ -88,7 +88,7 @@ function ImageCard({ item, index, group, count, disabled, busy, onAction, onSele
       {main && <span className="managed-order">{index + 1}</span>}
     </button>
     <div className="managed-label"><strong>{item.kind}</strong>
-      {Number.isFinite(item.score) && item.status === 'approved' && !item.generated && <span>{item.score} 分</span>}</div>
+      {Number.isFinite(item.score) && item.status === 'approved' && !item.generated && !item.manual_adopted && <span>{item.score} 分</span>}</div>
     <div className="managed-actions">
       <span>{label}</span>
       {http(item.original) && http(compare) && item.original !== compare &&
@@ -109,6 +109,11 @@ function ImageCard({ item, index, group, count, disabled, busy, onAction, onSele
         <option disabled value="">替换主图</option>
         {Array.from({ length: count }, (_, i) => <option key={i} value={i}>替换第 {i + 1} 张</option>)}
       </select>}
+    </div>}
+    {!main && !spare && !disabled && count < target && canAdopt(item) && <div className="managed-actions">
+      <button type="button" className="text-btn adopt-btn" disabled={busy}
+        title={busy ? '请先保存或撤销当前选图调整' : undefined}
+        onClick={() => onAdopt(item)}>直接加入主图</button>
     </div>}
     {!main && !spare && item.reason && <p className="managed-reason">{item.reason}</p>}
     {((!disabled && (!item.generated || hasReference)) || ((main || spare) && item.reason)) && <details>
@@ -179,6 +184,7 @@ export default function ImageManager({ plan, product, onSaved, onReload, draft, 
     return <div className="managed-grid">{items.map((item, index) =>
       <ImageCard key={item.id} {...{ item, index, group, disabled, hasReference }} busy={!!draft} count={ids.length}
         onAction={request}
+        onAdopt={entry => save('adopt', { id: entry.id })}
         onMove={(from, to) => change(moveImage(ids, from, to))}
         onSelect={(i, id) => {
           const next = [...ids]

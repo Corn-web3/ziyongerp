@@ -6,12 +6,23 @@ function displayItem(item) {
   if (item.status === 'pending') return { ...item, kind: '未处理' }
   if (item.status === 'approved' && item.verified === true && !item.manual &&
       item.category !== 'dimensions' && !['尺寸已处理', '人工确认'].includes(item.kind) &&
-      (!item.generated || (item.category === 'scene' && item.auto_verified === true))) return item
+      (item.manual_adopted === true
+        ? item.kind === '直接选用' && item.automatic === false
+        : item.kind !== '直接选用' && (!item.generated || (item.category === 'scene' && item.auto_verified === true)))) return item
   const reason = item.generated && item.status === 'review'
     ? '旧场景图未通过新版自动检查。'
     : item.status === 'approved' ? '旧图片缺少有效的自动检查记录。'
       : item.reason?.replace(/[，。]?(?:请|需要?|待)人工(?:复核|确认|核对)。?$/, '').trim()
   return { ...item, status: 'rejected', kind: '已跳过', reason: reason || '图片未通过自动检查。' }
+}
+
+export function canAdopt(item) {
+  if (!item || item.status === 'approved') return false
+  if (item.generated) {
+    return typeof item.failed_candidate === 'string' && /^https?:\/\//i.test(item.failed_candidate) &&
+      item.failed_candidate !== item.original
+  }
+  return typeof item.original === 'string' && /^https?:\/\//i.test(item.original)
 }
 
 export function imageGroups(plan, ids) {

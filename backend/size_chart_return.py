@@ -75,13 +75,20 @@ def _sku_sizes(draft, *, optional=False, product_labels=()):
     return names
 
 
+_SIZE_TOKEN = r"(?:(?:\d+X|X*)[LS]|M)"
+_SIZE_KEY_RE = re.compile(
+    rf"({_SIZE_TOKEN}(?:\s*/\s*{_SIZE_TOKEN})*)"
+    rf"(?:\s*[码号].*|\s*[:|(\[【].*|\s*[\u4e00-\u9fff].*"
+    rf"|\s+(?![/\-~—–+&]\s*{_SIZE_TOKEN}(?![A-Z0-9])).+)?"
+)
+
+
 def _size_key(name):
     text = unicodedata.normalize("NFKC", name).strip().upper()
-    # The seller often appends instructions after a colon. Keep compound sizes such
-    # as S/M whole and never match a short size just by its first character.
+    # Sellers often append dimensions/weight notes after colons, brackets, 码/号, or spaces.
+    # Keep compound sizes such as S/M whole and never match a short size inside an English word.
     label = re.sub(r"^(?:尺码|尺寸|SIZE)\s*:?\s*(?=\S)", "", text)
-    code = re.fullmatch(r"((?:(?:\d+X|X*)[LS]|M)(?:\s*/\s*(?:(?:\d+X|X*)[LS]|M))*)"
-                        r"(?:\s*码)?(?:\s*[:|]\s*.+)?", label)
+    code = _SIZE_KEY_RE.fullmatch(label)
     if not code:
         return text
     parts = re.split(r"\s*/\s*", code[1])

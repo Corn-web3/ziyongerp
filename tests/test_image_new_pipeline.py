@@ -1,3 +1,4 @@
+from copy import deepcopy
 from io import BytesIO
 import json
 from unittest import TestCase
@@ -58,6 +59,8 @@ class FakeProvider(ImageEditProvider):
 
 
 class FakeVision:
+    ready = True
+
     def __init__(self, screen_fn=None, verify_fn=None):
         self.screen_fn = screen_fn
         self.verify_fn = verify_fn
@@ -729,6 +732,232 @@ class NewImagePipelineTests(TestCase):
         # 3) Clean & relay prompts explicitly instruct removing colored circular/square promo badges!
         self.assertIn("整个角标徽章图形连同内部文字一并彻底擦除", clean_chinese_prompt())
         self.assertIn("整个角标图形连同内部文字一并彻底擦除", clean_chinese_prompt(relay=True))
+
+    def test_direct_adopt_from_rejected_and_pending_fills_five_and_passes_live_check(self):
+        from backend.image_actions import image_action
+        from backend.image_pipeline import reviewable_plan
+
+        # Validate image_action accepts adopt with id and rejects malformed payloads.
+        self.assertEqual(
+            image_action({"generation_id": "g1", "action": "adopt", "id": "img-5"}),
+            {"action": "adopt", "id": "img-5"},
+        )
+        with self.assertRaises(ValueError):
+            image_action({"generation_id": "g1", "action": "adopt"})
+        with self.assertRaises(ValueError):
+            image_action({"generation_id": "g1", "action": "adopt", "id": "img-5", "extra": 1})
+
+        # 3 auto-approved + 1 rejected original (with failed_candidate) + 1 pending original + 1 rejected scene (with failed_candidate)
+        # + 1 legacy scene without failed_candidate + 1 exact duplicate + 1 broken URL
+        urls = [f"https://cdn.example.com/item-{i}.jpg" for i in range(6)]
+        for i, u in enumerate(urls):
+            self._register(u, self.colors[i], "")
+        self._register("https://cdn.example.com/failed-edit.jpg", "magenta", "残字")
+        self._register("https://cdn.example.com/failed-scene.jpg", "yellow", "巴")
+        # Same image bytes as urls[0] under a different URL -> exact byte duplicate.
+        dup_url = "https://cdn.example.com/dup-0.jpg"
+        self.bytes_map[dup_url] = self.bytes_map[urls[0]]
+        self.ocr_map[dup_url] = _ocr_report("")
+
+        cache = self._cache()
+        fps = [cache.get_fingerprint(u) for u in urls]
+        raw = {
+            "source_title": "Dog Leash",
+            "image_plan": {
+                "items": [
+                    {"id": "img-1", "original": urls[0], "url": urls[0], "role": "主图", "generated": False,
+                     "status": "approved", "kind": "原图通过", "category": "product", "score": 90,
+                     "reason": "ok", "verified": True, "can_approve": False, "fingerprint": fps[0],
+                     "source_fingerprint": fps[0], "automatic": True},
+                    {"id": "img-2", "original": urls[1], "url": urls[1], "role": "主图", "generated": False,
+                     "status": "approved", "kind": "原图通过", "category": "scene", "score": 88,
+                     "reason": "ok", "verified": True, "can_approve": False, "fingerprint": fps[1],
+                     "source_fingerprint": fps[1], "automatic": True},
+                    {"id": "img-3", "original": urls[2], "url": urls[2], "role": "主图", "generated": False,
+                     "status": "approved", "kind": "去字通过", "category": "detail", "score": 85,
+                     "reason": "ok", "verified": True, "can_approve": False, "fingerprint": fps[2],
+                     "source_fingerprint": fps[2], "automatic": True},
+                    {"id": "img-4", "original": urls[3], "url": urls[3], "role": "主图", "generated": False,
+                     "status": "rejected", "kind": "已淘汰", "category": "detail", "score": 82,
+                     "reason": "底部仍有淡淡的中文水印残留", "verified": False, "can_approve": False,
+                     "source_fingerprint": fps[3], "failed_candidate": "https://cdn.example.com/failed-edit.jpg"},
+                    {"id": "img-5", "original": urls[4], "url": urls[4], "role": "详情图", "generated": False,
+                     "status": "pending", "kind": "未审核", "category": "other", "score": 0,
+                     "reason": "", "verified": False, "can_approve": False},
+                    {"id": "img-6", "original": urls[0], "url": urls[0], "role": "场景图", "generated": True,
+                     "status": "rejected", "kind": "已淘汰", "category": "other", "score": 0,
+                     "reason": "去字后仍检出残留中文（巴）。", "verified": False, "can_approve": False,
+                     "failed_candidate": "https://cdn.example.com/failed-scene.jpg"},
+                    {"id": "img-7", "original": urls[0], "url": urls[0], "role": "场景图", "generated": True,
+                     "status": "review", "kind": "待人工复核", "category": "scene", "score": 0,
+                     "reason": "旧场景图", "verified": False, "can_approve": True},
+                    {"id": "img-8", "original": dup_url, "url": dup_url, "role": "主图", "generated": False,
+                     "status": "rejected", "kind": "已淘汰", "category": "other", "score": 0,
+                     "reason": "与已有候选图画面重复。", "verified": False, "can_approve": False},
+                    {"id": "img-9", "original": "https://cdn.example.com/missing-404.jpg",
+                     "url": "https://cdn.example.com/missing-404.jpg", "role": "主图", "generated": False,
+                     "status": "rejected", "kind": "已淘汰", "category": "other", "score": 0,
+                     "reason": "HTTP 404", "verified": False, "can_approve": False},
+                ],
+                "selected": ["img-1", "img-2", "img-3"],
+                "stats": {"reviewed": 4, "edited": 2, "generated": 1, "rejected": 5, "cached": 0},
+            },
+        }
+        before = self._before(urls)
+        provider = FakeProvider(lambda *a: "")
+        vision = FakeVision()
+
+        # Legacy scene without failed_candidate, exact duplicate bytes, and 404 image are rejected cleanly.
+        for bad_id in ("img-7", "img-8", "img-9"):
+            with self.assertRaises(ValueError):
+                process_images(raw, before, DEFAULT_SETTINGS, provider, vision=vision,
+                               action={"action": "adopt", "id": bad_id}, cache=cache)
+
+        # 1) Directly adopt rejected original img-4 (keeps original URL, drops failed_candidate, preserves detail category).
+        step1 = process_images(raw, before, DEFAULT_SETTINGS, provider, vision=vision,
+                               action={"action": "adopt", "id": "img-4"}, cache=cache)
+        plan1 = step1["image_plan"]
+        self.assertEqual(plan1["selected"], ["img-1", "img-2", "img-3", "img-4"])
+        adopted4 = next(i for i in plan1["items"] if i["id"] == "img-4")
+        self.assertEqual((adopted4["status"], adopted4["kind"], adopted4["url"], adopted4["category"]),
+                         ("approved", "直接选用", urls[3], "detail"))
+        self.assertTrue(adopted4["manual_adopted"])
+        self.assertFalse(adopted4["automatic"])
+        self.assertNotIn("failed_candidate", adopted4)
+        self.assertEqual(len(provider.calls), 0)
+        self.assertEqual(len(vision.screen_calls), 0)
+
+        # 2) Directly adopt pending original img-5 (computes missing fingerprint -> fills 5/5!).
+        step2 = process_images(step1, before, DEFAULT_SETTINGS, provider, vision=vision,
+                               action={"action": "adopt", "id": "img-5"}, cache=cache)
+        plan2 = step2["image_plan"]
+        self.assertEqual(plan2["selected"], ["img-1", "img-2", "img-3", "img-4", "img-5"])
+        adopted5 = next(i for i in plan2["items"] if i["id"] == "img-5")
+        self.assertEqual((adopted5["status"], adopted5["kind"], adopted5["category"], adopted5["fingerprint"]),
+                         ("approved", "直接选用", "product", fps[4]))
+
+        # 3) Already at 5/5 -> adopting another image fails clearly.
+        with self.assertRaisesRegex(ValueError, "已选满 5 张主图"):
+            process_images(step2, before, DEFAULT_SETTINGS, provider, vision=vision,
+                           action={"action": "adopt", "id": "img-6"}, cache=cache)
+
+        # 4) reviewable_plan, selected_gallery(check_live=True), reordering, and return_main_images all pass!
+        self.assertEqual(reviewable_plan(plan2)["selected"], plan2["selected"])
+        with patch("backend.image_pipeline.probe", side_effect=cache.get_fingerprint):
+            gallery = selected_gallery(plan2, check_live=True)
+            self.assertEqual([g["url"] for g in gallery], urls[:5])
+            returned = return_main_images(before, before, step2)
+            self.assertEqual(returned, urls[:5])
+
+        # Reorder adopted item to position 0 via select action.
+        reordered = process_images(step2, before, DEFAULT_SETTINGS, provider, vision=vision,
+                                   action={"action": "select", "ids": ["img-4", "img-1", "img-2", "img-3", "img-5"]},
+                                   cache=cache)
+        self.assertEqual(reordered["image_plan"]["selected"][0], "img-4")
+
+        # 5) Remove one image to 4/5, then directly adopt rejected generated scene img-6 -> uses failed_candidate URL!
+        trimmed = process_images(step2, before, DEFAULT_SETTINGS, provider, vision=vision,
+                                 action={"action": "select", "ids": ["img-1", "img-2", "img-3", "img-4"]}, cache=cache)
+        step3 = process_images(trimmed, before, DEFAULT_SETTINGS, provider, vision=vision,
+                               action={"action": "adopt", "id": "img-6"}, cache=cache)
+        adopted6 = next(i for i in step3["image_plan"]["items"] if i["id"] == "img-6")
+        self.assertEqual((adopted6["status"], adopted6["kind"], adopted6["url"], adopted6["category"]),
+                         ("approved", "直接选用", "https://cdn.example.com/failed-scene.jpg", "scene"))
+        self.assertTrue(adopted6["manual_adopted"])
+        self.assertNotIn("auto_verified", adopted6)
+        with patch("backend.image_pipeline.probe", side_effect=cache.get_fingerprint):
+            self.assertEqual(len(selected_gallery(step3["image_plan"], check_live=True)), 5)
+
+        # 6) Visually similar (different bytes/URL) variant can still be adopted manually even if similar() matches!
+        from backend.image_probe import similar as fp_similar
+        raw_sim = deepcopy(raw)
+        sim_url = "https://cdn.example.com/similar-variant.jpg"
+        self._register(sim_url, (248, 4, 4), "")  # Distinct JPEG bytes from urls[0] ("red"), yet perceptually similar!
+        sim_fp = cache.get_fingerprint(sim_url)
+        self.assertNotEqual(sim_fp, fps[0])
+        self.assertTrue(fp_similar(sim_fp, fps[0]))
+        raw_sim["image_plan"]["items"].append({
+            "id": "img-sim", "original": sim_url, "url": sim_url, "role": "款式图", "generated": False,
+            "status": "rejected", "kind": "已淘汰", "category": "product", "score": 0,
+            "reason": "与已有候选图画面重复。", "verified": False, "can_approve": False,
+        })
+        adopted_sim = process_images(raw_sim, before, DEFAULT_SETTINGS, provider, vision=vision,
+                                     action={"action": "adopt", "id": "img-sim"}, cache=cache)
+        self.assertIn("img-sim", adopted_sim["image_plan"]["selected"])
+        # Reordering sim to first slot remains valid too.
+        sim_first = process_images(adopted_sim, before, DEFAULT_SETTINGS, provider, vision=vision,
+                                   action={"action": "select", "ids": ["img-sim", "img-1", "img-2", "img-3"]}, cache=cache)
+        self.assertEqual(sim_first["image_plan"]["selected"][0], "img-sim")
+
+        # 7) Full re-process does NOT auto-reuse manually adopted items from previous_plan.
+        reprocessed = process_images(
+            {"source_title": "Dog Leash"},
+            self._before([urls[3]]),
+            {**DEFAULT_SETTINGS, "generate_scenes": False},
+            provider,
+            vision=FakeVision(screen_fn=lambda *a: {"usable": False, "has_chinese": False, "category": "other", "score": 10, "reason": "不合格"}),
+            previous_plan={**plan1, "cache_key": [5, "1", "100", "Dog Leash"]},
+            cache=cache,
+        )
+        self.assertEqual(reprocessed["image_plan"]["stats"]["cached"], 0)
+        self.assertEqual(reprocessed["image_plan"]["selected"], [])
+
+    def test_workbench_change_images_adopt_saves_and_bumps_generation_without_coze_job(self):
+        import tempfile
+        from pathlib import Path
+        from backend.storage import Store
+        from backend.workbench import Workbench
+
+        urls = [f"https://cdn.example.com/wb-{i}.jpg" for i in range(5)]
+        for i, u in enumerate(urls):
+            self._register(u, self.colors[i], "")
+        cache = self._cache()
+        fps = [cache.get_fingerprint(u) for u in urls]
+        before = {"shopId": "1", "detailId": "900", "title": "Pet Toy", "imgUrls": urls}
+        raw = {
+            "shop_id": "1", "draft_id": "900", "source_title": "Pet Toy",
+            "image_plan": {
+                "items": [
+                    *[{
+                        "id": f"img-{i + 1}", "original": urls[i], "url": urls[i], "role": "主图", "generated": False,
+                        "status": "approved", "kind": "原图通过", "category": "product", "score": 90 - i,
+                        "reason": "ok", "verified": True, "can_approve": False, "fingerprint": fps[i],
+                        "source_fingerprint": fps[i], "automatic": True,
+                    } for i in range(4)],
+                    {
+                        "id": "img-5", "original": urls[4], "url": urls[4], "role": "详情图", "generated": False,
+                        "status": "rejected", "kind": "已淘汰", "category": "detail", "score": 78,
+                        "reason": "残留水印", "verified": False, "can_approve": False, "source_fingerprint": fps[4],
+                    },
+                ],
+                "selected": ["img-1", "img-2", "img-3", "img-4"],
+                "stats": {"reviewed": 5, "edited": 0, "generated": 0, "rejected": 1, "cached": 0},
+            },
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            store = Store(Path(tmp) / "live.sqlite3")
+            catalog = Mock()
+            catalog.scope.return_value = "scope-adopt"
+            catalog.configured = True
+            workflow = Mock()
+            workflow.ready = True
+            workflow.image_config_error = Mock(return_value="")
+            provider = FakeProvider(lambda *a: "")
+            store.synchronize("scope-adopt", [{"shop_id": "1", "draft_id": "900", "shop_name": "测试店", "title": "Pet Toy"}])
+            uid = store.listing("scope-adopt")[0][0]["id"]
+            store.claim(uid, "scope-adopt", "gen-1")
+            store.received(uid, "gen-1", raw, before, "1", "900")
+            store.update(uid, "gen-1", status="completed", action="details", stage="完成", job=None, phase="")
+
+            app = Workbench(store, catalog, workflow, "live", image_provider=provider, image_vision=FakeVision())
+            self.addCleanup(app.pool.shutdown)
+            with patch("backend.image_ocr.download_image", side_effect=lambda u: self.bytes_map[u]):
+                detail = app.change_images(uid, {"generation_id": "gen-1", "action": "adopt", "id": "img-5"})
+            self.assertNotEqual(detail["generation_id"], "gen-1")
+            self.assertEqual(detail["result"]["image_plan"]["selected"], ["img-1", "img-2", "img-3", "img-4", "img-5"])
+            self.assertEqual(len(detail["result"]["main_images"]), 5)
+            self.assertEqual(detail["result"]["main_images"][-1]["kind"], "直接选用")
+            self.assertEqual(len(provider.calls), 0)
 
 
 if __name__ == "__main__":
